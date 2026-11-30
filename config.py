@@ -1,5 +1,7 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import SecretStr, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from models.images import DEFAULT_USER_AGENT
 
 
 class Settings(BaseSettings):
@@ -7,6 +9,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         cli_parse_args=True,
+        cli_kebab_case=True,
         frozen=True
     )
 
@@ -34,6 +37,33 @@ class Settings(BaseSettings):
         "True/False sends chat_template_kwargs.enable_thinking (llama.cpp / vLLM).",
     )
     num_retries: int = Field(default=2, ge=0, description="Retries litellm performs on transient failures.")
+
+    # --- Image inputs ------------------------------------------------------
+    image_max_side: int = Field(
+        default=1568,
+        ge=64,
+        description="Longest side (px) an input image is scaled down to before being sent.",
+    )
+    image_jpeg_quality: int = Field(
+        default=85,
+        ge=1,
+        le=95,
+        description="JPEG quality used when re-encoding opaque images (images with alpha stay PNG).",
+    )
+    image_max_download_bytes: int = Field(
+        default=20 * 1024 * 1024,
+        ge=1,
+        description="Abort remote image downloads larger than this many bytes.",
+    )
+    image_download_timeout: int = Field(
+        default=20,
+        ge=1,
+        description="Timeout in seconds for remote image downloads.",
+    )
+    image_user_agent: str = Field(
+        default=DEFAULT_USER_AGENT,
+        description="User-Agent sent with image downloads; some CDNs reject unknown clients.",
+    )
 
     # --- Tool loop guards --------------------------------------------------
     max_tool_iterations: int = Field(default=8, ge=1, description="Assistant turns allowed in one tool loop.")
@@ -67,5 +97,23 @@ class Settings(BaseSettings):
     llm_demo_stream: bool = Field(
         default=False,
         description="Run the streaming demo instead of the non-streaming chat demo.",
+    )
+    llm_demo_image: str = Field(
+        default="",
+        description="Describe this image (local path, HTTP(S) URL or data URL) instead of running a chat demo; empty disables.",
+    )
+
+    # --- Chat demo overrides (CLI / script arguments) ----------------------
+    llm_prompt: str | None = Field(
+        default=None,
+        description="Chat demo prompt; empty uses the built-in prompt.",
+    )
+    llm_system_prompt: str | None = Field(
+        default=None,
+        description="Chat demo system prompt; empty uses the built-in system prompt.",
+    )
+    llm_images: list[str] = Field(
+        default_factory=list,
+        description="Chat demo image sources (local paths, HTTP(S) URLs or data URLs).",
     )
 

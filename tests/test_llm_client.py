@@ -176,6 +176,10 @@ class DefaultsTests(unittest.TestCase):
         merged = call.call_args.kwargs["extra_body"]["chat_template_kwargs"]
         self.assertFalse(merged["enable_thinking"])
 
+    def test_show_thinking_is_exposed_by_the_client(self) -> None:
+        self.assertTrue(_client(llm_show_thinking=True).show_thinking)
+        self.assertFalse(_client().show_thinking)
+
     def test_complete_rejects_stream(self) -> None:
         with self.assertRaises(ValueError):
             _client().complete([{"role": "user", "content": "yo"}], stream=True)
@@ -289,6 +293,95 @@ class StreamTests(unittest.TestCase):
                 list(_client().stream([{"role": "user", "content": "hi"}]))
 
 
+class MessageTests(unittest.TestCase):
+    def test_prompt_string_with_system_builds_messages(self) -> None:
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("ok")) as call:
+            _client().complete("hello", system="be brief")
+
+        messages = call.call_args.kwargs["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": "be brief"})
+        self.assertEqual(messages[1], {"role": "user", "content": "hello"})
+
+    def test_system_with_message_list_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            _client().complete([{"role": "user", "content": "hi"}], system="be brief")
+
+    def test_handlers_require_tools(self) -> None:
+        with self.assertRaises(ValueError):
+            _client().complete(
+                [{"role": "user", "content": "hi"}],
+                handlers={"get_weather": lambda city: city},
+            )
+
+    def test_guard_kwargs_are_not_forwarded(self) -> None:
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("ok")) as call:
+            _client().complete(
+                [{"role": "user", "content": "hi"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: city},
+                max_iterations=3,
+                max_tool_calls=5,
+            )
+
+        kwargs = call.call_args.kwargs
+        self.assertNotIn("max_iterations", kwargs)
+        self.assertNotIn("max_tool_calls", kwargs)
+
+    def test_images_are_attached_to_the_trailing_user_message(self) -> None:
+        part = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}
+        with mock.patch.object(llm_client_module, "image_part", return_value=part) as image:
+            with mock.patch.object(llm_client_module, "completion", return_value=_response("ok")) as call:
+                _client(image_max_side=1024).complete("what is this?", images=["photo.png"])
+
+        self.assertEqual(image.call_args.args, ("photo.png",))
+        self.assertEqual(image.call_args.kwargs["max_side"], 1024)
+        content = call.call_args.kwargs["messages"][-1]["content"]
+        self.assertEqual(content[0], {"type": "text", "text": "what is this?"})
+        self.assertEqual(content[1], part)
+
+    def test_images_require_a_trailing_user_message(self) -> None:
+        with self.assertRaises(ValueError):
+            _client().complete([{"role": "assistant", "content": "hi"}], images=["photo.png"])
+
+    def test_stream_accepts_a_prompt_string(self) -> None:
+        with mock.patch.object(
+            llm_client_module, "completion", return_value=iter([_StreamChunk("hi")])
+        ) as call:
+            list(_client().stream("hello", system="be brief"))
+
+        messages = call.call_args.kwargs["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": "be brief"})
+        self.assertEqual(messages[1], {"role": "user", "content": "hello"})
+
+
+class RedactionTests(unittest.TestCase):
+    def test_data_urls_are_truncated_in_logged_payloads(self) -> None:
+        payload = {
+            "api_key": "secret",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hi"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/jpeg;base64," + "A" * 40},
+                        },
+                    ],
+                }
+            ],
+        }
+
+        redacted = llm_client_module._redact(payload)
+
+        self.assertEqual(redacted["api_key"], "***")
+        part = redacted["messages"][0]["content"][1]
+        self.assertEqual(part["image_url"]["url"], "data:image/jpeg;base64,<40 chars omitted>")
+        self.assertTrue(
+            payload["messages"][0]["content"][1]["image_url"]["url"].endswith("A" * 40)
+        )
+
+
 class ToolLoopTests(unittest.TestCase):
     def test_tool_call_is_executed_and_fed_back(self) -> None:
         calls: list[str] = []
@@ -302,25 +395,26 @@ class ToolLoopTests(unittest.TestCase):
             _response("It is 21C in Lisbon."),
         ]
         with mock.patch.object(llm_client_module, "completion", side_effect=responses):
-            run = _client().run_tools(
+            result = _client().complete(
                 [{"role": "user", "content": "weather?"}],
                 tools=[WEATHER_TOOL],
                 handlers={"get_weather": get_weather},
             )
 
+        messages = result.messages or []
         self.assertEqual(calls, ["Lisbon"])
-        self.assertEqual(run.iterations, 2)
-        self.assertEqual(run.tool_calls_made, 1)
-        self.assertEqual(run.result.text, "It is 21C in Lisbon.")
-        self.assertEqual(run.messages[-2]["role"], "assistant")
-        self.assertEqual(run.messages[-1]["role"], "tool")
-        self.assertEqual(run.messages[-1]["tool_call_id"], "call_1")
+        self.assertEqual(result.iterations, 2)
+        self.assertEqual(result.tool_calls_made, 1)
+        self.assertEqual(result.text, "It is 21C in Lisbon.")
+        self.assertEqual(messages[-2]["role"], "assistant")
+        self.assertEqual(messages[-1]["role"], "tool")
+        self.assertEqual(messages[-1]["tool_call_id"], "call_1")
 
     def test_max_iterations_guard(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
             with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().run_tools(
+                _client().complete(
                     [{"role": "user", "content": "loop"}],
                     tools=[WEATHER_TOOL],
                     handlers={"get_weather": lambda city: city},
@@ -334,7 +428,7 @@ class ToolLoopTests(unittest.TestCase):
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
             with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().run_tools(
+                _client().complete(
                     [{"role": "user", "content": "loop"}],
                     tools=[WEATHER_TOOL],
                     handlers={"get_weather": lambda city: city},
@@ -351,7 +445,7 @@ class ToolLoopTests(unittest.TestCase):
         )
         with mock.patch.object(llm_client_module, "completion", return_value=two_calls):
             with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().run_tools(
+                _client().complete(
                     [{"role": "user", "content": "loop"}],
                     tools=[WEATHER_TOOL],
                     handlers={"get_weather": lambda city: city},
@@ -366,14 +460,15 @@ class ToolLoopTests(unittest.TestCase):
             _response("Understood."),
         ]
         with mock.patch.object(llm_client_module, "completion", side_effect=responses):
-            run = _client().run_tools(
+            result = _client().complete(
                 [{"role": "user", "content": "weather?"}],
                 tools=[WEATHER_TOOL],
                 handlers={"get_weather": lambda city: city},
             )
 
-        self.assertIn("unknown tool", run.messages[-1]["content"])
-        self.assertEqual(run.result.text, "Understood.")
+        messages = result.messages or []
+        self.assertIn("unknown tool", messages[-1]["content"])
+        self.assertEqual(result.text, "Understood.")
 
     def test_handler_exception_is_reported_to_the_model(self) -> None:
         def explode(city: str) -> None:
@@ -384,13 +479,14 @@ class ToolLoopTests(unittest.TestCase):
             _response("Sorry."),
         ]
         with mock.patch.object(llm_client_module, "completion", side_effect=responses):
-            run = _client().run_tools(
+            result = _client().complete(
                 [{"role": "user", "content": "weather?"}],
                 tools=[WEATHER_TOOL],
                 handlers={"get_weather": explode},
             )
 
-        self.assertIn("RuntimeError", run.messages[-1]["content"])
+        messages = result.messages or []
+        self.assertIn("RuntimeError", messages[-1]["content"])
 
     def test_consecutive_error_guard(self) -> None:
         def explode(city: str) -> None:
@@ -399,7 +495,7 @@ class ToolLoopTests(unittest.TestCase):
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
             with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().run_tools(
+                _client().complete(
                     [{"role": "user", "content": "loop"}],
                     tools=[WEATHER_TOOL],
                     handlers={"get_weather": explode},
@@ -410,7 +506,7 @@ class ToolLoopTests(unittest.TestCase):
 
     def test_missing_handler_is_rejected_up_front(self) -> None:
         with self.assertRaises(ValueError):
-            _client().run_tools(
+            _client().complete(
                 [{"role": "user", "content": "hi"}],
                 tools=[WEATHER_TOOL],
                 handlers={},

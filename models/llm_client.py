@@ -4,9 +4,10 @@ Responsibilities:
   * merge call kwargs over instance defaults over hardcoded defaults
   * normalize the "thinking" toggle for llama.cpp/vLLM and native reasoning APIs
   * normalize responses into :class:`LLMResult`
+  * normalize image inputs (local paths, URLs, data URLs) into resized data URLs
   * log every request/response/tool execution (secrets redacted)
   * translate provider exceptions into :mod:`models.errors`
-  * run a guarded multi-turn tool loop (:meth:`LLMClient.run_tools`)
+  * run a guarded multi-turn tool loop (:meth:`LLMClient.complete` with ``handlers``)
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import logging
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from litellm import completion
@@ -41,6 +43,7 @@ from models.errors import (
     LLMTimeoutError,
     LLMToolLoopError,
 )
+from models.images import image_part
 
 
 class _Unset:
@@ -75,6 +78,10 @@ class LLMResult:
     thinking_tokens_estimated: bool = False
     prefill_tokens_per_second: float | None = None
     decode_tokens_per_second: float | None = None
+    # Tool-loop metadata: left at their defaults for a single turn.
+    messages: list[dict[str, Any]] | None = None
+    iterations: int = 1
+    tool_calls_made: int = 0
     raw: Any = None
 
     @property
@@ -96,16 +103,6 @@ class LLMStreamChunk:
     thinking_delta: str | None = None
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
-
-
-@dataclass(slots=True)
-class LLMToolRunResult:
-    """Outcome of :meth:`LLMClient.run_tools`."""
-
-    result: LLMResult
-    messages: list[dict[str, Any]]
-    iterations: int
-    tool_calls_made: int
 
 
 def _resolve(value: Any, default: Any) -> Any:
@@ -145,7 +142,37 @@ def _redact(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     safe = dict(kwargs)
     if safe.get("api_key"):
         safe["api_key"] = "***"
+    messages = safe.get("messages")
+    if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+        safe["messages"] = [_redact_message(message) for message in messages]
     return safe
+
+
+def _redact_message(message: Any) -> Any:
+    """Replace base64 image payloads with their size so logs stay readable."""
+    if not isinstance(message, Mapping):
+        return message
+    content = message.get("content")
+    if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
+        return message
+    redacted = dict(message)
+    redacted["content"] = [_redact_content_part(part) for part in content]
+    return redacted
+
+
+def _redact_content_part(part: Any) -> Any:
+    if not isinstance(part, Mapping):
+        return part
+    image = part.get("image_url")
+    if not isinstance(image, Mapping):
+        return part
+    url = image.get("url")
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return part
+    header, _, payload = url.partition(",")
+    redacted = dict(part)
+    redacted["image_url"] = {**image, "url": f"{header},<{len(payload)} chars omitted>"}
+    return redacted
 
 
 def _thinking_label(kwargs: Mapping[str, Any]) -> str:
@@ -300,11 +327,20 @@ class LLMClient:
         self.llm_host = config.llm_host
         self.api_base = config.api_base or config.llm_host
         self.num_retries = config.num_retries
+        self.show_thinking = config.llm_show_thinking
 
         self.max_tool_iterations = config.max_tool_iterations
         self.max_tool_calls = config.max_tool_calls
         self.max_consecutive_tool_errors = config.max_consecutive_tool_errors
         self.max_identical_tool_calls = config.max_identical_tool_calls
+
+        self._image_options: dict[str, Any] = {
+            "max_side": config.image_max_side,
+            "quality": config.image_jpeg_quality,
+            "timeout": config.image_download_timeout,
+            "max_download_bytes": config.image_max_download_bytes,
+            "user_agent": config.image_user_agent,
+        }
 
         self._log_payloads = config.log_payloads
         self._logger = logger or logging.getLogger(__name__)
@@ -319,8 +355,10 @@ class LLMClient:
 
     def complete(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[Mapping[str, Any]] | str,
         *,
+        system: str | None = None,
+        images: Sequence[str | Path] | None = None,
         temperature: float | None | _Unset = UNSET,
         max_tokens: int | None | _Unset = UNSET,
         top_p: float | None | _Unset = UNSET,
@@ -332,9 +370,23 @@ class LLMClient:
         seed: int | None | _Unset = UNSET,
         extra_body: Mapping[str, Any] | None | _Unset = UNSET,
         stream: bool | _Unset = UNSET,
+        handlers: Mapping[str, Callable[..., Any]] | None = None,
+        max_iterations: int | _Unset = UNSET,
+        max_tool_calls: int | _Unset = UNSET,
+        max_consecutive_tool_errors: int | _Unset = UNSET,
+        max_identical_tool_calls: int | _Unset = UNSET,
+        max_seconds: float | None | _Unset = UNSET,
         **overrides: Any,
     ) -> LLMResult:
-        """Single chat completion. ``stream=True`` is rejected; use :meth:`stream`."""
+        """Run one turn, or a guarded tool loop when ``handlers`` is given.
+
+        ``messages`` is a prompt string (optionally paired with ``system``) or a
+        full message list. ``images`` entries are local paths, HTTP(S) URLs or
+        ``data:`` URLs; each is resized and re-encoded to a data URL. Supplying
+        ``handlers`` requires ``tools`` and drives the conversation until the
+        model answers without requesting a tool; the returned result then carries
+        the transcript, iteration count and tool-call count.
+        """
         payload: dict[str, Any] = {}
         for key, value in (
             ("temperature", temperature),
@@ -356,49 +408,59 @@ class LLMClient:
         if payload.get("stream"):
             raise ValueError("complete() is non-streaming; use stream() instead")
 
-        return self._invoke(messages, payload)
+        prepared = self._prepare_messages(messages, system, images)
 
-    def chat(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        **overrides: Any,
-    ) -> LLMResult:
-        """Convenience wrapper: build a ``system`` + ``user`` message list."""
-        messages: list[dict[str, Any]] = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
-        return self.complete(messages, **overrides)
+        if handlers is None:
+            return self._invoke(prepared, payload)
+
+        if isinstance(tools, _Unset) or not tools:
+            raise ValueError("handlers require tools; declare the tool schemas first")
+
+        return self._run_tool_loop(
+            prepared,
+            tools=list(tools),
+            handlers=handlers,
+            payload=payload,
+            max_iterations=max_iterations,
+            max_tool_calls=max_tool_calls,
+            max_consecutive_tool_errors=max_consecutive_tool_errors,
+            max_identical_tool_calls=max_identical_tool_calls,
+            max_seconds=max_seconds,
+        )
 
     def stream(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[Mapping[str, Any]] | str,
+        *,
+        system: str | None = None,
+        images: Sequence[str | Path] | None = None,
         **overrides: Any,
     ) -> Iterator[LLMStreamChunk]:
         """Yield normalized deltas for a single turn.
 
-        Tool schemas are rejected here: use :meth:`run_tools` for tool calling.
+        Tool schemas are rejected here: use ``complete(..., handlers=...)``.
         """
-        if overrides.get("tools"):
-            raise ValueError("streaming with tools is not supported; use run_tools() instead")
-        return self._iter_stream(messages, overrides)
+        if overrides.pop("tools", None):
+            raise ValueError("streaming with tools is not supported; use complete(..., handlers=...) instead")
+        prepared = self._prepare_messages(messages, system, images)
+        return self._iter_stream(prepared, overrides)
 
-    def run_tools(
+    # ----------------------------------------------------------------- private
+
+    def _run_tool_loop(
         self,
-        messages: Sequence[Mapping[str, Any]],
-        tools: Sequence[Mapping[str, Any]],
-        handlers: Mapping[str, Callable[..., Any]],
+        messages: list[dict[str, Any]],
         *,
-        max_iterations: int | _Unset = UNSET,
-        max_tool_calls: int | _Unset = UNSET,
-        max_consecutive_tool_errors: int | _Unset = UNSET,
-        max_identical_tool_calls: int | _Unset = UNSET,
-        max_seconds: float | None | _Unset = UNSET,
-        **overrides: Any,
-    ) -> LLMToolRunResult:
-        """Run the model until it stops requesting tools.
+        tools: list[Mapping[str, Any]],
+        handlers: Mapping[str, Callable[..., Any]],
+        payload: dict[str, Any],
+        max_iterations: int | _Unset,
+        max_tool_calls: int | _Unset,
+        max_consecutive_tool_errors: int | _Unset,
+        max_identical_tool_calls: int | _Unset,
+        max_seconds: float | None | _Unset,
+    ) -> LLMResult:
+        """Drive the model until it answers without requesting tools.
 
         Guards (all overridable per call) abort with :class:`LLMToolLoopError` and
         carry the partial transcript:
@@ -417,6 +479,7 @@ class LLMClient:
         deadline = None if seconds is None else time.monotonic() + float(seconds)
 
         conversation: list[dict[str, Any]] = [dict(message) for message in messages]
+        payload = {**payload, "tools": list(tools)}
         iterations = 0
         tool_calls_made = 0
         consecutive_errors = 0
@@ -441,15 +504,13 @@ class LLMClient:
                 )
 
             iterations += 1
-            result = self.complete(conversation, tools=list(tools), **overrides)
+            result = self._invoke(conversation, payload)
 
             if not result.tool_calls:
-                return LLMToolRunResult(
-                    result=result,
-                    messages=conversation,
-                    iterations=iterations,
-                    tool_calls_made=tool_calls_made,
-                )
+                result.messages = conversation
+                result.iterations = iterations
+                result.tool_calls_made = tool_calls_made
+                return result
 
             conversation.append(
                 {
@@ -503,7 +564,48 @@ class LLMClient:
                         tool_calls_made,
                     )
 
-    # ----------------------------------------------------------------- private
+    def _prepare_messages(
+        self,
+        messages: Sequence[Mapping[str, Any]] | str,
+        system: str | None,
+        images: Sequence[str | Path] | None,
+    ) -> list[dict[str, Any]]:
+        """Build the message list, attaching normalized images to the last user turn."""
+        if isinstance(messages, str):
+            prepared: list[dict[str, Any]] = []
+            if system:
+                prepared.append({"role": "system", "content": system})
+            content: Any = messages
+            if images:
+                content = [{"type": "text", "text": messages}, *self._image_parts(images)]
+            prepared.append({"role": "user", "content": content})
+            return prepared
+
+        if system is not None:
+            raise ValueError("system= is only supported with a prompt string; put it in the message list")
+
+        prepared = [dict(message) for message in messages]
+        if not images:
+            return prepared
+        if not prepared:
+            raise ValueError("images= requires at least one message")
+
+        last = prepared[-1]
+        if last.get("role") != "user":
+            raise ValueError("images= can only be attached to a trailing user message")
+
+        parts = self._image_parts(images)
+        content = last.get("content")
+        if isinstance(content, str):
+            last["content"] = [{"type": "text", "text": content}, *parts]
+        elif isinstance(content, list):
+            last["content"] = [*content, *parts]
+        else:
+            raise ValueError("images= requires string or list content in the trailing user message")
+        return prepared
+
+    def _image_parts(self, images: Sequence[str | Path]) -> list[dict[str, Any]]:
+        return [image_part(source, **self._image_options) for source in images]
 
     def _invoke(self, messages: Sequence[Mapping[str, Any]], payload: dict[str, Any]) -> LLMResult:
         kwargs = self._build_kwargs(messages, dict(payload))

@@ -70,5 +70,33 @@ class DemoFlagTests(unittest.TestCase):
         self.assertEqual(settings.api_key.get_secret_value(), "none")
 
 
+class ChatScriptArgumentTests(unittest.TestCase):
+    def test_chat_overrides_parse_from_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=[
+                    "--llm_prompt",
+                    "hello",
+                    "--llm_system_prompt",
+                    "be brief",
+                    "--llm_images",
+                    '["a.png", "https://example.com/b.jpg"]',
+                ],
+                _env_file=None,
+            )
+
+        self.assertEqual(settings.llm_prompt, "hello")
+        self.assertEqual(settings.llm_system_prompt, "be brief")
+        self.assertEqual(settings.llm_images, ["a.png", "https://example.com/b.jpg"])
+
+    def test_chat_overrides_default_to_empty(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertIsNone(settings.llm_prompt)
+        self.assertIsNone(settings.llm_system_prompt)
+        self.assertEqual(settings.llm_images, [])
+
+
 if __name__ == "__main__":
     unittest.main()

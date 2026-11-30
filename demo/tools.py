@@ -1,0 +1,22 @@
+"""Multi-turn tool-calling demo."""
+
+from __future__ import annotations
+
+import json
+
+from demo.prompts import WEATHER_PROMPT
+from demo.render import show_result
+from models.llm_client import LLMClient
+from tools import WEATHER_TOOL, get_weather
+
+
+def run_tools(client: LLMClient) -> None:
+    result = client.complete(
+        WEATHER_PROMPT,
+        tools=[WEATHER_TOOL],
+        handlers={"get_weather": get_weather},
+        max_iterations=4,
+    )
+    show_result(client, result)
+    print(f"[iterations={result.iterations} tool_calls={result.tool_calls_made}]")
+    print(json.dumps(result.messages or [], indent=2, ensure_ascii=False))

@@ -5,8 +5,9 @@ Guidelines for AI coding agents working in this repository. Read this before cha
 ## What this project is
 
 A synchronous, opinionated wrapper around `litellm.completion`. The library surface is deliberately
-small: `LLMClient.complete()`, `.chat()`, `.stream()`, `.run_tools()`, the result dataclasses, and an
-exception hierarchy in `models/errors.py`. `main.py` is a scratch demo, not a library entry point.
+small: `LLMClient.complete()` (chat, images, tool loop) and `.stream()`, the result dataclasses, and an
+exception hierarchy in `models/errors.py`. `main.py` is a scratch demo entry point; the demo code
+lives in `demo/`.
 
 ## Golden rules
 
@@ -19,7 +20,10 @@ exception hierarchy in `models/errors.py`. `main.py` is a scratch demo, not a li
    `tests/test_config.py` enforces parity and will fail otherwise.
 6. **Pin every dependency** with `~=` in `requirements.txt`. No new runtime dependency without a one-line justification comment.
 7. **Never log secrets.** `api_key` is redacted in `_redact`; payload logging stays behind `LOG_PAYLOADS`.
+   Image `data:` URLs are truncated in logged payloads — never add a path that prints base64.
 8. **No dead code**: remove unused imports, prints, commented blocks.
+9. **Images leave as data URLs.** Local paths, HTTP(S) URLs and `data:` URLs are normalized in
+   `models/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
 
 ## Commands
 
@@ -28,9 +32,11 @@ exception hierarchy in `models/errors.py`. `main.py` is a scratch demo, not a li
 .venv/bin/python main.py                             # demo (chat)
 LLM_DEMO_STREAM=true .venv/bin/python main.py        # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py         # tool-calling demo
+LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
 ```
 
-VS Code tasks: `Run unit tests`, `Run demo (chat)`, `Run demo (stream)`, `Run demo (thinking visible)`.
+VS Code tasks: `Run unit tests`, `Run demo (chat)`, `Run demo (stream)`, `Run demo (thinking visible)`,
+`Run demo (image)`.
 
 Always use the venv interpreter; never `python3` from PATH.
 
@@ -39,9 +45,12 @@ Always use the venv interpreter; never `python3` from PATH.
 | File | Responsibility |
 | --- | --- |
 | `config.py` | `Settings` (pydantic-settings): env vars, `.env`, CLI, frozen |
-| `models/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, `LLMToolRunResult`, kwargs building, response normalization, logging |
-| `models/errors.py` | `LLMError` hierarchy and `LLMToolLoopError` (carries partial transcript) |
-| `main.py` | Demo only: chat / tools / stream paths selected by `LLM_DEMO_*` settings |
+| `models/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
+| `models/images.py` | Image download → EXIF fix → resize → data URL; `image_part` content helper |
+| `models/errors.py` | `LLMError` hierarchy, `LLMImageError`, `LLMToolLoopError` (carries partial transcript) |
+| `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
+| `main.py` | Demo dispatch only, selected by `LLM_DEMO_*` settings |
+| `tools.py` | Demo tool schema and handler (`get_weather`) |
 | `tests/` | `unittest`, fully mocked, no network |
 
 ## Invariants to preserve
@@ -54,10 +63,16 @@ Always use the venv interpreter; never `python3` from PATH.
 `True/False` → `extra_body.chat_template_kwargs.enable_thinking`; `str` → `reasoning_effort`;
 `Mapping` → native `thinking`. Caller-supplied `extra_body` wins on a deep merge.
 
+**Image normalization** (`models/images.py`) — every `images=` entry is decoded, EXIF-corrected, scaled
+to `IMAGE_MAX_SIDE`, then re-encoded as a data URL (PNG when the source has alpha, JPEG otherwise).
+Remote sources are fetched with `User-Agent`, `Accept`, `Accept-Language` and a URL-derived `Referer`;
+downloads are capped at `IMAGE_MAX_DOWNLOAD_BYTES`. Failures raise `LLMImageError`; images attach to
+a trailing `user` message only.
+
 **Error boundary** — `_translate()` maps litellm exceptions once. Never let a raw litellm exception
 escape a public method. Preserve the original on `.original`.
 
-**Tool loop contract** (`run_tools`):
+**Tool loop contract** (`complete(..., tools=..., handlers=...)`):
 - `_validate_tools` runs first and raises `ValueError` for malformed schemas or declared tools without handlers.
 - The assistant message is echoed verbatim (including `tool_calls`), then one `role="tool"` message per
   call with the matching `tool_call_id`.
@@ -88,6 +103,8 @@ escape a public method. Preserve the original on `.original`.
   `_cli_parse_args=[]` stops `Settings` from consuming unittest's argv; clearing the environment is
   required because VS Code's Python extension exports `.env` into terminals.
 - Tests must be deterministic: no sleeps, no network, no ordering dependencies.
+- Image tests generate fixtures with Pillow under `tempfile` and patch `models.images.urlopen` for
+  downloads; never fetch a real URL.
 - Any behavior change needs a test; any guard or error path needs a failure-case test.
 
 ## Known pitfalls
@@ -103,6 +120,9 @@ escape a public method. Preserve the original on `.original`.
 - llama.cpp returns exact reasoning tokens only when streaming with `stream_options={"include_usage": True}`.
 - Pylance synthesizes `Settings.__init__` from the fields, so optional-looking env values still need a
   field default to avoid `reportCallIssue`.
+- Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
+- A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
+- `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
 
 ## Definition of done
 

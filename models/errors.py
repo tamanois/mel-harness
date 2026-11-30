@@ -41,6 +41,10 @@ class LLMRequestError(LLMError):
     """The provider rejected the request payload."""
 
 
+class LLMImageError(LLMError):
+    """An image source could not be read, downloaded, decoded or re-encoded."""
+
+
 class LLMToolLoopError(LLMError):
     """The multi-turn tool loop was aborted by a guard.
 
