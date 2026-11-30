@@ -1,0 +1,64 @@
+"""Exception hierarchy for the LLM client.
+
+Callers deal with these types only; litellm/provider exceptions are translated
+at the client boundary so the rest of the codebase never imports litellm.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+class LLMError(Exception):
+    """Base class for every error raised by :class:`models.llm_client.LLMClient`."""
+
+    def __init__(self, message: str, *, original: BaseException | None = None) -> None:
+        super().__init__(message)
+        self.original = original
+
+
+class LLMAuthError(LLMError):
+    """Invalid or missing credentials. Never retried."""
+
+
+class LLMRateLimitError(LLMError):
+    """Provider throttled the request."""
+
+
+class LLMTimeoutError(LLMError):
+    """The request timed out."""
+
+
+class LLMConnectionError(LLMError):
+    """The provider endpoint could not be reached."""
+
+
+class LLMContextLengthError(LLMError):
+    """The prompt exceeded the model context window."""
+
+
+class LLMRequestError(LLMError):
+    """The provider rejected the request payload."""
+
+
+class LLMToolLoopError(LLMError):
+    """The multi-turn tool loop was aborted by a guard.
+
+    Carries the conversation built so far so callers can inspect or persist it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stop_reason: str,
+        messages: list[dict[str, Any]],
+        iterations: int,
+        tool_calls_made: int,
+        original: BaseException | None = None,
+    ) -> None:
+        super().__init__(message, original=original)
+        self.stop_reason = stop_reason
+        self.messages = messages
+        self.iterations = iterations
+        self.tool_calls_made = tool_calls_made

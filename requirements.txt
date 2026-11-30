@@ -1,0 +1,6 @@
+litellm~=1.108.17
+pydantic~=2.13
+pydantic-settings~=2.14.0
+# litellm's completion_with_retries() imports tenacity lazily; litellm no longer
+# declares it, so it must be listed here whenever num_retries > 0.
+tenacity~=9.2
