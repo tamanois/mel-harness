@@ -46,7 +46,7 @@ class LLMImageError(LLMError):
 
 
 class LLMToolLoopError(LLMError):
-    """The multi-turn tool loop was aborted by a guard.
+    """The multi-turn tool loop was aborted by a hard safety guard.
 
     Carries the conversation built so far so callers can inspect or persist it.
     """
@@ -59,6 +59,8 @@ class LLMToolLoopError(LLMError):
         messages: list[dict[str, Any]],
         iterations: int,
         tool_calls_made: int,
+        elapsed_ms: float | None = None,
+        usage: dict[str, Any] | None = None,
         original: BaseException | None = None,
     ) -> None:
         super().__init__(message, original=original)
@@ -66,3 +68,5 @@ class LLMToolLoopError(LLMError):
         self.messages = messages
         self.iterations = iterations
         self.tool_calls_made = tool_calls_made
+        self.elapsed_ms = elapsed_ms
+        self.usage = usage or {}

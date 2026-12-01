@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from client.llm_client import LLMClient
 from demo.prompts import IMAGE_PROMPT
 from demo.render import show_result
-from models.llm_client import LLMClient
 
 
 def run_image(client: LLMClient, source: str) -> None:

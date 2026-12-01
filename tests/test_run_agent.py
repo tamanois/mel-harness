@@ -1,0 +1,612 @@
+"""Settings → Agent mapping for the run_agent entry point. No network."""
+
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from agents import RunResult, RunStatus, planner
+from cli import run_agent
+from cli.run_agent import DEFAULT_INSTRUCTIONS, TOOLS, build_agent, build_session
+from client.tool_loop import LoopProgress
+from core.config import Settings
+from tools.files import TOOL_SCHEMAS
+from tools.files.checklist import CHECKLIST_TOOL
+
+
+def _settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {"api_key": "none", "model_name": "test-model"}
+    values.update(overrides)
+    with mock.patch.dict(os.environ, {}, clear=True):
+        return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+
+class BuildAgentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_tools_are_enabled_by_default(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        self.assertIsNotNone(agent.tools)
+        names = [tool["function"]["name"] for tool in agent.tools]
+        expected = [tool["function"]["name"] for tool in [*TOOLS, *TOOL_SCHEMAS]]
+        self.assertEqual(names, expected)
+        # Every declared schema needs a handler or complete() raises ValueError.
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_tools_can_be_disabled(self) -> None:
+        agent = build_agent(_settings(llm_agent_tools=False), None)
+        self.assertIsNone(agent.tools)
+        self.assertIsNone(agent.handlers)
+
+    def test_no_tools_means_no_handlers(self) -> None:
+        # Handlers follow the schemas actually passed, not the settings flag.
+        agent = build_agent(_settings(llm_agent_tools=True), None)
+        self.assertIsNone(agent.tools)
+        self.assertIsNone(agent.handlers)
+
+    def test_checklist_tool_is_only_offered_when_a_plan_is_present(self) -> None:
+        plain = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        planned = build_agent(
+            _settings(llm_agent_dir=self.agent_dir),
+            TOOLS,
+            extra_instructions="## Plan\ndo it",
+        )
+
+        self.assertNotIn("tick_checklist_item", plain.handlers or {})
+        self.assertIn("tick_checklist_item", planned.handlers or {})
+        plain_names = [tool["function"]["name"] for tool in plain.tools or []]
+        planned_names = [tool["function"]["name"] for tool in planned.tools or []]
+        self.assertNotIn("tick_checklist_item", plain_names)
+        self.assertIn("tick_checklist_item", planned_names)
+        # Every declared schema still has a handler, or complete() would refuse the turn.
+        self.assertEqual(set(planned.handlers or {}), set(planned_names))
+        self.assertEqual(CHECKLIST_TOOL["function"]["name"], "tick_checklist_item")
+
+    def test_plan_records_cannot_be_rewritten(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir),
+            TOOLS,
+            extra_instructions="## Plan\ndo it",
+            protected_paths=("plans/p.md", "plans/p.state.md"),
+        )
+        handlers = agent.handlers or {}
+
+        with self.assertRaises(ValueError) as raised:
+            handlers["write_file"](path="plans/p.md", content="wipe")
+        self.assertIn("tick_checklist_item", str(raised.exception))
+        with self.assertRaises(ValueError):
+            handlers["write_file"](path="./plans/p.state.md", content="wipe")
+        with self.assertRaises(ValueError):
+            handlers["edit_file"](
+                path="plans/p.md", start_line=1, end_line=1, content="x"
+            )
+
+        # Any other path still works, and the protected files were never created.
+        handlers["write_file"](path="plans/other.md", content="ok")
+        self.assertTrue((self.agent_dir / "plans" / "other.md").is_file())
+        self.assertFalse((self.agent_dir / "plans" / "p.md").exists())
+
+    def test_unprotected_agents_can_write_anything(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+
+        (agent.handlers or {})["write_file"](path="plans/p.md", content="ok")
+
+        self.assertTrue((self.agent_dir / "plans" / "p.md").is_file())
+
+    def test_budgets_and_sampling_are_forwarded(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                max_agent_loop=5,
+                max_tool_calls=9,
+                llm_agent_max_seconds=1.5,
+                default_temperature=0.2,
+            ),
+            TOOLS,
+        )
+        self.assertEqual(
+            agent.model_kwargs,
+            {"max_agent_loop": 5, "max_tool_calls": 9, "max_seconds": 1.5, "temperature": 0.2},
+        )
+
+    def test_optional_budget_and_temperature_are_omitted(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, max_agent_loop=200, max_tool_calls=25),
+            TOOLS,
+        )
+        self.assertEqual(agent.model_kwargs, {"max_agent_loop": 200, "max_tool_calls": 25})
+
+    def test_instructions_default_and_override(self) -> None:
+        self.assertEqual(
+            build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS).instructions,
+            DEFAULT_INSTRUCTIONS,
+        )
+        self.assertEqual(
+            build_agent(
+                _settings(llm_agent_dir=self.agent_dir, llm_agent_instructions="Be terse"),
+                TOOLS,
+            ).instructions,
+            "Be terse",
+        )
+
+    def test_configured_root_is_used_by_file_handlers(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        self.assertIsNotNone(agent.handlers)
+        agent.handlers["write_file"](path="hello.txt", content="hi")
+        self.assertEqual((self.agent_dir / "hello.txt").read_text(encoding="utf-8"), "hi")
+
+    def test_disabled_tools_do_not_create_root(self) -> None:
+        unused_root = Path(self._tmp.name) / "unused"
+        agent = build_agent(_settings(llm_agent_dir=unused_root, llm_agent_tools=False), None)
+        self.assertIsNone(agent.tools)
+        self.assertIsNone(agent.handlers)
+        self.assertFalse(unused_root.exists())
+
+    def test_cli_flags_parse_through_settings(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=[
+                    "--llm-agent-goal",
+                    "do it",
+                    "--llm-agent-tools",
+                    "false",
+                    "--max-agent-loop",
+                    "3",
+                ],
+                _env_file=None,
+                api_key="none",
+            )
+        self.assertEqual(settings.llm_agent_goal, "do it")
+        self.assertFalse(settings.llm_agent_tools)
+        self.assertEqual(settings.max_agent_loop, 3)
+
+    def test_verbose_loop_flag_parses(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-verbose-loop", "true"],
+                _env_file=None,
+                api_key="none",
+            )
+        self.assertTrue(settings.llm_agent_verbose_loop)
+
+
+class BuildSessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_verbose_loop_wires_the_progress_printer(self) -> None:
+        session = build_session(_settings(llm_agent_dir=self.agent_dir, llm_agent_verbose_loop=True))
+        self.assertIs(session.on_loop, run_agent._print_loop)
+
+    def test_verbose_loop_is_off_by_default(self) -> None:
+        session = build_session(_settings(llm_agent_dir=self.agent_dir))
+        self.assertIsNone(session.on_loop)
+
+    def test_explicit_override_wins_over_settings(self) -> None:
+        session = build_session(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_verbose_loop=True),
+            verbose_loop=False,
+        )
+        self.assertIsNone(session.on_loop)
+
+    def test_extra_instructions_reach_the_executor_agent(self) -> None:
+        session = build_session(
+            _settings(llm_agent_dir=self.agent_dir),
+            extra_instructions="## Plan\nfollow it",
+        )
+        self.assertTrue(session.agent.instructions.endswith("## Plan\nfollow it"))
+        self.assertIn(DEFAULT_INSTRUCTIONS, session.agent.instructions)
+
+    def test_planner_session_uses_the_planner_model(self) -> None:
+        session = run_agent.build_planner_session(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                model_name="openai/executor",
+                llm_agent_planner_model="openai/planner",
+            ),
+            "plans/p.md",
+        )
+        self.assertEqual(session.client.model_name, "openai/planner")
+        self.assertIn("plans/p.md", session.agent.instructions)
+
+    def test_planner_session_falls_back_to_the_executor_model(self) -> None:
+        session = run_agent.build_planner_session(
+            _settings(llm_agent_dir=self.agent_dir, model_name="openai/executor"),
+            "plans/p.md",
+        )
+        self.assertEqual(session.client.model_name, "openai/executor")
+
+    def test_plan_banner_fields_report_the_planner_model_and_budgets(self) -> None:
+        fields = run_agent._plan_fields(
+            _settings(
+                model_name="openai/executor",
+                api_base="http://executor/v1",
+                llm_agent_planner_model="openai/planner",
+                llm_agent_plan_max_loop=4,
+                llm_agent_plan_max_calls=6,
+            )
+        )
+        self.assertEqual(fields["model"], "openai/planner")
+        self.assertEqual(fields["api_base"], "http://executor/v1")
+        self.assertEqual(fields["max_agent_loop"], 4)
+        self.assertEqual(fields["max_tool_calls"], 6)
+
+    def test_run_fields_default_to_the_executor_model(self) -> None:
+        fields = run_agent._run_fields(_settings(model_name="openai/executor"))
+        self.assertEqual(fields["model"], "openai/executor")
+
+
+class ReportTests(unittest.TestCase):
+    def _run(self, **overrides: Any) -> RunResult:
+        values: dict[str, Any] = {
+            "status": RunStatus.COMPLETED,
+            "text": "done",
+            "iterations": 3,
+            "tool_calls_made": 4,
+            "elapsed_ms": 42700.0,
+            "usage": {"prompt_tokens": 812, "completion_tokens": 96, "total_tokens": 908},
+        }
+        values.update(overrides)
+        return RunResult(**values)
+
+    def test_report_shows_total_execution_time_and_tokens(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._report(self._run())
+
+        text = out.getvalue()
+        self.assertIn("[completed]", text)
+        self.assertIn("iterations=3", text)
+        self.assertIn("tool_calls=4", text)
+        self.assertIn("elapsed=42.7s", text)
+        self.assertIn("prompt=812 completion=96 total=908", text)
+
+    def test_report_marks_missing_timing_as_unknown(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._report(self._run(elapsed_ms=None, usage={}))
+
+        text = out.getvalue()
+        self.assertIn("elapsed=?", text)
+        # Unknown token counters are omitted rather than rendered as "prompt=?".
+        self.assertNotIn("tokens(", text)
+
+    def test_report_includes_stop_reason_and_error(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._report(
+                self._run(
+                    status=RunStatus.ABORTED,
+                    text=None,
+                    stop_reason="stagnation",
+                    error="stuck",
+                )
+            )
+
+        text = out.getvalue()
+        self.assertIn("[aborted]", text)
+        self.assertIn("stop_reason=stagnation", text)
+        self.assertIn("error=stuck", text)
+
+    def test_result_fields_mirror_the_report(self) -> None:
+        fields = run_agent._result_fields(self._run())
+        self.assertEqual(fields["iterations"], 3)
+        self.assertEqual(fields["tool_calls"], 4)
+        self.assertEqual(fields["elapsed"], "42.7s")
+        self.assertEqual(fields["tokens"], "prompt=812 completion=96 total=908")
+        self.assertNotIn("stop_reason", fields)
+
+
+class LoopPrinterTests(unittest.TestCase):
+    def _progress(self, **overrides: Any) -> LoopProgress:
+        values: dict[str, Any] = {
+            "iteration": 3,
+            "limit": 200,
+            "elapsed_ms": 1800.0,
+            "total_elapsed_ms": 5400.0,
+            "usage": {"prompt_tokens": 812, "completion_tokens": 96, "total_tokens": 908},
+            "cumulative_usage": {"prompt_tokens": 2000, "completion_tokens": 300, "total_tokens": 2300},
+            "tool_names": ["write_file"],
+            "text": "Creating the report now.",
+        }
+        values.update(overrides)
+        return LoopProgress(**values)
+
+    def test_header_shows_loop_metrics_and_the_message_below(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_loop(self._progress())
+
+        lines = out.getvalue().splitlines()
+        self.assertEqual(
+            lines[0],
+            "── loop 3/200 ── 1.8s (total 5.4s) ── 908 tokens (812 in / 96 out) "
+            "── tools: write_file",
+        )
+        self.assertEqual(lines[1], "   Creating the report now.")
+        # A blank line separates one loop block from the next.
+        self.assertEqual(lines[2], "")
+
+    def test_message_is_indented_and_multi_line(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_loop(self._progress(text="first\nsecond"))
+
+        self.assertEqual(
+            out.getvalue().splitlines()[1:3],
+            ["   first", "   second"],
+        )
+
+    def test_empty_message_on_a_tool_turn_is_explained(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_loop(self._progress(text=None))
+
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[1], "   (no message — the model only called a tool)")
+
+    def test_final_turn_does_not_repeat_the_answer(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_loop(
+                self._progress(tool_names=[], text="5°C in Quebec City.")
+            )
+
+        lines = out.getvalue().splitlines()
+        self.assertIn("tools: none", lines[0])
+        # The report prints the answer once; the loop block must not duplicate it.
+        self.assertNotIn("Quebec City", out.getvalue())
+
+
+class PlanPhaseTests(unittest.TestCase):
+    """The planning phase end to end, with only the model call faked."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def _settings(self, **overrides: Any) -> Settings:
+        return _settings(llm_agent_dir=self.agent_dir, **overrides)
+
+    def _session(
+        self,
+        *,
+        file_text: str | None = None,
+        answer: str | None = None,
+        status: RunStatus = RunStatus.COMPLETED,
+    ) -> Any:
+        session = mock.Mock()
+
+        def send(text: str) -> RunResult:
+            if status is RunStatus.COMPLETED and file_text is not None:
+                path = self.agent_dir / session.plan_target
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(file_text, encoding="utf-8")
+            return RunResult(status=status, text=answer, elapsed_ms=1200.0)
+
+        session.send.side_effect = send
+        return session
+
+    def _patched(self, session: Any) -> Any:
+        def build(settings: Settings, plan_target: str, **_kwargs: Any) -> Any:
+            session.plan_target = plan_target
+            return session
+
+        return mock.patch.object(run_agent, "build_planner_session", side_effect=build)
+
+    def test_plan_phase_uses_the_file_the_planner_wrote(self) -> None:
+        session = self._session(
+            file_text="# Plan\n\n## Steps\n1. go\n",
+            answer="summary the file does not need",
+        )
+        with self._patched(session), redirect_stdout(io.StringIO()) as out:
+            run, plan = run_agent._plan_phase(self._settings(), "do the thing", report_text=False)
+
+        self.assertEqual(run.status, RunStatus.COMPLETED)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertTrue(plan.path.startswith("plans/plan-"))
+        self.assertTrue(plan.path.endswith("-do-the-thing.md"))
+        self.assertEqual(plan.text, "# Plan\n\n## Steps\n1. go\n")
+        self.assertIn(f"plan saved to {plan.path}", out.getvalue())
+
+    def test_plan_phase_falls_back_to_the_answer_when_the_file_is_missing(self) -> None:
+        session = self._session(file_text=None, answer="## Goal\n\nship it")
+        with self._patched(session), self.assertLogs("agents.planner", level="WARNING"):
+            with redirect_stdout(io.StringIO()):
+                _, plan = run_agent._plan_phase(self._settings(), "goal", report_text=False)
+
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan.text, "## Goal\n\nship it")
+        # The answer is persisted so the executor can still tick the checklist.
+        self.assertTrue((self.agent_dir / plan.path).is_file())
+
+    def test_plan_phase_reports_failure_without_a_plan(self) -> None:
+        session = self._session(file_text="# Plan\n", status=RunStatus.FAILED)
+        with self._patched(session), redirect_stdout(io.StringIO()) as out:
+            run, plan = run_agent._plan_phase(self._settings(), "goal", report_text=False)
+
+        self.assertEqual(run.status, RunStatus.FAILED)
+        self.assertIsNone(plan)
+        self.assertIn("continuing without a plan", out.getvalue())
+        self.assertFalse((self.agent_dir / "plans").exists())
+
+    def test_plan_phase_can_print_the_plan_text(self) -> None:
+        session = self._session(file_text="# Plan\n", answer="# Plan\n")
+        with self._patched(session), redirect_stdout(io.StringIO()) as out:
+            _, plan = run_agent._plan_phase(self._settings(), "goal", report_text=True)
+
+        self.assertIsNotNone(plan)
+        self.assertIn("# Plan", out.getvalue())
+
+    def test_plan_status_comes_from_the_state_file(self) -> None:
+        path = self.agent_dir / "plans" / "p.state.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("- [x] a\n- [ ] b\n", encoding="utf-8")
+        out = io.StringIO()
+
+        with redirect_stdout(out):
+            run_agent._report_plan_status(
+                self._settings(),
+                planner.Plan(path="plans/p.md", text="", state="plans/p.state.md"),
+            )
+
+        self.assertEqual(
+            out.getvalue().strip(),
+            "plan status: 1/2 steps ticked (plans/p.state.md)",
+        )
+
+    def test_plan_status_is_silent_without_a_state_file(self) -> None:
+        out = io.StringIO()
+
+        with redirect_stdout(out):
+            run_agent._report_plan_status(
+                self._settings(), planner.Plan(path="plans/p.md", text="")
+            )
+
+        self.assertEqual(out.getvalue(), "")
+
+
+class PlanModeDispatchTests(unittest.TestCase):
+    """``_run_goal`` routing between the four planning modes."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.turns: list[dict[str, Any]] = []
+
+    def _settings(self, mode: str, **overrides: Any) -> Settings:
+        return _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_goal="build it",
+            llm_agent_plan_mode=mode,
+            **overrides,
+        )
+
+    def _turn(self, session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+        self.turns.append({"session": session, "text": text, "label": label})
+        return RunResult(
+            status=RunStatus.COMPLETED,
+            text=f"{label} answer",
+            iterations=1,
+            elapsed_ms=1000.0,
+        )
+
+    def _plan(self, status: RunStatus = RunStatus.COMPLETED) -> tuple[RunResult, planner.Plan | None]:
+        run = RunResult(status=status, text="# plan", elapsed_ms=500.0)
+        plan = planner.Plan(path="plans/plan-x.md", text="# plan") if status is RunStatus.COMPLETED else None
+        return run, plan
+
+    def test_off_mode_never_builds_a_planner(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase") as plan_phase, \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {})
+
+        self.assertEqual(code, 0)
+        plan_phase.assert_not_called()
+        build.assert_called_once()
+        self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+
+    def test_only_mode_stops_after_the_plan(self) -> None:
+        with mock.patch.object(run_agent, "build_session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(self._settings("only"), {})
+
+        self.assertEqual(code, 0)
+        build.assert_not_called()
+        self.assertEqual(self.turns, [])
+        self.assertIn("--llm-agent-plan-mode existing", out.getvalue())
+        self.assertIn("--llm-agent-plan-file plans/plan-x.md", out.getvalue())
+
+    def test_only_mode_fails_when_no_plan_is_produced(self) -> None:
+        failed = (RunResult(status=RunStatus.FAILED, elapsed_ms=100.0), None)
+        with mock.patch.object(run_agent, "build_session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=failed), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("only"), {})
+
+        self.assertEqual(code, 1)
+
+    def test_auto_mode_seeds_the_state_file_and_protects_the_records(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(self._settings("auto"), {})
+
+        self.assertEqual(code, 0)
+        extra = build.call_args.kwargs["extra_instructions"]
+        self.assertIn("plans/plan-x.md", extra)
+        self.assertIn("plans/plan-x.state.md", extra)
+        self.assertIn("tick_checklist_item", extra)
+        # The plan and its state file are the executor's records to read, not to write.
+        self.assertEqual(
+            build.call_args.kwargs["protected_paths"],
+            ("plans/plan-x.md", "plans/plan-x.state.md"),
+        )
+        self.assertTrue((self.agent_dir / "plans" / "plan-x.state.md").is_file())
+        self.assertIn("plan state plans/plan-x.state.md", out.getvalue())
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+        # Two phases ran, so the combined wall clock is reported once.
+        self.assertIn("total elapsed=1.5s (plan=500ms goal=1.0s)", out.getvalue())
+
+    def test_auto_mode_continues_without_a_plan_when_planning_fails(self) -> None:
+        failed = (RunResult(status=RunStatus.FAILED, elapsed_ms=100.0), None)
+        with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=failed), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("auto"), {})
+
+        self.assertEqual(code, 0)
+        self.assertEqual(build.call_args.kwargs["extra_instructions"], "")
+
+    def test_existing_mode_skips_the_planner(self) -> None:
+        plan = planner.Plan(path="plans/plan-x.md", text="# plan")
+        with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase") as plan_phase, \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=plan), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("existing"), {})
+
+        self.assertEqual(code, 0)
+        plan_phase.assert_not_called()
+        self.assertIn("## Plan", build.call_args.kwargs["extra_instructions"])
+        # A single phase, so no combined line is printed.
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+
+    def test_existing_mode_fails_when_no_plan_file_is_found(self) -> None:
+        with mock.patch.object(run_agent, "build_session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("existing"), {})
+
+        self.assertEqual(code, 2)
+        build.assert_not_called()
+        self.assertEqual(self.turns, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,326 @@
+"""Planning phase: plan naming, confinement, persistence and the planner agent. No network."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from agents import planner
+from core.config import Settings
+from tools.files.checklist import checklist_status, tick_checklist_item
+from tools.files.paths import PathSandbox
+
+FIXED_NOW = datetime(2026, 11, 30, 18, 45, 12)
+
+
+def _settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {"api_key": "none", "model_name": "test-model"}
+    values.update(overrides)
+    with mock.patch.dict(os.environ, {}, clear=True):
+        return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+
+class PlanFilenameTests(unittest.TestCase):
+    def test_name_carries_date_time_and_a_short_slug(self) -> None:
+        self.assertEqual(
+            planner.plan_filename("Create a simple product CRUD api", now=FIXED_NOW),
+            "plan-2026-11-30-1845-create-a-simple-product.md",
+        )
+
+    def test_seconds_do_not_affect_the_name(self) -> None:
+        later = FIXED_NOW.replace(second=59)
+        self.assertEqual(
+            planner.plan_filename("goal", now=FIXED_NOW),
+            planner.plan_filename("goal", now=later),
+        )
+
+
+class PlanPathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_defaults_to_the_plan_directory(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_plan_dir="plans")
+        target = planner.plan_path(settings, "write a report", now=FIXED_NOW)
+        self.assertEqual(target, "plans/plan-2026-11-30-1845-write-a-report.md")
+
+    def test_empty_plan_directory_keeps_the_file_at_the_root(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_plan_dir="")
+        target = planner.plan_path(settings, "write a report", now=FIXED_NOW)
+        self.assertEqual(target, "plan-2026-11-30-1845-write-a-report.md")
+
+    def test_explicit_file_wins(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_plan_file="custom/run.md")
+        self.assertEqual(planner.plan_path(settings, "anything", now=FIXED_NOW), "custom/run.md")
+
+    def test_absolute_plan_paths_are_rejected(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_plan_file="/etc/plan.md")
+        with self.assertRaises(ValueError):
+            planner.plan_path(settings, "goal", now=FIXED_NOW)
+
+    def test_parent_traversal_is_rejected(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_plan_file="../plan.md")
+        with self.assertRaises(ValueError):
+            planner.plan_path(settings, "goal", now=FIXED_NOW)
+
+
+class LatestPlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.plan_dir = self.agent_dir / "plans"
+        self.plan_dir.mkdir(parents=True)
+        self.settings = _settings(llm_agent_dir=self.agent_dir)
+
+    def test_returns_none_without_a_plan_directory(self) -> None:
+        settings = _settings(llm_agent_dir=Path(self._tmp.name) / "empty")
+        self.assertIsNone(planner.latest_plan(settings))
+
+    def test_returns_none_when_the_directory_has_no_plans(self) -> None:
+        self.assertIsNone(planner.latest_plan(self.settings))
+
+    def test_returns_the_newest_plan(self) -> None:
+        older = self.plan_dir / "plan-2026-11-01-0900-old.md"
+        newer = self.plan_dir / "plan-2026-11-02-0900-new.md"
+        for index, path in enumerate((older, newer)):
+            path.write_text("x", encoding="utf-8")
+            os.utime(path, (1_700_000_000 + index, 1_700_000_000 + index))
+
+        self.assertEqual(planner.latest_plan(self.settings), "plans/plan-2026-11-02-0900-new.md")
+
+    def test_ignores_files_that_are_not_plans(self) -> None:
+        (self.plan_dir / "notes.md").write_text("x", encoding="utf-8")
+        self.assertIsNone(planner.latest_plan(self.settings))
+
+
+class CapturePlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.sandbox = PathSandbox(self.agent_dir)
+
+    def test_uses_the_file_the_planner_wrote(self) -> None:
+        target = self.sandbox.root / "plans" / "p.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("# written by the planner", encoding="utf-8")
+
+        plan = planner.capture_plan(self.sandbox, "plans/p.md", "ignored answer")
+
+        self.assertEqual(plan.path, "plans/p.md")
+        self.assertEqual(plan.text, "# written by the planner")
+
+    def test_falls_back_to_the_final_answer_and_saves_it(self) -> None:
+        with self.assertLogs("agents.planner", level="WARNING"):
+            plan = planner.capture_plan(self.sandbox, "plans/p.md", "## Goal\n\nship it")
+
+        self.assertEqual(plan.text, "## Goal\n\nship it")
+        self.assertEqual(
+            (self.agent_dir / "plans" / "p.md").read_text(encoding="utf-8"),
+            "## Goal\n\nship it",
+        )
+
+    def test_fallback_strips_a_wrapping_markdown_fence(self) -> None:
+        with self.assertLogs("agents.planner", level="WARNING"):
+            plan = planner.capture_plan(self.sandbox, "p.md", "```markdown\n# Plan\n```")
+
+        self.assertEqual(plan.text, "# Plan")
+
+    def test_empty_answer_is_an_error(self) -> None:
+        with self.assertRaises(ValueError):
+            planner.capture_plan(self.sandbox, "plans/p.md", "   ")
+        self.assertFalse((self.agent_dir / "plans" / "p.md").exists())
+
+    def test_reading_a_missing_plan_raises(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            planner.read_plan(self.sandbox, "plans/missing.md")
+
+
+class PlannerAgentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_toolset_is_read_only_plus_write_file(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertEqual(names, list(planner.PLANNER_TOOL_NAMES))
+        self.assertEqual(set(agent.handlers or {}), set(planner.PLANNER_TOOL_NAMES))
+        # Nothing destructive reaches the planner.
+        for forbidden in ("edit_file", "delete_path", "move_path", "create_directory"):
+            self.assertNotIn(forbidden, agent.handlers or {})
+
+    def test_instructions_name_the_exact_plan_file(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+        self.assertIn("plans/p.md", agent.instructions)
+        self.assertIn("## Steps", agent.instructions)
+        self.assertIn("do not execute the task", agent.instructions.lower())
+
+    def test_planner_budgets_are_separate_from_the_executor(self) -> None:
+        agent = planner.build_planner(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                max_agent_loop=200,
+                max_tool_calls=50,
+                llm_agent_plan_max_loop=3,
+                llm_agent_plan_max_calls=7,
+            ),
+            plan_target="plans/p.md",
+        )
+        self.assertEqual(agent.model_kwargs, {"max_agent_loop": 3, "max_tool_calls": 7})
+
+    def test_default_temperature_is_forwarded_when_set(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir, default_temperature=0.1),
+            plan_target="plans/p.md",
+        )
+        self.assertEqual(agent.model_kwargs["temperature"], 0.1)
+
+
+PLAN_TEXT = """\
+# Plan: research the thing
+
+## Goal
+Ship it.
+
+## Understanding & Constraints
+- Only official sources.
+
+## Steps
+
+1. **Search the official catalogue**
+   - **Tool**: `web_search`
+   - **Purpose**: find every program
+2. **Write the document**
+   - Output at `results/thing.md`
+
+## Risks
+- Something may break.
+"""
+
+
+class PlanStatePathTests(unittest.TestCase):
+    def test_state_file_sits_next_to_the_plan(self) -> None:
+        self.assertEqual(planner.plan_state_path("plans/plan-x.md"), "plans/plan-x.state.md")
+
+    def test_plan_at_the_root_keeps_the_state_at_the_root(self) -> None:
+        self.assertEqual(planner.plan_state_path("plan-x.md"), "plan-x.state.md")
+
+    def test_non_markdown_plan_names_still_get_a_state_file(self) -> None:
+        self.assertEqual(planner.plan_state_path("plans/notes"), "plans/notes.state.md")
+
+
+class ExtractStepsTests(unittest.TestCase):
+    def test_numbered_steps_are_extracted_without_sub_bullets(self) -> None:
+        self.assertEqual(
+            planner.extract_steps(PLAN_TEXT),
+            ["Search the official catalogue", "Write the document"],
+        )
+
+    def test_only_the_steps_section_counts(self) -> None:
+        # The bullet under "## Risks" must not become a checklist item.
+        self.assertNotIn("Something may break", planner.extract_steps(PLAN_TEXT))
+
+    def test_bullets_are_used_when_no_step_is_numbered(self) -> None:
+        text = "## Steps\n- first move\n- second move\n"
+        self.assertEqual(planner.extract_steps(text), ["first move", "second move"])
+
+    def test_headings_without_steps_yield_nothing(self) -> None:
+        self.assertEqual(planner.extract_steps("# Plan\n\nno steps here\n"), [])
+
+    def test_long_steps_are_truncated_at_a_word_boundary(self) -> None:
+        text = "## Steps\n1. " + "word " * 60 + "\n"
+
+        step = planner.extract_steps(text)[0]
+
+        self.assertLessEqual(len(step), 140)
+        self.assertTrue(step.endswith("…"))
+        self.assertNotIn("wor…", step)
+
+
+class PrepareStateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.sandbox = PathSandbox(self.agent_dir)
+
+    def _state_text(self, target: str) -> str:
+        return (self.agent_dir / target).read_text(encoding="utf-8")
+
+    def test_one_item_per_step_and_a_pointer_to_the_plan(self) -> None:
+        plan = planner.Plan(path="plans/p.md", text=PLAN_TEXT)
+
+        target = planner.prepare_state(self.sandbox, plan)
+
+        self.assertEqual(target, "plans/p.state.md")
+        text = self._state_text(target)
+        self.assertIn("plans/p.md", text)
+        self.assertIn("- [ ] Search the official catalogue", text)
+        self.assertIn("- [ ] Write the document", text)
+        self.assertEqual(checklist_status(self.sandbox, target), (0, 2))
+
+    def test_seeded_items_can_be_ticked_by_the_existing_tool(self) -> None:
+        target = planner.prepare_state(
+            self.sandbox, planner.Plan(path="plans/p.md", text=PLAN_TEXT)
+        )
+
+        result = tick_checklist_item(self.sandbox, target, 2)
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(checklist_status(self.sandbox, target), (1, 2))
+
+    def test_seeding_resets_progress_from_a_previous_run(self) -> None:
+        plan = planner.Plan(path="plans/p.md", text=PLAN_TEXT)
+        target = planner.prepare_state(self.sandbox, plan)
+        tick_checklist_item(self.sandbox, target, 1)
+
+        planner.prepare_state(self.sandbox, plan)
+
+        self.assertEqual(checklist_status(self.sandbox, target), (0, 2))
+
+    def test_plan_without_parsable_steps_still_gets_one_item(self) -> None:
+        target = planner.prepare_state(
+            self.sandbox, planner.Plan(path="plans/p.md", text="# Plan\n\nnothing\n")
+        )
+
+        self.assertEqual(checklist_status(self.sandbox, target), (0, 1))
+
+    def test_fences_are_only_stripped_when_they_wrap_the_whole_answer(self) -> None:
+        self.assertEqual(planner.strip_fences("plain"), "plain")
+        self.assertEqual(planner.strip_fences("```\nbody\n```"), "body")
+        self.assertEqual(planner.strip_fences("```"), "```")
+
+
+class PlanInstructionsTests(unittest.TestCase):
+    def test_addendum_names_the_plan_and_its_state_file(self) -> None:
+        text = planner.plan_instructions("plans/p.md", "plans/p.state.md")
+
+        self.assertIn("## Plan to implement", text)
+        self.assertIn("plans/p.md", text)
+        self.assertIn("plans/p.state.md", text)
+        self.assertIn("starting at 1", text)
+
+    def test_addendum_forbids_rewriting_the_records(self) -> None:
+        text = planner.plan_instructions("plans/p.md", "plans/p.state.md")
+
+        self.assertIn("records, not deliverables", text)
+        self.assertIn("never rewrite", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

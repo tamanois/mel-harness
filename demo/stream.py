@@ -5,8 +5,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from client.llm_client import LLMClient
 from demo.prompts import PROMPT, SYSTEM_PROMPT
-from models.llm_client import LLMClient
 
 
 def run_stream(client: LLMClient) -> None:

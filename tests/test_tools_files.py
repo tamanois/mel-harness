@@ -1,0 +1,706 @@
+"""Tests for the sandboxed file tools in ``tools/files`` (no network)."""
+
+from __future__ import annotations
+
+import errno
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from stat import S_IMODE
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.files import FileTools  # noqa: E402
+from tools.files import operations as files_operations  # noqa: E402
+from tools.files import search as files_search  # noqa: E402
+from tools.files.checklist import (  # noqa: E402
+    CHECKLIST_TOOL,
+    checklist_status,
+    tick_checklist_item,
+)
+from tools.files.paths import PathSandbox  # noqa: E402
+
+
+class FileToolsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "agent_dir"
+        self.files = FileTools(self.root)
+
+    def _write(self, relative: str, text: str) -> Path:
+        path = self.files.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _link(self, target: str | Path, relative: str) -> Path:
+        link = self.files.root / relative
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(target), link)
+        return link
+
+    def test_root_is_created(self) -> None:
+        self.assertTrue(self.files.root.is_dir())
+
+    def test_root_parents_are_created(self) -> None:
+        nested = self.base / "a" / "b" / "agent_dir"
+        tools = FileTools(nested)
+        self.assertTrue(tools.root.is_dir())
+
+    def test_empty_root_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            FileTools("")
+
+    def test_root_that_is_a_file_is_rejected(self) -> None:
+        root_file = self.base / "not-a-directory"
+        root_file.write_text("x", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            FileTools(root_file)
+
+    def test_schemas_and_handlers_match(self) -> None:
+        names = {tool["function"]["name"] for tool in self.files.tools}
+        self.assertEqual(names, set(self.files.handlers))
+
+    def test_absolute_paths_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.files.write_file(str(self.base / "outside.txt"), "x")
+
+    def test_parent_traversal_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.files.write_file("../escape.txt", "x")
+        with self.assertRaises(ValueError):
+            self.files.read_file("sub/../../escape.txt")
+
+    def test_symlink_inside_root_is_allowed(self) -> None:
+        self._write("inside.txt", "hello")
+        self._link("inside.txt", "link.txt")
+        result = self.files.read_file("link.txt")
+        self.assertEqual(result["content"], "hello")
+
+    def test_symlink_escaping_root_is_rejected(self) -> None:
+        outside = self.base / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        self._link(outside, "escape.txt")
+        with self.assertRaises(ValueError):
+            self.files.read_file("escape.txt")
+
+    def test_symlink_loop_is_rejected(self) -> None:
+        self._link("b", "a")
+        self._link("a", "b")
+        with self.assertRaises(ValueError):
+            self.files.read_file("a")
+
+    def test_list_files_returns_metadata(self) -> None:
+        self._write("b.txt", "b")
+        self._write("sub/a.txt", "a")
+        result = self.files.list_files()
+        self.assertEqual(result["path"], ".")
+        self.assertEqual([entry["path"] for entry in result["entries"]], ["b.txt", "sub"])
+        self.assertEqual(result["entries"][0]["type"], "file")
+        self.assertEqual(result["entries"][1]["type"], "directory")
+        self.assertIn("modified", result["entries"][0])
+        self.assertFalse(result["truncated"])
+
+    def test_list_files_recursive(self) -> None:
+        self._write("sub/a.txt", "a")
+        result = self.files.list_files(recursive=True)
+        self.assertIn("sub/a.txt", [entry["path"] for entry in result["entries"]])
+
+    def test_recursive_listing_does_not_follow_symlinked_directories(self) -> None:
+        self._write("real/a.txt", "a")
+        self._link("real", "linkdir")
+        result = self.files.list_files(recursive=True)
+        paths = [entry["path"] for entry in result["entries"]]
+        self.assertIn("linkdir", paths)
+        self.assertIn("real/a.txt", paths)
+        self.assertNotIn("linkdir/a.txt", paths)
+
+    def test_list_files_truncates(self) -> None:
+        self._write("a.txt", "a")
+        self._write("b.txt", "b")
+        self._write("c.txt", "c")
+        with mock.patch.object(files_operations, "MAX_LIST_ENTRIES", 2):
+            result = self.files.list_files()
+        self.assertEqual(len(result["entries"]), 2)
+        self.assertTrue(result["truncated"])
+
+    def test_list_files_rejects_missing_and_file_paths(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            self.files.list_files("missing")
+        self._write("file.txt", "x")
+        with self.assertRaises(NotADirectoryError):
+            self.files.list_files("file.txt")
+
+    def test_search_names_finds_files_and_directories_case_insensitively(self) -> None:
+        self._write("Docs/ReadMe.md", "x")
+        self._write("src/report.txt", "x")
+        result = self.files.search_names("readme")
+        self.assertEqual([entry["path"] for entry in result["results"]], ["Docs/ReadMe.md"])
+        self.assertEqual(result["results"][0]["type"], "file")
+
+        result = self.files.search_names("SRC")
+        self.assertEqual([entry["path"] for entry in result["results"]], ["src"])
+        self.assertEqual(result["results"][0]["type"], "directory")
+
+    def test_search_names_respects_start_path_and_skips_symlinked_dirs(self) -> None:
+        self._write("real/target.txt", "x")
+        self._link("real", "linkdir")
+        result = self.files.search_names("target", path="real")
+        self.assertEqual([entry["path"] for entry in result["results"]], ["real/target.txt"])
+
+        result = self.files.search_names("target", path=".")
+        self.assertEqual([entry["path"] for entry in result["results"]], ["real/target.txt"])
+
+    def test_search_names_truncates_results_and_entries(self) -> None:
+        for index in range(3):
+            self._write(f"match-{index}.txt", "x")
+        result = self.files.search_names("match", max_results=2)
+        self.assertEqual(len(result["results"]), 2)
+        self.assertTrue(result["truncated"])
+
+        with mock.patch.object(files_search, "MAX_SEARCH_ENTRIES", 2):
+            result = self.files.search_names("zzz")
+        self.assertEqual(result["entries_scanned"], 2)
+        self.assertTrue(result["truncated"])
+
+    def test_search_names_rejects_invalid_inputs(self) -> None:
+        self._write("file.txt", "x")
+        with self.assertRaises(ValueError):
+            self.files.search_names("")
+        with self.assertRaises(ValueError):
+            self.files.search_names("x", max_results=0)
+        with self.assertRaises(FileNotFoundError):
+            self.files.search_names("x", path="missing")
+        with self.assertRaises(NotADirectoryError):
+            self.files.search_names("x", path="file.txt")
+        with self.assertRaises(ValueError):
+            self.files.search_names("x", path="../outside")
+
+    def test_search_content_finds_lines_case_insensitively(self) -> None:
+        self._write("notes.txt", "Alpha\nbeta ALPHA\nnothing\n")
+        result = self.files.search_content("alpha")
+        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual(result["results"][0]["path"], "notes.txt")
+        self.assertEqual(result["results"][0]["line"], 1)
+        self.assertEqual(result["results"][1]["line"], 2)
+        self.assertEqual(result["files_scanned"], 1)
+        self.assertFalse(result["truncated"])
+
+        result = self.files.search_content("ALPHA", path="notes.txt")
+        self.assertEqual(len(result["results"]), 2)
+
+    def test_search_content_skips_symlinks_and_binary_files(self) -> None:
+        self._write("real/target.txt", "needle\n")
+        self._link("real", "linkdir")
+        (self.files.root / "binary.bin").write_bytes(b"\xff\xfe")
+        (self.files.root / "nul.bin").write_bytes(b"needle\x00")
+        self._link("real/target.txt", "link.txt")
+
+        result = self.files.search_content("needle")
+        self.assertEqual([match["path"] for match in result["results"]], ["real/target.txt"])
+        self.assertGreaterEqual(result["files_skipped"], 3)
+
+    def test_search_content_truncates_results_files_and_bytes(self) -> None:
+        self._write("one.txt", "needle\nneedle\nneedle\n")
+        result = self.files.search_content("needle", max_results=2)
+        self.assertEqual(len(result["results"]), 2)
+        self.assertTrue(result["truncated"])
+
+        self._write("two.txt", "needle\n")
+        with mock.patch.object(files_search, "MAX_SEARCH_FILES", 1):
+            result = self.files.search_content("needle")
+        self.assertTrue(result["truncated"])
+
+        with mock.patch.object(files_search, "MAX_SEARCH_BYTES", 7):
+            result = self.files.search_content("needle")
+        self.assertTrue(result["truncated"])
+
+    def test_search_content_skips_oversized_files(self) -> None:
+        self._write("large.txt", "needle")
+        with mock.patch.object(files_search, "MAX_READ_BYTES", 3):
+            result = self.files.search_content("needle")
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["files_skipped"], 1)
+
+    def test_search_content_rejects_invalid_inputs(self) -> None:
+        self._write("file.txt", "x")
+        with self.assertRaises(ValueError):
+            self.files.search_content("")
+        with self.assertRaises(ValueError):
+            self.files.search_content("x", max_results=0)
+        with self.assertRaises(FileNotFoundError):
+            self.files.search_content("x", path="missing")
+        with self.assertRaises(ValueError):
+            self.files.search_content("x", path="../outside")
+
+    def test_read_file_returns_line_window(self) -> None:
+        self._write("notes.txt", "one\ntwo\nthree\n")
+        result = self.files.read_file("notes.txt", start_line=2, max_lines=1)
+        self.assertEqual(result["content"], "two")
+        self.assertEqual(result["start_line"], 2)
+        self.assertEqual(result["end_line"], 2)
+        self.assertEqual(result["total_lines"], 3)
+        self.assertTrue(result["truncated"])
+
+    def test_read_file_out_of_range_start(self) -> None:
+        self._write("notes.txt", "one\ntwo\n")
+        result = self.files.read_file("notes.txt", start_line=10)
+        self.assertEqual(result["content"], "")
+        self.assertEqual(result["end_line"], 9)
+        self.assertFalse(result["truncated"])
+
+    def test_read_file_rejects_binary_and_nul(self) -> None:
+        (self.files.root / "invalid.bin").write_bytes(b"\xff\xfe")
+        (self.files.root / "nul.bin").write_bytes(b"a\x00b")
+        with self.assertRaises(ValueError):
+            self.files.read_file("invalid.bin")
+        with self.assertRaises(ValueError):
+            self.files.read_file("nul.bin")
+
+    def test_read_file_rejects_oversize_file(self) -> None:
+        self._write("large.txt", "abcd")
+        with mock.patch.object(files_operations, "MAX_READ_BYTES", 3):
+            with self.assertRaises(ValueError):
+                self.files.read_file("large.txt")
+
+    def test_read_file_rejects_directories(self) -> None:
+        (self.files.root / "sub").mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.files.read_file("sub")
+        with self.assertRaises(ValueError):
+            self.files.read_file(".")
+
+    def test_read_file_rejects_missing_and_dangling_links(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            self.files.read_file("missing.txt")
+        self._link("missing-target", "dangling.txt")
+        with self.assertRaises(FileNotFoundError):
+            self.files.read_file("dangling.txt")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_read_and_write_reject_special_files(self) -> None:
+        os.mkfifo(self.files.root / "pipe")
+        with self.assertRaises(ValueError):
+            self.files.read_file("pipe")
+        with self.assertRaises(ValueError):
+            self.files.write_file("pipe", "x")
+
+    def test_write_file_creates_and_overwrites(self) -> None:
+        first = self.files.write_file("notes.txt", "hello")
+        self.assertTrue(first["created"])
+        self.assertEqual(first["bytes_written"], 5)
+        second = self.files.write_file("notes.txt", "bye")
+        self.assertFalse(second["created"])
+        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "bye")
+
+    def test_write_file_appends_and_creates_parents(self) -> None:
+        self.files.write_file("a/b/notes.txt", "one")
+        result = self.files.write_file("a/b/notes.txt", "two", append=True)
+        self.assertTrue(result["append"])
+        self.assertEqual((self.files.root / "a/b/notes.txt").read_text(encoding="utf-8"), "onetwo")
+
+    def test_write_file_rejects_oversize_content(self) -> None:
+        with mock.patch.object(files_operations, "MAX_WRITE_BYTES", 2):
+            with self.assertRaises(ValueError):
+                self.files.write_file("notes.txt", "abc")
+
+    def test_write_file_rejects_non_string_content(self) -> None:
+        with self.assertRaises(ValueError):
+            self.files.write_file("notes.txt", 123)  # type: ignore[arg-type]
+
+    def test_write_file_rejects_directory_and_dangling_link(self) -> None:
+        (self.files.root / "sub").mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.files.write_file("sub", "x")
+        self._link("missing-target", "dangling.txt")
+        with self.assertRaises(ValueError):
+            self.files.write_file("dangling.txt", "x")
+
+    def test_write_file_follows_safe_symlink(self) -> None:
+        target = self._write("target.txt", "old")
+        self._link("target.txt", "link.txt")
+        self.files.write_file("link.txt", "new")
+        self.assertEqual(target.read_text(encoding="utf-8"), "new")
+        self.assertTrue((self.files.root / "link.txt").is_symlink())
+
+    def test_edit_file_replaces_one_line(self) -> None:
+        self._write("notes.txt", "one\ntwo\nthree\n")
+        result = self.files.edit_file("notes.txt", 2, 2, "TWO")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "one\nTWO\nthree\n",
+        )
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["replaced_lines"], 1)
+        self.assertEqual(result["inserted_lines"], 1)
+        self.assertEqual(result["total_lines"], 3)
+
+    def test_edit_file_replaces_multiline_range(self) -> None:
+        self._write("notes.txt", "a\nb\nc\nd\n")
+        self.files.edit_file("notes.txt", 2, 3, "B\nC")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "a\nB\nC\nd\n",
+        )
+
+    def test_edit_file_inserts_before_first_line(self) -> None:
+        self._write("notes.txt", "one\ntwo\n")
+        self.files.edit_file("notes.txt", 1, 0, "zero")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "zero\none\ntwo\n",
+        )
+
+    def test_edit_file_inserts_in_middle(self) -> None:
+        self._write("notes.txt", "one\ntwo\n")
+        self.files.edit_file("notes.txt", 2, 1, "middle")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "one\nmiddle\ntwo\n",
+        )
+
+    def test_edit_file_appends_and_preserves_trailing_newline(self) -> None:
+        self._write("notes.txt", "one\ntwo\n")
+        self.files.edit_file("notes.txt", 3, 2, "three")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "one\ntwo\nthree\n",
+        )
+
+    def test_edit_file_appends_without_adding_trailing_newline(self) -> None:
+        self._write("notes.txt", "one\ntwo")
+        self.files.edit_file("notes.txt", 3, 2, "three")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "one\ntwo\nthree",
+        )
+
+    def test_edit_file_preserves_crlf_for_untouched_lines(self) -> None:
+        self._write("notes.txt", "one\r\ntwo\r\n")
+        self.files.edit_file("notes.txt", 2, 2, "TWO")
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_bytes(),
+            b"one\r\nTWO\r\n",
+        )
+
+    def test_edit_file_deletes_range_and_all_lines(self) -> None:
+        self._write("notes.txt", "a\nb\nc\nd\n")
+        self.files.edit_file("notes.txt", 2, 3, "")
+        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "a\nd\n")
+
+        self.files.edit_file("notes.txt", 1, 2, "")
+        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "")
+
+    def test_edit_file_empty_insertion_is_a_noop(self) -> None:
+        self._write("notes.txt", "one\ntwo\n")
+        result = self.files.edit_file("notes.txt", 2, 1, "")
+        self.assertFalse(result["changed"])
+        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+
+    def test_edit_file_rejects_invalid_ranges(self) -> None:
+        self._write("notes.txt", "one\ntwo\n")
+        for start, end in [(0, 0), (1, -1), (3, 1), (4, 3), (1, 3)]:
+            with self.assertRaises(ValueError):
+                self.files.edit_file("notes.txt", start, end, "x")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("notes.txt", "1", 0, "x")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            self.files.edit_file("notes.txt", 1, True, "x")  # type: ignore[arg-type]
+
+    def test_edit_file_rejects_missing_directory_and_dangling_links(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            self.files.edit_file("missing.txt", 1, 0, "x")
+        (self.files.root / "sub").mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.files.edit_file("sub", 1, 0, "x")
+        self._link("missing-target", "dangling.txt")
+        with self.assertRaises(FileNotFoundError):
+            self.files.edit_file("dangling.txt", 1, 0, "x")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_edit_file_rejects_special_files(self) -> None:
+        os.mkfifo(self.files.root / "pipe")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("pipe", 1, 0, "x")
+
+    def test_edit_file_rejects_binary_and_nul_content(self) -> None:
+        (self.files.root / "invalid.bin").write_bytes(b"\xff\xfe")
+        (self.files.root / "nul.bin").write_bytes(b"a\x00b")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("invalid.bin", 1, 0, "x")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("nul.bin", 1, 0, "x")
+        self._write("notes.txt", "ok")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("notes.txt", 1, 0, "\x00")
+
+    def test_edit_file_rejects_symlink_escape_and_edits_safe_symlink(self) -> None:
+        outside = self.base / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        self._link(outside, "escape.txt")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("escape.txt", 1, 1, "x")
+
+        target = self._write("target.txt", "old\n")
+        self._link("target.txt", "link.txt")
+        self.files.edit_file("link.txt", 1, 1, "new")
+        self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+        self.assertTrue((self.files.root / "link.txt").is_symlink())
+
+    def test_edit_file_rejects_oversize_result(self) -> None:
+        self._write("notes.txt", "x")
+        with mock.patch.object(files_operations, "MAX_WRITE_BYTES", 2):
+            with self.assertRaises(ValueError):
+                self.files.edit_file("notes.txt", 1, 1, "abc")
+
+    def test_edit_file_atomic_failure_keeps_original_and_cleans_temp(self) -> None:
+        self._write("notes.txt", "one\n")
+        with mock.patch.object(
+            files_operations.os,
+            "replace",
+            side_effect=OSError("disk full"),
+        ):
+            with self.assertRaises(OSError):
+                self.files.edit_file("notes.txt", 1, 1, "two")
+        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "one\n")
+        self.assertEqual(list(self.files.root.glob(".edit-*.tmp")), [])
+
+    def test_edit_file_preserves_mode(self) -> None:
+        path = self._write("notes.txt", "one\n")
+        path.chmod(0o640)
+        self.files.edit_file("notes.txt", 1, 1, "two")
+        self.assertEqual(S_IMODE(path.stat().st_mode), 0o640)
+
+    def test_create_directory_is_idempotent(self) -> None:
+        first = self.files.create_directory("a/b")
+        self.assertTrue(first["created"])
+        second = self.files.create_directory("a/b")
+        self.assertFalse(second["created"])
+        self.assertTrue((self.files.root / "a/b").is_dir())
+
+    def test_create_directory_rejects_file_conflict(self) -> None:
+        self._write("conflict", "x")
+        with self.assertRaises(FileExistsError):
+            self.files.create_directory("conflict")
+
+    def test_create_directory_allows_root(self) -> None:
+        result = self.files.create_directory(".")
+        self.assertEqual(result, {"path": ".", "created": False})
+
+    def test_delete_file_and_empty_directory(self) -> None:
+        self._write("file.txt", "x")
+        self.assertEqual(self.files.delete_path("file.txt")["type"], "file")
+        self.assertFalse((self.files.root / "file.txt").exists())
+
+        (self.files.root / "empty").mkdir()
+        self.assertEqual(self.files.delete_path("empty")["type"], "directory")
+        self.assertFalse((self.files.root / "empty").exists())
+
+    def test_delete_non_empty_directory_requires_recursive_flag(self) -> None:
+        self._write("dir/file.txt", "x")
+        with self.assertRaises(ValueError):
+            self.files.delete_path("dir")
+        self.assertTrue((self.files.root / "dir/file.txt").exists())
+
+        self.files.delete_path("dir", recursive=True)
+        self.assertFalse((self.files.root / "dir").exists())
+
+    def test_delete_symlink_preserves_target(self) -> None:
+        target = self._write("target.txt", "x")
+        self._link("target.txt", "link.txt")
+        result = self.files.delete_path("link.txt")
+        self.assertEqual(result["type"], "symlink")
+        self.assertTrue(target.exists())
+        self.assertFalse((self.files.root / "link.txt").is_symlink())
+
+    def test_delete_refuses_root_and_missing_paths(self) -> None:
+        with self.assertRaises(ValueError):
+            self.files.delete_path(".")
+        with self.assertRaises(FileNotFoundError):
+            self.files.delete_path("missing")
+
+    def test_boolean_arguments_are_validated(self) -> None:
+        self._write("dir/file.txt", "x")
+        with self.assertRaises(ValueError):
+            self.files.list_files(recursive="false")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            self.files.write_file("dir/file.txt", "y", append="false")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            self.files.delete_path("dir", recursive="false")  # type: ignore[arg-type]
+        self.assertTrue((self.files.root / "dir/file.txt").exists())
+
+    def test_move_file_and_create_destination_parent(self) -> None:
+        self._write("file.txt", "x")
+        result = self.files.move_path("file.txt", "nested/moved.txt")
+        self.assertEqual(result["source"], "file.txt")
+        self.assertEqual(result["destination"], "nested/moved.txt")
+        self.assertFalse((self.files.root / "file.txt").exists())
+        self.assertEqual((self.files.root / "nested/moved.txt").read_text(encoding="utf-8"), "x")
+
+    def test_move_directory(self) -> None:
+        self._write("dir/file.txt", "x")
+        self.files.move_path("dir", "moved")
+        self.assertTrue((self.files.root / "moved/file.txt").exists())
+
+    def test_move_rejects_existing_destination(self) -> None:
+        self._write("source.txt", "x")
+        self._write("destination.txt", "y")
+        with self.assertRaises(FileExistsError):
+            self.files.move_path("source.txt", "destination.txt")
+
+    def test_move_refuses_root_and_missing_source(self) -> None:
+        with self.assertRaises(ValueError):
+            self.files.move_path(".", "x")
+        self._write("file.txt", "x")
+        with self.assertRaises(ValueError):
+            self.files.move_path("file.txt", ".")
+        with self.assertRaises(FileNotFoundError):
+            self.files.move_path("missing.txt", "x")
+
+    def test_move_directory_into_itself_is_rejected(self) -> None:
+        (self.files.root / "dir").mkdir()
+        with self.assertRaises(ValueError):
+            self.files.move_path("dir", "dir/child")
+
+    def test_move_symlink_preserves_absolute_target(self) -> None:
+        target = self._write("target.txt", "x")
+        self._link("target.txt", "link.txt")
+        self.files.move_path("link.txt", "nested/link.txt")
+        moved = self.files.root / "nested/link.txt"
+        self.assertTrue(moved.is_symlink())
+        self.assertEqual(Path(os.readlink(moved)), target.resolve())
+        self.assertTrue(target.exists())
+        self.assertFalse((self.files.root / "link.txt").is_symlink())
+
+    def test_move_reports_cross_device_error(self) -> None:
+        self._write("source.txt", "x")
+        with mock.patch.object(
+            files_operations.os,
+            "rename",
+            side_effect=OSError(errno.EXDEV, "cross-device"),
+        ):
+            with self.assertRaises(ValueError):
+                self.files.move_path("source.txt", "destination.txt")
+        self.assertTrue((self.files.root / "source.txt").exists())
+
+
+class ChecklistToolTests(unittest.TestCase):
+    """The deterministic checklist tick used to keep a plan's status current."""
+
+    PLAN = (
+        "# Plan\n"
+        "\n"
+        "## Steps\n"
+        "1. write it\n"
+        "\n"
+        "## Checklist\n"
+        "- [ ] first item\n"
+        "- [ ] second item\n"
+        "* [x] third item\n"
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.sandbox = PathSandbox(Path(self._tmp.name) / "agent_dir")
+        self.path = self.sandbox.root / "plans" / "p.md"
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(self.PLAN, encoding="utf-8")
+
+    def _text(self) -> str:
+        return self.path.read_text(encoding="utf-8")
+
+    def test_ticks_the_requested_item_only(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", 2)
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["items"], 3)
+        self.assertEqual(result["index"], 2)
+        self.assertEqual(result["path"], "plans/p.md")
+        lines = self._text().splitlines()
+        self.assertIn("- [ ] first item", lines)
+        self.assertIn("- [x] second item", lines)
+        # Untouched neighbours and headings survive verbatim.
+        self.assertIn("* [x] third item", lines)
+        self.assertIn("## Steps", lines)
+        self.assertIn("1. write it", lines)
+
+    def test_counts_only_checklist_items(self) -> None:
+        # The numbered "1. write it" line must not be treated as an item.
+        tick_checklist_item(self.sandbox, "plans/p.md", 1)
+        self.assertIn("- [x] first item", self._text())
+
+    def test_unchecking_restores_the_box(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", 3, checked=False)
+
+        self.assertTrue(result["changed"])
+        self.assertIn("* [ ] third item", self._text())
+
+    def test_ticking_an_already_ticked_item_is_a_no_op(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", 3)
+
+        self.assertFalse(result["changed"])
+        self.assertEqual(self._text(), self.PLAN)
+
+    def test_unknown_index_is_rejected(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            tick_checklist_item(self.sandbox, "plans/p.md", 4)
+        self.assertIn("the file has 3", str(raised.exception))
+
+    def test_files_without_a_checklist_are_rejected(self) -> None:
+        (self.sandbox.root / "plain.md").write_text("# nothing here\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, "plain.md", 1)
+
+    def test_missing_file_and_bad_index_are_rejected(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            tick_checklist_item(self.sandbox, "plans/nope.md", 1)
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, "plans/p.md", 0)
+
+    def test_path_escapes_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, "../p.md", 1)
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, str(self.path), 1)
+
+    def test_leading_indentation_and_crlf_are_preserved(self) -> None:
+        nested = self.sandbox.root / "nested.md"
+        nested.write_bytes(b"  - [ ] nested item\r\n")
+
+        tick_checklist_item(self.sandbox, "nested.md", 1)
+
+        self.assertEqual(nested.read_bytes(), b"  - [x] nested item\r\n")
+
+    def test_file_mode_is_preserved(self) -> None:
+        self.path.chmod(0o640)
+
+        tick_checklist_item(self.sandbox, "plans/p.md", 1)
+
+        self.assertEqual(S_IMODE(self.path.stat().st_mode), 0o640)
+
+    def test_schema_declares_the_expected_parameters(self) -> None:
+        function = CHECKLIST_TOOL["function"]
+
+        self.assertEqual(function["name"], "tick_checklist_item")
+        self.assertEqual(set(function["parameters"]["properties"]), {"path", "index", "checked"})
+        self.assertEqual(set(function["parameters"]["required"]), {"path", "index"})
+
+    def test_status_counts_ticked_and_total_items(self) -> None:
+        self.assertEqual(checklist_status(self.sandbox, "plans/p.md"), (1, 3))
+
+        tick_checklist_item(self.sandbox, "plans/p.md", 1)
+
+        self.assertEqual(checklist_status(self.sandbox, "plans/p.md"), (2, 3))
+
+    def test_status_of_a_missing_file_is_empty(self) -> None:
+        self.assertEqual(checklist_status(self.sandbox, "plans/missing.md"), (0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

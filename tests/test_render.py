@@ -8,9 +8,9 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from config import Settings
+from client.llm_client import LLMClient, LLMResult
+from core.config import Settings
 from demo.render import show_result
-from models.llm_client import LLMClient, LLMResult
 
 
 def _client(*, show_thinking: bool) -> LLMClient:

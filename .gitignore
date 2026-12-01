@@ -28,6 +28,10 @@ wheels/
 pip-log.txt
 pip-delete-this-directory.txt
 
+# Application logs
+*.log
+logs/
+
 # Unit test / coverage reports
 htmlcov/
 .tox/
@@ -66,3 +70,6 @@ pyvenv.cfg
 .idea/
 .vscode/
 *.swp
+
+
+agent_dir/

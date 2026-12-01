@@ -9,11 +9,11 @@ from contextlib import redirect_stdout
 from typing import Any
 from unittest import mock
 
-from config import Settings
+from client import llm_client as llm_client_module
+from client.llm_client import LLMClient
+from core.config import Settings
 from demo.chat import run_chat
 from demo.prompts import PROMPT, SYSTEM_PROMPT
-from models import llm_client as llm_client_module
-from models.llm_client import LLMClient
 
 
 class _Message:

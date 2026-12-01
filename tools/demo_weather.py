@@ -1,3 +1,7 @@
+"""Offline demo tool: a fake weather lookup used by the chat/tool demos."""
+
+from __future__ import annotations
+
 from typing import Any
 
 WEATHER_TOOL: dict[str, Any] = {
@@ -13,5 +17,7 @@ WEATHER_TOOL: dict[str, Any] = {
     },
 }
 
+
 def get_weather(city: str) -> dict[str, Any]:
+    """Return a canned forecast so the demo never needs the network."""
     return {"city": city, "temperature_c": 21, "conditions": "clear"}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from models.llm_client import LLMClient, LLMResult
+from client.llm_client import LLMClient, LLMResult
 
 
 def format_metrics(result: LLMResult) -> str:

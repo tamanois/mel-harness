@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
+from client.llm_client import LLMClient
 from demo.prompts import PROMPT, SYSTEM_PROMPT
 from demo.render import show_result
-from models.llm_client import LLMClient
+from tools.demo_weather import WEATHER_TOOL, get_weather
+from tools.web import GET_TIME_TOOL, get_time
 
 
 def run_chat(
@@ -19,5 +21,11 @@ def run_chat(
 ) -> None:
     show_result(
         client,
-        client.complete(prompt or PROMPT, system=system or SYSTEM_PROMPT, images=images),
+        client.complete(
+            prompt or PROMPT,
+            system=system or SYSTEM_PROMPT,
+            images=images,
+            tools=[WEATHER_TOOL, GET_TIME_TOOL],
+            handlers={"get_weather": get_weather, "get_time": get_time},
+        ),
     )

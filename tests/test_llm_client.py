@@ -11,10 +11,10 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from config import Settings
-from models import llm_client as llm_client_module
-from models.errors import LLMError, LLMToolLoopError
-from models.llm_client import LLMClient
+from client import llm_client as llm_client_module
+from client.llm_client import LLMClient
+from core.config import Settings
+from core.errors import LLMError, LLMToolLoopError
 
 WEATHER_TOOL: dict[str, Any] = {
     "type": "function",
@@ -114,10 +114,11 @@ def _client(**overrides: Any) -> LLMClient:
         "enable_thinking": None,
         "num_retries": 0,
         "log_payloads": False,
-        "max_tool_iterations": 8,
-        "max_tool_calls": 200,
+        "max_agent_loop": 200,
+        "max_tool_calls": 25,
         "max_consecutive_tool_errors": 3,
         "max_identical_tool_calls": 4,
+        "max_stagnant_rounds": 3,
     }
     values.update(overrides)
     # _cli_parse_args=[] stops Settings from consuming unittest's argv.
@@ -319,13 +320,15 @@ class MessageTests(unittest.TestCase):
                 [{"role": "user", "content": "hi"}],
                 tools=[WEATHER_TOOL],
                 handlers={"get_weather": lambda city: city},
-                max_iterations=3,
+                max_agent_loop=3,
                 max_tool_calls=5,
+                max_stagnant_rounds=4,
             )
 
         kwargs = call.call_args.kwargs
-        self.assertNotIn("max_iterations", kwargs)
+        self.assertNotIn("max_agent_loop", kwargs)
         self.assertNotIn("max_tool_calls", kwargs)
+        self.assertNotIn("max_stagnant_rounds", kwargs)
 
     def test_images_are_attached_to_the_trailing_user_message(self) -> None:
         part = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}
@@ -382,6 +385,105 @@ class RedactionTests(unittest.TestCase):
         )
 
 
+class LoggingTests(unittest.TestCase):
+    def test_single_turn_logs_request_and_response_at_info(self) -> None:
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("ok")):
+            with self.assertLogs("client.llm_client", level="INFO") as logs:
+                _client().complete("hello")
+
+        output = "\n".join(logs.output)
+        self.assertIn("llm request model=test-model", output)
+        self.assertIn("llm response model=fake-model", output)
+
+    def test_payloads_are_only_logged_when_enabled(self) -> None:
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("ok")):
+            with self.assertLogs("client.llm_client", level="DEBUG") as logs:
+                _client().complete("hello")
+        self.assertNotIn("llm request payload", "\n".join(logs.output))
+
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("ok")):
+            with self.assertLogs("client.llm_client", level="DEBUG") as logs:
+                _client(log_payloads=True).complete("hello")
+        self.assertIn("llm request payload", "\n".join(logs.output))
+
+    def test_request_failure_logs_translated_error(self) -> None:
+        with mock.patch.object(llm_client_module, "completion", side_effect=RuntimeError("boom")):
+            with self.assertLogs("client.llm_client", level="ERROR") as logs:
+                with self.assertRaises(LLMError):
+                    _client().complete("hello")
+
+        output = "\n".join(logs.output)
+        self.assertIn("llm request failed", output)
+        self.assertIn("LLMError", output)
+        self.assertIn("original=RuntimeError", output)
+
+    def test_tool_loop_lifecycle_is_logged_at_info(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("call_1", "get_weather", {"city": "Lisbon"})),
+            _response("Sunny."),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            with self.assertLogs("client.llm_client", level="INFO") as logs:
+                _client().complete(
+                    [{"role": "user", "content": "weather?"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                )
+
+        output = "\n".join(logs.output)
+        self.assertIn("tool loop start", output)
+        self.assertIn("tool loop agent_loop 1/", output)
+        self.assertIn("assistant requested 1 tool call(s)", output)
+        self.assertIn("tool call -> get_weather", output)
+        self.assertIn("tool result <- get_weather", output)
+        self.assertIn("tool loop finished", output)
+
+    def test_non_object_tool_arguments_log_a_warning(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("call_1", "get_weather", "{bad")),
+            _response("ok"),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            with self.assertLogs("client.llm_client", level="WARNING") as logs:
+                _client().complete(
+                    [{"role": "user", "content": "weather?"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: city},
+                )
+
+        self.assertIn("non-object arguments", "\n".join(logs.output))
+
+    def test_thinking_token_estimate_logs_debug(self) -> None:
+        message = _Message("answer")
+        message.model_extra = {"reasoning_content": "because..."}
+        with mock.patch.object(llm_client_module, "completion", return_value=_Response(message)):
+            with mock.patch.object(llm_client_module, "token_counter", return_value=42):
+                with self.assertLogs("client.llm_client", level="DEBUG") as logs:
+                    _client().complete("hello")
+
+        self.assertIn("thinking tokens estimated", "\n".join(logs.output))
+
+    def test_stream_logs_lifecycle(self) -> None:
+        chunks = [_StreamChunk("Hello"), _StreamChunk(" world", finish_reason="stop")]
+        with mock.patch.object(llm_client_module, "completion", return_value=iter(chunks)):
+            with self.assertLogs("client.llm_client", level="INFO") as logs:
+                list(_client().stream([{"role": "user", "content": "hi"}]))
+
+        output = "\n".join(logs.output)
+        self.assertIn("llm stream start", output)
+        self.assertIn("llm stream finished", output)
+        self.assertIn("chunks=2", output)
+
+    def test_stream_first_delta_logged_at_debug(self) -> None:
+        with mock.patch.object(
+            llm_client_module, "completion", return_value=iter([_StreamChunk("hi")])
+        ):
+            with self.assertLogs("client.llm_client", level="DEBUG") as logs:
+                list(_client().stream([{"role": "user", "content": "hi"}]))
+
+        self.assertIn("llm stream first delta after", "\n".join(logs.output))
+
+
 class ToolLoopTests(unittest.TestCase):
     def test_tool_call_is_executed_and_fed_back(self) -> None:
         calls: list[str] = []
@@ -410,49 +512,66 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(messages[-1]["role"], "tool")
         self.assertEqual(messages[-1]["tool_call_id"], "call_1")
 
-    def test_max_iterations_guard(self) -> None:
+    def test_max_agent_loop_guard_aborts(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
             with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().complete(
+                _client(max_stagnant_rounds=10).complete(
                     [{"role": "user", "content": "loop"}],
                     tools=[WEATHER_TOOL],
-                    handlers={"get_weather": lambda city: city},
-                    max_iterations=2,
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_agent_loop=2,
                 )
 
-        self.assertEqual(ctx.exception.stop_reason, "max_iterations")
+        self.assertEqual(ctx.exception.stop_reason, "max_agent_loop")
         self.assertEqual(ctx.exception.iterations, 2)
 
-    def test_identical_call_guard(self) -> None:
-        always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
-        with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
-            with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().complete(
-                    [{"role": "user", "content": "loop"}],
-                    tools=[WEATHER_TOOL],
-                    handlers={"get_weather": lambda city: city},
-                    max_iterations=10,
-                    max_identical_tool_calls=2,
-                )
+    def test_identical_call_guard_blocks_and_continues(self) -> None:
+        same_call = _ToolCall("call_x", "get_weather", {"city": "X"})
+        responses = [
+            _tool_response(same_call),
+            _tool_response(same_call),
+            _tool_response(same_call),
+            _response("Done."),
+        ]
+        calls: list[str] = []
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: calls.append(city) or {"city": city}},
+                max_identical_tool_calls=2,
+            )
 
-        self.assertEqual(ctx.exception.stop_reason, "repeated_tool_call")
+        self.assertEqual(calls, ["X", "X"])
+        self.assertEqual(result.text, "Done.")
+        self.assertEqual(result.tool_calls_made, 2)
+        self.assertIn("repeated identical tool call", str(result.messages))
+        self.assertIn("blocked because it repeated", str(result.messages))
 
-    def test_tool_call_budget_guard(self) -> None:
-        two_calls = _tool_response(
-            _ToolCall("a", "get_weather", {"city": "A"}),
-            _ToolCall("b", "get_weather", {"city": "B"}),
-        )
-        with mock.patch.object(llm_client_module, "completion", return_value=two_calls):
-            with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().complete(
-                    [{"role": "user", "content": "loop"}],
-                    tools=[WEATHER_TOOL],
-                    handlers={"get_weather": lambda city: city},
-                    max_tool_calls=1,
-                )
+    def test_tool_call_budget_guard_blocks_and_continues(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _tool_response(
+                _ToolCall("b", "get_weather", {"city": "B"}),
+                _ToolCall("c", "get_weather", {"city": "C"}),
+            ),
+            _response("Done."),
+        ]
+        calls: list[str] = []
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client().complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: calls.append(city) or {"city": city}},
+                max_tool_calls=1,
+            )
 
-        self.assertEqual(ctx.exception.stop_reason, "max_tool_calls")
+        self.assertEqual(calls, ["A"])
+        self.assertEqual(result.tool_calls_made, 1)
+        self.assertEqual(result.text, "Done.")
+        self.assertIn("tool call budget reached", str(result.messages))
+        self.assertIn("max_tool_calls=1", str(result.messages))
 
     def test_unknown_tool_becomes_error_message(self) -> None:
         responses = [
@@ -488,21 +607,104 @@ class ToolLoopTests(unittest.TestCase):
         messages = result.messages or []
         self.assertIn("RuntimeError", messages[-1]["content"])
 
-    def test_consecutive_error_guard(self) -> None:
+    def test_consecutive_error_guard_warns_and_continues(self) -> None:
         def explode(city: str) -> None:
-            raise RuntimeError("down")
+            raise RuntimeError(f"down for {city}")
 
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+            _tool_response(_ToolCall("c", "get_weather", {"city": "C"})),
+            _response("Done."),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": explode},
+                max_consecutive_tool_errors=2,
+            )
+
+        self.assertEqual(result.text, "Done.")
+        self.assertEqual(result.tool_calls_made, 3)
+        self.assertIn("2 consecutive tool calls failed", str(result.messages))
+        self.assertIn("Last error", str(result.messages))
+
+    def test_max_seconds_guard_warns_and_continues(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _response("Done."),
+        ]
+        with mock.patch.object(
+            llm_client_module.time,
+            "monotonic",
+            side_effect=[0.0, 0.0, 2.0],
+        ):
+            with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+                result = _client(max_stagnant_rounds=10).complete(
+                    [{"role": "user", "content": "loop"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_seconds=1,
+                )
+
+        self.assertEqual(result.text, "Done.")
+        self.assertIn("max_seconds=1", str(result.messages))
+
+    def test_stagnation_guard_aborts_repeated_round(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
             with self.assertRaises(LLMToolLoopError) as ctx:
-                _client().complete(
+                _client(max_stagnant_rounds=3).complete(
                     [{"role": "user", "content": "loop"}],
                     tools=[WEATHER_TOOL],
-                    handlers={"get_weather": explode},
-                    max_consecutive_tool_errors=2,
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_agent_loop=20,
+                    max_tool_calls=100,
+                    max_identical_tool_calls=100,
                 )
 
-        self.assertEqual(ctx.exception.stop_reason, "tool_errors")
+        self.assertEqual(ctx.exception.stop_reason, "stagnation")
+        self.assertEqual(ctx.exception.iterations, 3)
+
+    def test_stagnation_guard_detects_alternating_cycle(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+        ] * 3
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            with self.assertRaises(LLMToolLoopError) as ctx:
+                _client(max_stagnant_rounds=3).complete(
+                    [{"role": "user", "content": "loop"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_agent_loop=20,
+                    max_tool_calls=100,
+                    max_identical_tool_calls=100,
+                )
+
+        self.assertEqual(ctx.exception.stop_reason, "stagnation")
+        self.assertEqual(ctx.exception.iterations, 6)
+
+    def test_stagnation_warning_does_not_block_a_broken_cycle(self) -> None:
+        repeated = _tool_response(_ToolCall("a", "get_weather", {"city": "A"}))
+        responses = [
+            repeated,
+            repeated,
+            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+            _response("Done."),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client(max_stagnant_rounds=3).complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                max_agent_loop=20,
+                max_identical_tool_calls=100,
+            )
+
+        self.assertEqual(result.text, "Done.")
+        self.assertIn("same tool-call/result cycle", str(result.messages))
 
     def test_missing_handler_is_rejected_up_front(self) -> None:
         with self.assertRaises(ValueError):
@@ -511,6 +713,84 @@ class ToolLoopTests(unittest.TestCase):
                 tools=[WEATHER_TOOL],
                 handlers={},
             )
+
+
+class LoopMetricsTests(unittest.TestCase):
+    def test_loop_reports_elapsed_time_and_cumulative_tokens(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("call_1", "get_weather", {"city": "Lisbon"})),
+            _response("It is 21C."),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client().complete(
+                [{"role": "user", "content": "weather?"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+            )
+
+        self.assertIsNotNone(result.elapsed_ms)
+        self.assertGreaterEqual(result.elapsed_ms or 0, 0.0)
+        # Two responses, each reporting 1/1/2 tokens.
+        self.assertEqual(
+            result.cumulative_usage,
+            {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4},
+        )
+
+    def test_single_turn_reports_latency_and_usage(self) -> None:
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("hi")):
+            result = _client().complete("hello")
+
+        self.assertEqual(result.elapsed_ms, result.latency_ms)
+        self.assertEqual(result.cumulative_usage["total_tokens"], 2)
+
+    def test_on_loop_is_called_once_per_agent_loop(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("call_1", "get_weather", {"city": "Lisbon"})),
+            _response("It is 21C."),
+        ]
+        progress: list[Any] = []
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            _client().complete(
+                [{"role": "user", "content": "weather?"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                on_loop=progress.append,
+            )
+
+        self.assertEqual([item.iteration for item in progress], [1, 2])
+        self.assertEqual(progress[0].limit, 200)
+        self.assertEqual(progress[0].tool_names, ["get_weather"])
+        self.assertEqual(progress[1].tool_names, [])
+        self.assertEqual(progress[1].text, "It is 21C.")
+        self.assertEqual(progress[1].cumulative_usage["total_tokens"], 4)
+        self.assertGreaterEqual(progress[1].total_elapsed_ms, progress[1].elapsed_ms)
+
+    def test_on_loop_runs_before_a_guard_abort(self) -> None:
+        always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
+        progress: list[Any] = []
+        with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
+            with self.assertRaises(LLMToolLoopError) as ctx:
+                _client(max_stagnant_rounds=3).complete(
+                    [{"role": "user", "content": "loop"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_agent_loop=20,
+                    max_tool_calls=100,
+                    max_identical_tool_calls=100,
+                    on_loop=progress.append,
+                )
+
+        self.assertEqual([item.iteration for item in progress], [1, 2, 3])
+        self.assertIsNotNone(ctx.exception.elapsed_ms)
+        self.assertGreater(ctx.exception.usage.get("total_tokens", 0), 0)
+
+    def test_on_loop_is_not_forwarded_to_litellm(self) -> None:
+        with mock.patch.object(
+            llm_client_module, "_completion", return_value=_response("hi")
+        ) as completion:
+            _client().complete("hello", on_loop=lambda progress: None)
+
+        self.assertNotIn("on_loop", completion.call_args.kwargs)
 
 
 if __name__ == "__main__":

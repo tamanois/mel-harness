@@ -1,0 +1,80 @@
+"""The ``FileTools`` façade wiring schemas to sandboxed handlers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from tools.files import operations
+from tools.files.paths import PathSandbox
+from tools.files.schemas import TOOL_SCHEMAS
+from tools.files.search import search_content, search_names
+
+
+class FileTools:
+    """A set of file handlers confined to one workspace root."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.sandbox = PathSandbox(root)
+
+    @property
+    def root(self) -> Path:
+        """The resolved workspace root every handler is confined to."""
+        return self.sandbox.root
+
+    @property
+    def tools(self) -> list[dict[str, Any]]:
+        """The tool schemas declared by this toolbox."""
+        return list(TOOL_SCHEMAS)
+
+    @property
+    def handlers(self) -> dict[str, Callable[..., Any]]:
+        """The handler map expected by ``LLMClient.complete(..., handlers=...)``."""
+        return {
+            "list_files": self.list_files,
+            "search_names": self.search_names,
+            "search_content": self.search_content,
+            "read_file": self.read_file,
+            "write_file": self.write_file,
+            "edit_file": self.edit_file,
+            "create_directory": self.create_directory,
+            "delete_path": self.delete_path,
+            "move_path": self.move_path,
+        }
+
+    def list_files(self, path: str = ".", recursive: bool = False) -> dict[str, Any]:
+        """List entries under ``path`` without escaping symlinked directories."""
+        return operations.list_files(self.sandbox, path, recursive)
+
+    def search_names(self, query: str, path: str = ".", max_results: int = 50) -> dict[str, Any]:
+        """Search file and directory names with a case-insensitive substring."""
+        return search_names(self.sandbox, query, path, max_results)
+
+    def search_content(self, query: str, path: str = ".", max_results: int = 20) -> dict[str, Any]:
+        """Search inside UTF-8 text files with a case-insensitive substring."""
+        return search_content(self.sandbox, query, path, max_results)
+
+    def read_file(self, path: str, start_line: int = 1, max_lines: int = 200) -> dict[str, Any]:
+        """Read a bounded UTF-8 line window from a file."""
+        return operations.read_file(self.sandbox, path, start_line, max_lines)
+
+    def write_file(self, path: str, content: str, append: bool = False) -> dict[str, Any]:
+        """Create, overwrite or append a UTF-8 text file."""
+        return operations.write_file(self.sandbox, path, content, append)
+
+    def edit_file(self, path: str, start_line: int, end_line: int, content: str) -> dict[str, Any]:
+        """Replace, insert or delete whole lines in an existing text file."""
+        return operations.edit_file(self.sandbox, path, start_line, end_line, content)
+
+    def create_directory(self, path: str) -> dict[str, Any]:
+        """Create a directory and any missing parents."""
+        return operations.create_directory(self.sandbox, path)
+
+    def delete_path(self, path: str, recursive: bool = False) -> dict[str, Any]:
+        """Delete a file, symlink or directory inside the workspace."""
+        return operations.delete_path(self.sandbox, path, recursive)
+
+    def move_path(self, source: str, destination: str) -> dict[str, Any]:
+        """Move or rename an entry, preserving symlinks without following them."""
+        return operations.move_path(self.sandbox, source, destination)

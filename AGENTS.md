@@ -6,24 +6,29 @@ Guidelines for AI coding agents working in this repository. Read this before cha
 
 A synchronous, opinionated wrapper around `litellm.completion`. The library surface is deliberately
 small: `LLMClient.complete()` (chat, images, tool loop) and `.stream()`, the result dataclasses, and an
-exception hierarchy in `models/errors.py`. `main.py` is a scratch demo entry point; the demo code
-lives in `demo/`.
+exception hierarchy in `core/errors.py`. A thin `agents/` package (`Agent`, `ChatSession`,
+`RunResult`) adds conversational persistence on top of `complete()` — it composes the tool loop
+rather than reimplementing it. `main.py` is a launcher only; the demo entry point lives in
+`cli/demo.py` and the demo runners in `demo/`.
 
 ## Golden rules
 
 1. **Sync only.** Do not introduce `asyncio` or `litellm.acompletion`. The whole API is synchronous by design.
-2. **Callers never import litellm.** litellm types and exceptions stop at `models/llm_client.py`.
+2. **Callers never import litellm.** litellm types and exceptions stop at `client/llm_client.py`.
 3. **Smallest coherent diff.** No opportunistic refactors, reformatting, or renames while fixing something else.
 4. **Reuse before adding.** Extend `_build_kwargs`, `_translate`, `_to_result`, `_run_handler` rather than
    creating parallel paths.
-5. **Every new setting needs two edits**: a field in `config.py` *and* a documented key in `.env.example`.
+5. **Every new setting needs two edits**: a field in `core/config.py` *and* a documented key in `.env.example`.
    `tests/test_config.py` enforces parity and will fail otherwise.
 6. **Pin every dependency** with `~=` in `requirements.txt`. No new runtime dependency without a one-line justification comment.
 7. **Never log secrets.** `api_key` is redacted in `_redact`; payload logging stays behind `LOG_PAYLOADS`.
    Image `data:` URLs are truncated in logged payloads — never add a path that prints base64.
 8. **No dead code**: remove unused imports, prints, commented blocks.
 9. **Images leave as data URLs.** Local paths, HTTP(S) URLs and `data:` URLs are normalized in
-   `models/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
+   `client/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
+10. **File tools stay inside `LLM_AGENT_DIR`.** Reject absolute paths and `..`; symlinks are allowed
+    only when their resolved target is inside the root. Delete/move act on the link itself. The
+    confinement lives in `tools/files/paths.py::PathSandbox` — add new file tools through it.
 
 ## Commands
 
@@ -33,10 +38,14 @@ lives in `demo/`.
 LLM_DEMO_STREAM=true .venv/bin/python main.py        # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py         # tool-calling demo
 LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
+.venv/bin/python cli/run_agent.py --llm-agent-goal "goal"  # agent entry point (real endpoint)
+.venv/bin/python cli/run_agent.py --llm-agent-goal "goal" --llm-agent-plan-mode only  # write a plan, stop
+.venv/bin/python cli/run_agent.py --llm-agent-goal "goal" --llm-agent-plan-mode existing  # run that plan
+.venv/bin/python cli/smoke_agent.py              # agent smoke test (real endpoint)
 ```
 
-VS Code tasks: `Run unit tests`, `Run demo (chat)`, `Run demo (stream)`, `Run demo (thinking visible)`,
-`Run demo (image)`.
+VS Code tasks: `Run unit tests`, `Run agent (goal)`, `Run agent smoke test`, `Run demo (chat)`,
+`Run demo (stream)`, `Run demo (thinking visible)`, `Run demo (image)`.
 
 Always use the venv interpreter; never `python3` from PATH.
 
@@ -44,14 +53,44 @@ Always use the venv interpreter; never `python3` from PATH.
 
 | File | Responsibility |
 | --- | --- |
-| `config.py` | `Settings` (pydantic-settings): env vars, `.env`, CLI, frozen |
-| `models/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
-| `models/images.py` | Image download → EXIF fix → resize → data URL; `image_part` content helper |
-| `models/errors.py` | `LLMError` hierarchy, `LLMImageError`, `LLMToolLoopError` (carries partial transcript) |
+| `core/config.py` | `Settings` (pydantic-settings): env vars, `.env`, CLI, frozen |
+| `core/errors.py` | `LLMError` hierarchy, `LLMImageError`, `LLMToolLoopError` (partial transcript + accounting) |
+| `core/logging_setup.py` | Console + rotating dated file logging for CLI entry points |
+| `core/run_log.py` | Per-run header/footer banners (`run_id`, initial prompt, status, elapsed) |
+| `core/metrics.py` | `format_duration`, `format_usage`, `token_totals` |
+| `core/text.py` | `stringify`, `shorten`, `canonical_json` (log previews, repeat detection) |
+| `client/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
+| `client/tool_loop.py` | Guarded tool loop: limits, guard notices, stagnation detection, per-loop progress + accounting |
+| `client/images.py` | Image download → EXIF fix → resize → data URL; `image_part` content helper |
+| `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
+| `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
+| `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
+| `tools/web.py` | `get_time`, `web_search`, `web_fetch` schemas + handlers |
+| `tools/demo_weather.py` | Offline `get_weather` used by the demos |
+| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `search.py`, `operations.py`, `checklist.py`, `service.py` (`FileTools`) |
+| `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
+| `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
+| `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
-| `main.py` | Demo dispatch only, selected by `LLM_DEMO_*` settings |
-| `tools.py` | Demo tool schema and handler (`get_weather`) |
+| `main.py` | Launcher only: delegates to `cli.demo.main()` |
 | `tests/` | `unittest`, fully mocked, no network |
+
+### Placement rules
+
+New code has exactly one home. Put it where the table says, not at the repository root.
+
+| Adding… | Goes in |
+| --- | --- |
+| A tool the model can call | `tools/` (`web.py` for network/clock, `tools/files/` for workspace I/O; schema in `schemas.py`, handler next to it) |
+| Provider behaviour (kwargs, normalization, a new client method) | `client/llm_client.py`; guard policy goes in `client/tool_loop.py` |
+| A setting | a field in `core/config.py` **and** a documented key in `.env.example` |
+| A CLI entry point | `cli/`, with `sys.path` bootstrapping like the existing scripts |
+| Cross-cutting helper (formatting, logging, banners, text) | `core/` |
+| A demo runner | `demo/`, dispatched from `cli/demo.py` |
+| Planning-phase behaviour (plan naming, plan file I/O, planner agent, executor addendum) | `agents/planner.py`; mode dispatch stays in `cli/run_agent.py` |
+| A test | `tests/test_<module>.py`, flat (no test sub-packages: `unittest discover` skips them) |
+
+Never add a second way to do something that already exists in `core/` — extend it.
 
 ## Invariants to preserve
 
@@ -63,7 +102,7 @@ Always use the venv interpreter; never `python3` from PATH.
 `True/False` → `extra_body.chat_template_kwargs.enable_thinking`; `str` → `reasoning_effort`;
 `Mapping` → native `thinking`. Caller-supplied `extra_body` wins on a deep merge.
 
-**Image normalization** (`models/images.py`) — every `images=` entry is decoded, EXIF-corrected, scaled
+**Image normalization** (`client/images.py`) — every `images=` entry is decoded, EXIF-corrected, scaled
 to `IMAGE_MAX_SIDE`, then re-encoded as a data URL (PNG when the source has alpha, JPEG otherwise).
 Remote sources are fetched with `User-Agent`, `Accept`, `Accept-Language` and a URL-derived `Referer`;
 downloads are capped at `IMAGE_MAX_DOWNLOAD_BYTES`. Failures raise `LLMImageError`; images attach to
@@ -72,19 +111,81 @@ a trailing `user` message only.
 **Error boundary** — `_translate()` maps litellm exceptions once. Never let a raw litellm exception
 escape a public method. Preserve the original on `.original`.
 
-**Tool loop contract** (`complete(..., tools=..., handlers=...)`):
+**File sandbox** (`tools/files/`) — every path is resolved against `LLM_AGENT_DIR` (default
+`agent_dir`, relative to the process CWD). Absolute paths and `..` are rejected; symlinks are allowed
+only when they resolve inside the root. The root cannot be deleted or moved, recursive directory
+deletion is explicit, reads are UTF-8-only and capped at 512 KiB, writes at 1 MiB, and listings at
+500 entries. `search_names` and `search_content` use case-insensitive literal matching; recursive
+search skips symlinked entries, content search skips binary/oversized files, and searches cap at
+200 results, 500 files and 8 MiB per call. `edit_file` uses inclusive 1-based line ranges, writes
+atomically via a same-directory temp file plus `os.replace`, and preserves the target mode.
+`tick_checklist_item` addresses the Nth Markdown checklist item (never a line number), preserves the
+bullet character, indentation, line endings and file mode, and writes atomically the same way; it is
+only offered to an executor that is following a plan. Moves
+use `os.rename` so cross-filesystem copies cannot follow symlinks; symlink moves are recreated with
+absolute in-root targets.
+
+**Logging contract** — levels are deliberate: `ERROR` only when the caller receives an exception;
+`WARNING` for recovered or deliberately aborted paths (tool errors fed back to the model, soft
+guard notices, hard guard trips, image preparation failures); `INFO` for lifecycle events
+(run banners, request/response summaries, tool call/result, loop start/iteration/end, stream
+start/finish, image prepared, active log path); `DEBUG` for diagnostics
+without payloads. Full request/response/tool payloads and thinking text are logged only with
+`LOG_PAYLOADS=true`, always truncated and with `api_key` / `data:` URLs redacted.
+
+**Run logs** — the CLI entry points configure logging and write to
+`<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD.log` (default `logs/agent-<date>.log`) through a
+`RotatingFileHandler` (`LOG_ROTATE_MAX_BYTES` 5 MiB, `LOG_ROTATE_BACKUPS` 5); empty `LOG_DIR`
+disables file output and `LOG_FILE` overrides the exact path. `LOG_LEVEL` sets the **console**
+level and `LOG_FILE_LEVEL` (default `INFO`) the **file** level; both are independent, so a quiet
+console still records the whole run. The file name carries the **date only**, so runs of one day
+share a file; `core/run_log.py` brackets every turn with a
+`RUN <timestamp> run_id=… label=…` header (including the initial prompt, model and guard limits)
+and a matching `RUN <run_id> END status=… elapsed=…` footer with iterations, tool calls and tokens.
+The library must stay silent when embedded — never call `configure_logging` from `client/` or `agents/`.
+
+**Tool loop contract** (`complete(..., tools=..., handlers=...)`, implemented in
+`client/tool_loop.py`):
 - `_validate_tools` runs first and raises `ValueError` for malformed schemas or declared tools without handlers.
 - The assistant message is echoed verbatim (including `tool_calls`), then one `role="tool"` message per
   call with the matching `tool_call_id`.
 - Bad JSON, unknown tool names and handler exceptions become tool error messages — they must **not** raise.
-- Guards (iterations, call budget, consecutive errors, identical calls, wall clock) raise
-  `LLMToolLoopError` carrying `stop_reason`, `messages`, `iterations`, `tool_calls_made`.
+- `max_agent_loop` is the hard assistant-turn ceiling; it raises `LLMToolLoopError` with
+  `stop_reason="max_agent_loop"`.
+- `max_tool_calls`, `max_consecutive_tool_errors`, `max_identical_tool_calls` and `max_seconds` are
+  soft. They append a `[tool-loop guard]` user message and continue; blocked calls get tool error
+  messages. `tool_calls_made` counts executed calls only.
+- `max_stagnant_rounds` hashes each round's tool calls + results; it warns on a repeated complete
+  cycle and hard-stops with `stop_reason="stagnation"` if the cycle persists.
+- **Loop accounting**: `LLMResult.elapsed_ms` is the whole call's wall clock (request for a single
+  turn, every loop for a tool run) and `LLMResult.cumulative_usage` sums `prompt/completion/total`
+  tokens across loops. `LLMToolLoopError` carries the same two values so an abort still reports them.
+- **Progress callback**: `on_loop` receives one `LoopProgress` per assistant turn (iteration, limit,
+  per-loop and total elapsed, per-loop and cumulative usage, tool names, assistant text), including
+  the final turn and the turn that trips a guard. It is a client-side observer: it must never enter
+  the litellm payload, and a raising observer is logged at `WARNING` and ignored.
+
+**Planning phase** (`LLM_AGENT_PLAN_MODE`, implemented in `agents/planner.py`, dispatched by
+`cli/run_agent.py`) — `off | only | auto | existing`. The planner is a plain `Agent` with
+purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `web_fetch`,
+`list_files`, `search_names`, `search_content`, `read_file`, `write_file` and nothing destructive. It
+writes the plan to `llm_agent_plan_dir`/`plan-YYYY-MM-DD-HHMM-<slug>.md` (or `llm_agent_plan_file`),
+its transcript is **never** merged into the executor's, and its budgets
+(`llm_agent_plan_max_loop`/`llm_agent_plan_max_calls`) are separate from the executor's. The executor
+reads the plan file and reports progress in a sibling `plan-*.state.md`, seeded by the runner with one
+`- [ ]` item per `## Steps` entry so the path and format are never left to the model to invent; it
+ticks items with `tools/files/checklist.py::tick_checklist_item`, which addresses an item by position
+so the model never has to compute line numbers. Both files are write-protected: `build_agent` wraps
+`write_file`/`edit_file` to refuse them. `checklist_status` reads the state file (never the model's
+claims) for the `plan status: N/M steps ticked` line. A failed plan phase logs at `WARNING`, keeps no
+plan file and lets the goal run anyway.
 
 **Metrics** — `prefill_tokens_per_second` / `decode_tokens_per_second` come from llama.cpp's
 `timings` block (`response.model_extra["timings"]`). `thinking_tokens` prefers
 `usage.completion_tokens_details.reasoning_tokens`; otherwise it is estimated via
 `litellm.utils.token_counter` and `thinking_tokens_estimated` is set. Estimation failures must return
-`None`, never raise.
+`None`, never raise. `RunResult.elapsed_ms` / `.usage` expose the same numbers up at the session
+layer, and the CLI prints them in its end-of-run line **and** in the log footer at `INFO`.
 
 ## Testing conventions
 
@@ -103,8 +204,10 @@ escape a public method. Preserve the original on `.original`.
   `_cli_parse_args=[]` stops `Settings` from consuming unittest's argv; clearing the environment is
   required because VS Code's Python extension exports `.env` into terminals.
 - Tests must be deterministic: no sleeps, no network, no ordering dependencies.
-- Image tests generate fixtures with Pillow under `tempfile` and patch `models.images.urlopen` for
+- Image tests generate fixtures with Pillow under `tempfile` and patch `client.images.urlopen` for
   downloads; never fetch a real URL.
+- File-tool tests use `tempfile.TemporaryDirectory`; never read or write the repository's
+  `agent_dir/`.
 - Any behavior change needs a test; any guard or error path needs a failure-case test.
 
 ## Known pitfalls
@@ -114,8 +217,15 @@ escape a public method. Preserve the original on `.original`.
 - `tenacity` is required whenever `NUM_RETRIES > 0` — litellm's `completion_with_retries()` imports it
   lazily and litellm no longer declares it. Its wrapper exception can mask the real provider error.
 - `.env` is resolved relative to the process CWD, not the module. A different working directory means
-  no config file.
+  no config file. `LLM_AGENT_DIR` follows the same rule.
+- `MAX_TOOL_ITERATIONS` was renamed to `MAX_AGENT_LOOP`; update existing `.env` files. The old name
+  is not a Settings field.
 - `cli_parse_args=True` uses a strict parser: any unknown CLI flag terminates the process.
+- File tools reject absolute paths, `..`, and symlinks that resolve outside `LLM_AGENT_DIR`; they also
+  refuse to delete/move the root. Use `os.rename` rather than `shutil.move` for sandboxed moves.
+- `edit_file` line numbers are 1-based and `end_line` is inclusive. Insert with
+  `end_line = start_line - 1`; delete with an empty `content`. Its result must stay under the 1 MiB
+  write cap, and it never creates a missing file.
 - `stream()` returns a generator; no request is made until it is iterated.
 - llama.cpp returns exact reasoning tokens only when streaming with `stream_options={"include_usage": True}`.
 - Pylance synthesizes `Settings.__init__` from the fields, so optional-looking env values still need a
@@ -123,6 +233,16 @@ escape a public method. Preserve the original on `.original`.
 - Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
 - `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
+- `LOG_LEVEL` defaults to `INFO`; only the CLI entry points call the shared `configure_logging`,
+  so importing the library does not change the host application's logging. Default file output is
+  `logs/agent-<date>.log`; `logs/` and `*.log` are gitignored. A pre-rename `agent.log` at the repo
+  root is stale and can be deleted.
+- `RotatingFileHandler` renames the active file to `<name>.1`, `.2`, … — the dated name only changes
+  at the next process start on a new day, so a process running past midnight keeps its day file.
+- Never log the same line twice: the run banners and the console report carry the same numbers, and
+  the file handler already mirrors the console.
+- litellm logs through the `LiteLLM` logger; `configure_logging` silences it below `DEBUG` to avoid
+  duplicate INFO lines, so provider internals are only visible with `LOG_LEVEL=DEBUG`.
 
 ## Definition of done
 

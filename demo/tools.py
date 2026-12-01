@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 
+from client.llm_client import LLMClient
 from demo.prompts import WEATHER_PROMPT
 from demo.render import show_result
-from models.llm_client import LLMClient
-from tools import WEATHER_TOOL, get_weather
+from tools.demo_weather import WEATHER_TOOL, get_weather
 
 
 def run_tools(client: LLMClient) -> None:
@@ -15,7 +15,7 @@ def run_tools(client: LLMClient) -> None:
         WEATHER_PROMPT,
         tools=[WEATHER_TOOL],
         handlers={"get_weather": get_weather},
-        max_iterations=4,
+        max_agent_loop=4,
     )
     show_result(client, result)
     print(f"[iterations={result.iterations} tool_calls={result.tool_calls_made}]")

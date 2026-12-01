@@ -13,7 +13,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from config import Settings
+from pydantic import SecretStr, ValidationError
+
+from core.config import Settings, planner_settings
 
 EXAMPLE = Path(__file__).resolve().parent.parent / ".env.example"
 
@@ -69,18 +71,35 @@ class DemoFlagTests(unittest.TestCase):
 
         self.assertEqual(settings.api_key.get_secret_value(), "none")
 
+    def test_agent_dir_defaults_to_agent_dir(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_dir, Path("agent_dir"))
+
+    def test_agent_dir_parses_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("API_KEY=none\nLLM_AGENT_DIR=/tmp/agent-root\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.llm_agent_dir, Path("/tmp/agent-root"))
+
 
 class ChatScriptArgumentTests(unittest.TestCase):
     def test_chat_overrides_parse_from_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = Settings(
                 _cli_parse_args=[
-                    "--llm_prompt",
+                    "--llm-prompt",
                     "hello",
-                    "--llm_system_prompt",
+                    "--llm-system-prompt",
                     "be brief",
-                    "--llm_images",
+                    "--llm-images",
                     '["a.png", "https://example.com/b.jpg"]',
+                    "--log-level",
+                    "DEBUG",
                 ],
                 _env_file=None,
             )
@@ -88,6 +107,7 @@ class ChatScriptArgumentTests(unittest.TestCase):
         self.assertEqual(settings.llm_prompt, "hello")
         self.assertEqual(settings.llm_system_prompt, "be brief")
         self.assertEqual(settings.llm_images, ["a.png", "https://example.com/b.jpg"])
+        self.assertEqual(settings.log_level, "DEBUG")
 
     def test_chat_overrides_default_to_empty(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -96,6 +116,112 @@ class ChatScriptArgumentTests(unittest.TestCase):
         self.assertIsNone(settings.llm_prompt)
         self.assertIsNone(settings.llm_system_prompt)
         self.assertEqual(settings.llm_images, [])
+
+
+class LoggingSettingsTests(unittest.TestCase):
+    def test_log_level_defaults_to_info(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.log_level, "INFO")
+
+    def test_log_dir_defaults_to_dated_rotating_file(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.log_dir, "logs")
+        self.assertEqual(settings.log_file_prefix, "agent")
+        self.assertEqual(settings.log_file, "")
+        self.assertEqual(settings.log_file_level, "INFO")
+        self.assertEqual(settings.log_rotate_max_bytes, 5 * 1024 * 1024)
+        self.assertEqual(settings.log_rotate_backups, 5)
+
+
+class PlanningSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_planning_defaults_to_off(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_plan_mode, "off")
+        self.assertEqual(settings.llm_agent_plan_dir, "plans")
+        self.assertEqual(settings.llm_agent_plan_file, "")
+        self.assertEqual(settings.llm_agent_plan_max_loop, 8)
+        self.assertEqual(settings.llm_agent_plan_max_calls, 20)
+
+    def test_planner_overrides_default_to_empty(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_planner_model, "")
+        self.assertEqual(settings.llm_agent_planner_api_base, "")
+        self.assertEqual(settings.llm_agent_planner_api_key.get_secret_value(), "")
+
+    def test_plan_mode_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-plan-mode", "only"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertEqual(settings.llm_agent_plan_mode, "only")
+
+    def test_unknown_plan_mode_is_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError):
+                Settings(
+                    _cli_parse_args=["--llm-agent-plan-mode", "sometimes"],
+                    _env_file=None,
+                    api_key="none",
+                )
+
+    def test_planner_settings_falls_back_to_the_base_config(self) -> None:
+        settings = self._settings(
+            api_base="http://base/v1",
+            api_key=SecretStr("base-key"),
+        )
+
+        planner_config = planner_settings(settings)
+
+        self.assertEqual(planner_config.model_name, "test-model")
+        self.assertEqual(planner_config.api_base, "http://base/v1")
+        self.assertEqual(planner_config.api_key.get_secret_value(), "base-key")
+
+    def test_planner_settings_apply_every_override(self) -> None:
+        settings = self._settings(
+            llm_agent_planner_model="openai/planner",
+            llm_agent_planner_api_base="http://planner/v1",
+            llm_agent_planner_api_key="planner-key",
+        )
+
+        planner_config = planner_settings(settings)
+
+        self.assertEqual(planner_config.model_name, "openai/planner")
+        self.assertEqual(planner_config.api_base, "http://planner/v1")
+        # The key stays a SecretStr so LLMClient can keep treating it as one.
+        self.assertIsInstance(planner_config.api_key, SecretStr)
+        self.assertEqual(planner_config.api_key.get_secret_value(), "planner-key")
+
+    def test_planner_overrides_do_not_mutate_the_base_settings(self) -> None:
+        settings = self._settings(llm_agent_planner_model="openai/planner")
+
+        planner_settings(settings)
+
+        self.assertEqual(settings.model_name, "test-model")
+
+    def test_blank_overrides_keep_the_base_key(self) -> None:
+        settings = self._settings(
+            api_key=SecretStr("base-key"),
+            llm_agent_planner_api_key="   ",
+        )
+
+        planner_config = planner_settings(settings)
+
+        self.assertEqual(planner_config.api_key.get_secret_value(), "base-key")
 
 
 if __name__ == "__main__":

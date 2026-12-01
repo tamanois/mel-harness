@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +32,10 @@ from litellm.exceptions import (
 )
 from litellm.utils import token_counter
 
-from config import Settings
-from models.errors import (
+from client.images import image_part
+from client.tool_loop import LoopProgress, ToolLoopLimits, run_tool_loop
+from core.config import Settings
+from core.errors import (
     LLMAuthError,
     LLMConnectionError,
     LLMContextLengthError,
@@ -43,7 +45,8 @@ from models.errors import (
     LLMTimeoutError,
     LLMToolLoopError,
 )
-from models.images import image_part
+from core.metrics import token_totals
+from core.text import shorten, stringify
 
 
 class _Unset:
@@ -82,6 +85,10 @@ class LLMResult:
     messages: list[dict[str, Any]] | None = None
     iterations: int = 1
     tool_calls_made: int = 0
+    # Wall-clock milliseconds for the whole call: the request for a single turn,
+    # the entire tool loop when tools were driven.
+    elapsed_ms: float | None = None
+    cumulative_usage: dict[str, int] = field(default_factory=dict)
     raw: Any = None
 
     @property
@@ -121,21 +128,8 @@ def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[st
     return merged
 
 
-def _canonical_json(raw: str) -> str:
-    """Stable representation of tool arguments, used for repeat detection."""
-    try:
-        return json.dumps(json.loads(raw), sort_keys=True, default=str)
-    except (ValueError, TypeError):
-        return raw
-
-
-def _stringify(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    try:
-        return json.dumps(value, default=str, ensure_ascii=False)
-    except TypeError:  # pragma: no cover - defensive
-        return str(value)
+_DEBUG_TEXT_LIMIT = 2000
+_DEBUG_TOOL_LIMIT = 4000
 
 
 def _redact(kwargs: Mapping[str, Any]) -> dict[str, Any]:
@@ -246,7 +240,7 @@ def _reasoning_tokens(usage: Mapping[str, Any]) -> int | None:
     return None
 
 
-def _count_tokens(text: str, model: str) -> int | None:
+def _count_tokens(text: str, model: str, logger: logging.Logger | None = None) -> int | None:
     """Best-effort token count for text the provider did not meter.
 
     Same approach litellm uses for streamed reasoning: tokenize the reasoning
@@ -255,7 +249,14 @@ def _count_tokens(text: str, model: str) -> int | None:
     """
     try:
         return int(token_counter(model=model, text=text, count_response_tokens=True))
-    except Exception:  # noqa: BLE001 - estimation must never break a request
+    except Exception as exc:  # noqa: BLE001 - estimation must never break a request
+        if logger is not None:
+            logger.debug(
+                "thinking token estimate failed model=%s: %s: %s",
+                model,
+                type(exc).__name__,
+                exc,
+            )
         return None
 
 
@@ -266,7 +267,7 @@ def _provider_timings(response: Any) -> dict[str, Any]:
     return dict(timings) if isinstance(timings, Mapping) else {}
 
 
-def _to_result(response: Any, latency_ms: float) -> LLMResult:
+def _to_result(response: Any, latency_ms: float, logger: logging.Logger | None = None) -> LLMResult:
     choices = getattr(response, "choices", None) or []
     choice = choices[0] if choices else None
     message = getattr(choice, "message", None)
@@ -298,8 +299,10 @@ def _to_result(response: Any, latency_ms: float) -> LLMResult:
     thinking_tokens = _reasoning_tokens(usage)
     thinking_estimated = False
     if thinking_tokens is None and isinstance(thinking, str) and thinking:
-        thinking_tokens = _count_tokens(thinking, model)
+        thinking_tokens = _count_tokens(thinking, model, logger)
         thinking_estimated = thinking_tokens is not None
+        if thinking_estimated and logger is not None:
+            logger.debug("thinking tokens estimated model=%s tokens=%d", model, thinking_tokens)
 
     return LLMResult(
         text=text,
@@ -329,10 +332,11 @@ class LLMClient:
         self.num_retries = config.num_retries
         self.show_thinking = config.llm_show_thinking
 
-        self.max_tool_iterations = config.max_tool_iterations
+        self.max_agent_loop = config.max_agent_loop
         self.max_tool_calls = config.max_tool_calls
         self.max_consecutive_tool_errors = config.max_consecutive_tool_errors
         self.max_identical_tool_calls = config.max_identical_tool_calls
+        self.max_stagnant_rounds = config.max_stagnant_rounds
 
         self._image_options: dict[str, Any] = {
             "max_side": config.image_max_side,
@@ -350,6 +354,28 @@ class LLMClient:
             "stream": False,
             "thinking": config.enable_thinking,
         }
+        self._logger.debug(
+            "llm client ready model=%s api_base=%s timeout=%ss retries=%d "
+            "defaults(temperature=%s max_tokens=%s thinking=%s) "
+            "guards(agent_loop=%d calls=%d consecutive_errors=%d identical_calls=%d stagnant_rounds=%d) "
+            "images(max_side=%d quality=%d download_timeout=%ss max_download_bytes=%d)",
+            self.model_name,
+            self.api_base,
+            self.timeout,
+            self.num_retries,
+            self._defaults["temperature"],
+            self._defaults["max_tokens"],
+            config.enable_thinking,
+            self.max_agent_loop,
+            self.max_tool_calls,
+            self.max_consecutive_tool_errors,
+            self.max_identical_tool_calls,
+            self.max_stagnant_rounds,
+            self._image_options["max_side"],
+            self._image_options["quality"],
+            self._image_options["timeout"],
+            self._image_options["max_download_bytes"],
+        )
 
     # ------------------------------------------------------------------ public
 
@@ -371,11 +397,13 @@ class LLMClient:
         extra_body: Mapping[str, Any] | None | _Unset = UNSET,
         stream: bool | _Unset = UNSET,
         handlers: Mapping[str, Callable[..., Any]] | None = None,
-        max_iterations: int | _Unset = UNSET,
+        max_agent_loop: int | _Unset = UNSET,
         max_tool_calls: int | _Unset = UNSET,
         max_consecutive_tool_errors: int | _Unset = UNSET,
         max_identical_tool_calls: int | _Unset = UNSET,
+        max_stagnant_rounds: int | _Unset = UNSET,
         max_seconds: float | None | _Unset = UNSET,
+        on_loop: Callable[[LoopProgress], None] | None = None,
         **overrides: Any,
     ) -> LLMResult:
         """Run one turn, or a guarded tool loop when ``handlers`` is given.
@@ -409,9 +437,20 @@ class LLMClient:
             raise ValueError("complete() is non-streaming; use stream() instead")
 
         prepared = self._prepare_messages(messages, system, images)
+        self._logger.debug(
+            "complete: mode=%s messages=%d images=%d tools=%d handlers=%d",
+            "tool-loop" if handlers is not None else "single",
+            len(prepared),
+            len(images or ()),
+            0 if isinstance(tools, _Unset) or tools is None else len(tools),
+            len(handlers or {}),
+        )
 
         if handlers is None:
-            return self._invoke(prepared, payload)
+            result = self._invoke(prepared, payload)
+            result.elapsed_ms = result.latency_ms
+            result.cumulative_usage = token_totals(result.usage)
+            return result
 
         if isinstance(tools, _Unset) or not tools:
             raise ValueError("handlers require tools; declare the tool schemas first")
@@ -421,11 +460,13 @@ class LLMClient:
             tools=list(tools),
             handlers=handlers,
             payload=payload,
-            max_iterations=max_iterations,
+            max_agent_loop=max_agent_loop,
             max_tool_calls=max_tool_calls,
             max_consecutive_tool_errors=max_consecutive_tool_errors,
             max_identical_tool_calls=max_identical_tool_calls,
+            max_stagnant_rounds=max_stagnant_rounds,
             max_seconds=max_seconds,
+            on_loop=on_loop,
         )
 
     def stream(
@@ -454,115 +495,37 @@ class LLMClient:
         tools: list[Mapping[str, Any]],
         handlers: Mapping[str, Callable[..., Any]],
         payload: dict[str, Any],
-        max_iterations: int | _Unset,
+        max_agent_loop: int | _Unset,
         max_tool_calls: int | _Unset,
         max_consecutive_tool_errors: int | _Unset,
         max_identical_tool_calls: int | _Unset,
+        max_stagnant_rounds: int | _Unset,
         max_seconds: float | None | _Unset,
+        on_loop: Callable[[LoopProgress], None] | None = None,
     ) -> LLMResult:
-        """Drive the model until it answers without requesting tools.
-
-        Guards (all overridable per call) abort with :class:`LLMToolLoopError` and
-        carry the partial transcript:
-          * ``max_iterations``          - assistant turns
-          * ``max_tool_calls``          - total tool executions
-          * ``max_consecutive_tool_errors`` - failing tools in a row
-          * ``max_identical_tool_calls``    - same tool + arguments repeats
-          * ``max_seconds``             - wall-clock budget for the whole loop
-        """
+        """Resolve the guard limits and hand control to :mod:`client.tool_loop`."""
         self._validate_tools(tools, handlers)
-        iteration_limit = _resolve(max_iterations, self.max_tool_iterations)
-        tool_call_limit = _resolve(max_tool_calls, self.max_tool_calls)
-        error_limit = _resolve(max_consecutive_tool_errors, self.max_consecutive_tool_errors)
-        identical_limit = _resolve(max_identical_tool_calls, self.max_identical_tool_calls)
-        seconds = _resolve(max_seconds, None)
-        deadline = None if seconds is None else time.monotonic() + float(seconds)
-
-        conversation: list[dict[str, Any]] = [dict(message) for message in messages]
-        payload = {**payload, "tools": list(tools)}
-        iterations = 0
-        tool_calls_made = 0
-        consecutive_errors = 0
-        seen_calls: dict[str, int] = {}
-
-        while True:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise self._loop_error(
-                    f"tool loop exceeded max_seconds={seconds}",
-                    "timeout",
-                    conversation,
-                    iterations,
-                    tool_calls_made,
-                )
-            if iterations >= iteration_limit:
-                raise self._loop_error(
-                    f"tool loop hit max_iterations={iteration_limit} without a final answer",
-                    "max_iterations",
-                    conversation,
-                    iterations,
-                    tool_calls_made,
-                )
-
-            iterations += 1
-            result = self._invoke(conversation, payload)
-
-            if not result.tool_calls:
-                result.messages = conversation
-                result.iterations = iterations
-                result.tool_calls_made = tool_calls_made
-                return result
-
-            conversation.append(
-                {
-                    "role": "assistant",
-                    "content": result.text,
-                    "tool_calls": result.tool_calls,
-                }
-            )
-
-            for call in result.tool_calls:
-                if tool_calls_made >= tool_call_limit:
-                    raise self._loop_error(
-                        f"tool loop exceeded max_tool_calls={tool_call_limit}",
-                        "max_tool_calls",
-                        conversation,
-                        iterations,
-                        tool_calls_made,
-                    )
-                tool_calls_made += 1
-
-                function = call.get("function") or {}
-                name = str(function.get("name") or "")
-                raw_arguments = str(function.get("arguments") or "{}")
-
-                signature = f"{name}:{_canonical_json(raw_arguments)}"
-                seen_calls[signature] = seen_calls.get(signature, 0) + 1
-                if seen_calls[signature] > identical_limit:
-                    raise self._loop_error(
-                        f"tool '{name}' called {seen_calls[signature]} times with identical arguments",
-                        "repeated_tool_call",
-                        conversation,
-                        iterations,
-                        tool_calls_made,
-                    )
-
-                content, ok = self._run_handler(handlers, name, raw_arguments)
-                consecutive_errors = 0 if ok else consecutive_errors + 1
-                conversation.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.get("id", ""),
-                        "content": content,
-                    }
-                )
-                if consecutive_errors >= error_limit:
-                    raise self._loop_error(
-                        f"tool loop aborted after {consecutive_errors} consecutive tool errors",
-                        "tool_errors",
-                        conversation,
-                        iterations,
-                        tool_calls_made,
-                    )
+        limits = ToolLoopLimits(
+            agent_loop=_resolve(max_agent_loop, self.max_agent_loop),
+            tool_calls=_resolve(max_tool_calls, self.max_tool_calls),
+            consecutive_errors=_resolve(
+                max_consecutive_tool_errors, self.max_consecutive_tool_errors
+            ),
+            identical_calls=_resolve(max_identical_tool_calls, self.max_identical_tool_calls),
+            stagnant_rounds=_resolve(max_stagnant_rounds, self.max_stagnant_rounds),
+            max_seconds=_resolve(max_seconds, None),
+        )
+        return run_tool_loop(
+            messages,
+            tools=tools,
+            handlers=handlers,
+            payload=payload,
+            limits=limits,
+            invoke=self._invoke,
+            run_handler=self._run_handler,
+            logger=self._logger,
+            on_loop=on_loop,
+        )
 
     def _prepare_messages(
         self,
@@ -614,10 +577,11 @@ class LLMClient:
         try:
             response = _completion(**kwargs)
         except Exception as exc:  # noqa: BLE001 - boundary layer translates everything
-            self._log_error(exc, started)
-            raise _translate(exc) from exc
+            translated = _translate(exc)
+            self._log_error(exc, translated, started)
+            raise translated from exc
 
-        result = _to_result(response, (time.perf_counter() - started) * 1000)
+        result = _to_result(response, (time.perf_counter() - started) * 1000, self._logger)
         self._log_response(result)
         return result
 
@@ -630,7 +594,16 @@ class LLMClient:
         kwargs["stream"] = True
         kwargs.setdefault("stream_options", {"include_usage": True})
         self._log_request(kwargs)
+        self._logger.info(
+            "llm stream start model=%s messages=%d",
+            kwargs.get("model"),
+            len(kwargs.get("messages") or []),
+        )
         started = time.perf_counter()
+        chunks = 0
+        first_delta_ms: float | None = None
+        finish_reason: str | None = None
+        last_usage: dict[str, Any] = {}
         try:
             for chunk in _completion(**kwargs):
                 choices = getattr(chunk, "choices", None) or []
@@ -646,11 +619,37 @@ class LLMClient:
                 usage = _usage_dict(getattr(chunk, "usage", None)) or None
                 if not text and not thinking and finish is None and not usage:
                     continue
+
+                chunks += 1
+                if first_delta_ms is None:
+                    first_delta_ms = (time.perf_counter() - started) * 1000
+                    self._logger.debug(
+                        "llm stream first delta after %.0f ms (text=%s thinking=%s)",
+                        first_delta_ms,
+                        bool(text),
+                        bool(thinking),
+                    )
+                if finish is not None:
+                    finish_reason = finish
+                if usage:
+                    last_usage = usage
                 yield LLMStreamChunk(delta=text, thinking_delta=thinking, finish_reason=finish, usage=usage)
         except Exception as exc:  # noqa: BLE001 - boundary layer translates everything
-            self._logger.warning("llm stream failed after %.0f ms: %s", (time.perf_counter() - started) * 1000, exc)
+            self._logger.warning(
+                "llm stream failed after %.0f ms: %s: %s",
+                (time.perf_counter() - started) * 1000,
+                type(exc).__name__,
+                exc,
+            )
             raise _translate(exc) from exc
-        self._logger.info("llm stream finished in %.0f ms", (time.perf_counter() - started) * 1000)
+        self._logger.info(
+            "llm stream finished in %.0f ms chunks=%d first_delta_ms=%s finish=%s usage=%s",
+            (time.perf_counter() - started) * 1000,
+            chunks,
+            "n/a" if first_delta_ms is None else f"{first_delta_ms:.0f}",
+            finish_reason,
+            {key: last_usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")},
+        )
 
     def _build_kwargs(self, messages: Sequence[Mapping[str, Any]], overrides: dict[str, Any]) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -716,6 +715,7 @@ class LLMClient:
         raw_arguments: str,
     ) -> tuple[str, bool]:
         """Execute one tool call, returning ``(content_for_model, succeeded)``."""
+        self._logger.info("tool call -> %s(%s)", name, shorten(raw_arguments))
         try:
             parsed = json.loads(raw_arguments) if raw_arguments.strip() else {}
         except json.JSONDecodeError as exc:
@@ -723,6 +723,7 @@ class LLMClient:
             return json.dumps({"error": f"invalid JSON arguments: {exc}"}), False
 
         if not isinstance(parsed, dict):
+            self._logger.warning("tool %s got non-object arguments: %s", name, shorten(raw_arguments))
             return json.dumps({"error": "tool arguments must be a JSON object"}), False
 
         handler = handlers.get(name)
@@ -738,25 +739,16 @@ class LLMClient:
             return json.dumps({"error": f"{type(exc).__name__}: {exc}"}), False
 
         elapsed_ms = (time.perf_counter() - started) * 1000
-        self._logger.info("tool %s ok in %.1f ms args=%s", name, elapsed_ms, raw_arguments[:200])
-        return _stringify(output), True
-
-    def _loop_error(
-        self,
-        message: str,
-        stop_reason: str,
-        messages: list[dict[str, Any]],
-        iterations: int,
-        tool_calls_made: int,
-    ) -> LLMToolLoopError:
-        self._logger.warning("tool loop aborted (%s): %s", stop_reason, message)
-        return LLMToolLoopError(
-            message,
-            stop_reason=stop_reason,
-            messages=messages,
-            iterations=iterations,
-            tool_calls_made=tool_calls_made,
-        )
+        content = stringify(output)
+        self._logger.info("tool result <- %s in %.1f ms: %s", name, elapsed_ms, shorten(content))
+        if self._log_payloads:
+            self._logger.debug(
+                "tool payload %s args=%s result=%s",
+                name,
+                shorten(raw_arguments, _DEBUG_TOOL_LIMIT),
+                shorten(content, _DEBUG_TOOL_LIMIT),
+            )
+        return content, True
 
     # ----------------------------------------------------------------- logging
 
@@ -774,6 +766,14 @@ class LLMClient:
             kwargs.get("stream", False),
             _thinking_label(kwargs),
         )
+        messages = kwargs.get("messages") or []
+        self._logger.debug(
+            "llm request detail roles=%s tool_choice=%s response_format=%s extra_body_keys=%s",
+            [message.get("role") for message in messages if isinstance(message, Mapping)],
+            kwargs.get("tool_choice"),
+            bool(kwargs.get("response_format")),
+            sorted((kwargs.get("extra_body") or {}).keys()),
+        )
         if self._log_payloads:
             self._logger.debug(
                 "llm request payload: %s",
@@ -781,27 +781,43 @@ class LLMClient:
             )
 
     def _log_response(self, result: LLMResult) -> None:
+        tool_names = [call.get("function", {}).get("name") for call in result.tool_calls]
         self._logger.info(
-            "llm response model=%s latency_ms=%.0f finish_reason=%s tool_calls=%d usage=%s",
+            "llm response model=%s latency_ms=%.0f finish_reason=%s tool_calls=%d "
+            "tool_names=%s thinking_chars=%d usage=%s",
             result.model,
             result.latency_ms,
             result.finish_reason,
             len(result.tool_calls),
+            tool_names or "-",
+            len(result.thinking or ""),
             {key: result.usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")},
+        )
+        self._logger.debug(
+            "llm response detail prefill_tps=%s decode_tps=%s thinking_tokens=%s estimated=%s",
+            result.prefill_tokens_per_second,
+            result.decode_tokens_per_second,
+            result.thinking_tokens,
+            result.thinking_tokens_estimated,
         )
         if self._log_payloads:
             self._logger.debug("llm response text: %s", (result.text or "")[:2000])
+            if result.thinking:
+                self._logger.debug(
+                    "llm response thinking: %s", shorten(result.thinking, _DEBUG_TEXT_LIMIT)
+                )
             if result.tool_calls:
                 self._logger.debug(
                     "llm response tool_calls: %s",
                     json.dumps(result.tool_calls, indent=2, default=str, ensure_ascii=False),
                 )
 
-    def _log_error(self, exc: BaseException, started: float) -> None:
+    def _log_error(self, exc: BaseException, translated: LLMError, started: float) -> None:
         self._logger.error(
-            "llm request failed after %.0f ms: %s: %s",
+            "llm request failed after %.0f ms: %s: %s (original=%s)",
             (time.perf_counter() - started) * 1000,
+            type(translated).__name__,
+            translated,
             type(exc).__name__,
-            exc,
         )
 

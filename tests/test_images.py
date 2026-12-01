@@ -11,8 +11,8 @@ from unittest import mock
 
 from PIL import Image
 
-from models import images as images_module
-from models.errors import LLMImageError
+from core.errors import LLMImageError
+from client import images as images_module
 
 
 class _FakeResponse:
@@ -131,6 +131,36 @@ class ImagePipelineTests(unittest.TestCase):
             images_module.prepare_image(source)
 
         self.assertNotIn("!!!!not-base64!!!!", str(ctx.exception))
+
+    def test_prepared_image_is_logged_with_dimensions(self) -> None:
+        path = self._image_file(size=(400, 200))
+
+        with self.assertLogs("client.images", level="INFO") as logs:
+            images_module.prepare_image(path, max_side=100)
+
+        output = "\n".join(logs.output)
+        self.assertIn("source_size=400x200", output)
+        self.assertIn("output_size=100x50", output)
+        self.assertIn("resized=True", output)
+        self.assertIn("mime=image/jpeg", output)
+
+    def test_failure_logs_warning_without_payload(self) -> None:
+        source = "data:image/png;base64,!!!!not-base64!!!!"
+
+        with self.assertLogs("client.images", level="WARNING") as logs:
+            with self.assertRaises(LLMImageError):
+                images_module.prepare_image(source)
+
+        output = "\n".join(logs.output)
+        self.assertIn("image data URL decode failed", output)
+        self.assertNotIn("!!!!not-base64!!!!", output)
+
+    def test_missing_file_logs_warning(self) -> None:
+        with self.assertLogs("client.images", level="WARNING") as logs:
+            with self.assertRaises(LLMImageError):
+                images_module.prepare_image(self.dir / "missing.png")
+
+        self.assertIn("image read failed", "\n".join(logs.output))
 
     def test_image_part_wraps_the_data_url(self) -> None:
         path = self._image_file()
