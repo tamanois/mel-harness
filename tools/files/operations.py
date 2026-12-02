@@ -18,6 +18,24 @@ from tools.files.paths import (
 )
 
 
+def atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
+    """Replace ``target`` via a same-directory temp file, preserving ``mode`` when given.
+
+    Used by append-only stores that must not leave a half-written file behind.
+    """
+    fd, temp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".atomic-", suffix=".tmp")
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if mode is not None:
+            os.chmod(temp_path, S_IMODE(mode))
+        os.replace(temp_path, target)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
 def list_files(sandbox: PathSandbox, path: str = ".", recursive: bool = False) -> dict[str, Any]:
     """List entries under ``path`` without escaping symlinked directories."""
     sandbox.require_bool(recursive, "recursive")

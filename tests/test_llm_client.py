@@ -14,7 +14,7 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core.config import Settings
-from core.errors import LLMError, LLMToolLoopError
+from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
 WEATHER_TOOL: dict[str, Any] = {
     "type": "function",
@@ -25,6 +25,32 @@ WEATHER_TOOL: dict[str, Any] = {
             "type": "object",
             "properties": {"city": {"type": "string"}},
             "required": ["city"],
+        },
+    },
+}
+
+READ_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": "Read a workspace file.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+}
+
+WRITE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "write_file",
+        "description": "Write a workspace file.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path"],
         },
     },
 }
@@ -115,7 +141,7 @@ def _client(**overrides: Any) -> LLMClient:
         "num_retries": 0,
         "log_payloads": False,
         "max_agent_loop": 200,
-        "max_tool_calls": 25,
+        "max_tool_calls_per_loop": 25,
         "max_consecutive_tool_errors": 3,
         "max_identical_tool_calls": 4,
         "max_stagnant_rounds": 3,
@@ -321,13 +347,13 @@ class MessageTests(unittest.TestCase):
                 tools=[WEATHER_TOOL],
                 handlers={"get_weather": lambda city: city},
                 max_agent_loop=3,
-                max_tool_calls=5,
+                max_tool_calls_per_loop=5,
                 max_stagnant_rounds=4,
             )
 
         kwargs = call.call_args.kwargs
         self.assertNotIn("max_agent_loop", kwargs)
-        self.assertNotIn("max_tool_calls", kwargs)
+        self.assertNotIn("max_tool_calls_per_loop", kwargs)
         self.assertNotIn("max_stagnant_rounds", kwargs)
 
     def test_images_are_attached_to_the_trailing_user_message(self) -> None:
@@ -526,12 +552,11 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(ctx.exception.stop_reason, "max_agent_loop")
         self.assertEqual(ctx.exception.iterations, 2)
 
-    def test_identical_call_guard_blocks_and_continues(self) -> None:
-        same_call = _ToolCall("call_x", "get_weather", {"city": "X"})
+    def test_identical_call_guard_resets_every_turn(self) -> None:
         responses = [
-            _tool_response(same_call),
-            _tool_response(same_call),
-            _tool_response(same_call),
+            _tool_response(_ToolCall("a", "get_weather", {"city": "X"})),
+            _tool_response(_ToolCall("b", "get_weather", {"city": "X"})),
+            _tool_response(_ToolCall("c", "get_weather", {"city": "X"})),
             _response("Done."),
         ]
         calls: list[str] = []
@@ -543,13 +568,40 @@ class ToolLoopTests(unittest.TestCase):
                 max_identical_tool_calls=2,
             )
 
-        self.assertEqual(calls, ["X", "X"])
+        # One identical call per turn is never a repeat: the counter restarts.
+        self.assertEqual(calls, ["X", "X", "X"])
+        self.assertEqual(result.tool_calls_made, 3)
         self.assertEqual(result.text, "Done.")
-        self.assertEqual(result.tool_calls_made, 2)
+        self.assertNotIn("repeated identical tool call", str(result.messages))
+
+    def test_identical_call_guard_blocks_repeats_within_one_turn(self) -> None:
+        responses = [
+            _tool_response(
+                _ToolCall("a", "get_weather", {"city": "X"}),
+                _ToolCall("b", "get_weather", {"city": "X"}),
+                _ToolCall("c", "get_weather", {"city": "X"}),
+            ),
+            _tool_response(_ToolCall("d", "get_weather", {"city": "X"})),
+            _response("Done."),
+        ]
+        calls: list[str] = []
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: calls.append(city) or {"city": city}},
+                max_identical_tool_calls=2,
+            )
+
+        # Two run, the third in the same turn is blocked; the next turn restarts
+        # the count, so its repeat executes again.
+        self.assertEqual(calls, ["X", "X", "X"])
+        self.assertEqual(result.tool_calls_made, 3)
+        self.assertEqual(result.text, "Done.")
         self.assertIn("repeated identical tool call", str(result.messages))
         self.assertIn("blocked because it repeated", str(result.messages))
 
-    def test_tool_call_budget_guard_blocks_and_continues(self) -> None:
+    def test_per_loop_tool_budget_blocks_extra_calls_in_the_same_turn(self) -> None:
         responses = [
             _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
             _tool_response(
@@ -564,14 +616,36 @@ class ToolLoopTests(unittest.TestCase):
                 [{"role": "user", "content": "loop"}],
                 tools=[WEATHER_TOOL],
                 handlers={"get_weather": lambda city: calls.append(city) or {"city": city}},
-                max_tool_calls=1,
+                max_tool_calls_per_loop=1,
             )
 
-        self.assertEqual(calls, ["A"])
-        self.assertEqual(result.tool_calls_made, 1)
+        # One call per turn: A in turn 1, B in turn 2, C rejected in turn 2.
+        self.assertEqual(calls, ["A", "B"])
+        self.assertEqual(result.tool_calls_made, 2)
         self.assertEqual(result.text, "Done.")
-        self.assertIn("tool call budget reached", str(result.messages))
-        self.assertIn("max_tool_calls=1", str(result.messages))
+        self.assertIn("per-turn tool budget reached", str(result.messages))
+        self.assertIn("max_tool_calls_per_loop=1", str(result.messages))
+
+    def test_the_per_loop_budget_resets_on_every_turn(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+            _tool_response(_ToolCall("c", "get_weather", {"city": "C"})),
+            _response("Done."),
+        ]
+        calls: list[str] = []
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client().complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: calls.append(city) or {"city": city}},
+                max_tool_calls_per_loop=1,
+            )
+
+        # One call per turn is always within budget: the run has no tool-call cap.
+        self.assertEqual(calls, ["A", "B", "C"])
+        self.assertEqual(result.tool_calls_made, 3)
+        self.assertNotIn("per-turn tool budget reached", str(result.messages))
 
     def test_unknown_tool_becomes_error_message(self) -> None:
         responses = [
@@ -607,7 +681,31 @@ class ToolLoopTests(unittest.TestCase):
         messages = result.messages or []
         self.assertIn("RuntimeError", messages[-1]["content"])
 
-    def test_consecutive_error_guard_warns_and_continues(self) -> None:
+    def test_consecutive_error_guard_warns_within_one_turn(self) -> None:
+        def explode(city: str) -> None:
+            raise RuntimeError(f"down for {city}")
+
+        responses = [
+            _tool_response(
+                _ToolCall("a", "get_weather", {"city": "A"}),
+                _ToolCall("b", "get_weather", {"city": "B"}),
+            ),
+            _response("Done."),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": explode},
+                max_consecutive_tool_errors=2,
+            )
+
+        self.assertEqual(result.text, "Done.")
+        self.assertEqual(result.tool_calls_made, 2)
+        self.assertIn("2 consecutive tool calls failed", str(result.messages))
+        self.assertIn("Last error", str(result.messages))
+
+    def test_consecutive_error_guard_resets_every_turn(self) -> None:
         def explode(city: str) -> None:
             raise RuntimeError(f"down for {city}")
 
@@ -625,10 +723,10 @@ class ToolLoopTests(unittest.TestCase):
                 max_consecutive_tool_errors=2,
             )
 
+        # One failure per turn never accumulates into a consecutive run.
         self.assertEqual(result.text, "Done.")
         self.assertEqual(result.tool_calls_made, 3)
-        self.assertIn("2 consecutive tool calls failed", str(result.messages))
-        self.assertIn("Last error", str(result.messages))
+        self.assertNotIn("consecutive tool calls failed", str(result.messages))
 
     def test_max_seconds_guard_warns_and_continues(self) -> None:
         responses = [
@@ -705,6 +803,23 @@ class ToolLoopTests(unittest.TestCase):
 
         self.assertEqual(result.text, "Done.")
         self.assertIn("same tool-call/result cycle", str(result.messages))
+
+    def test_stagnation_streak_restarts_after_a_broken_cycle(self) -> None:
+        a = _tool_response(_ToolCall("a", "get_weather", {"city": "A"}))
+        b = _tool_response(_ToolCall("b", "get_weather", {"city": "B"}))
+        responses = [a, a, b, a, a, b, a, a, _response("Done.")]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            result = _client(max_stagnant_rounds=3).complete(
+                [{"role": "user", "content": "loop"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                max_agent_loop=20,
+            )
+
+        # A,A recurs three times across the run but never twice in a row, so a
+        # successive counter must never reach the hard-stop threshold.
+        self.assertEqual(result.text, "Done.")
+        self.assertEqual(result.iterations, 9)
 
     def test_missing_handler_is_rejected_up_front(self) -> None:
         with self.assertRaises(ValueError):
@@ -791,6 +906,348 @@ class LoopMetricsTests(unittest.TestCase):
             _client().complete("hello", on_loop=lambda progress: None)
 
         self.assertNotIn("on_loop", completion.call_args.kwargs)
+
+
+class RetryPolicyTests(unittest.TestCase):
+    """Deterministic provider errors must fail fast; transient ones use the budget."""
+
+    def test_deterministic_errors_are_not_retried(self) -> None:
+        client = _client(num_retries=3)
+        with mock.patch.object(llm_client_module, "_DETERMINISTIC_ERRORS", (RuntimeError,)):
+            with mock.patch.object(
+                llm_client_module, "completion", side_effect=RuntimeError("bad request")
+            ) as call:
+                with self.assertRaises(LLMError):
+                    client.complete([{"role": "user", "content": "yo"}])
+
+        self.assertEqual(call.call_count, 1)
+
+    def test_transient_errors_use_the_retry_budget(self) -> None:
+        client = _client(num_retries=2)
+        responses = [RuntimeError("flaky"), RuntimeError("flaky"), _response("ok")]
+        with mock.patch.object(llm_client_module, "_DETERMINISTIC_ERRORS", ()):
+            with mock.patch.object(
+                llm_client_module, "completion", side_effect=responses
+            ) as call:
+                with mock.patch.object(llm_client_module.time, "sleep"):
+                    result = client.complete([{"role": "user", "content": "yo"}])
+
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(result.text, "ok")
+
+    def test_giving_up_raises_the_translated_error(self) -> None:
+        client = _client(num_retries=1)
+        with mock.patch.object(llm_client_module, "_DETERMINISTIC_ERRORS", ()):
+            with mock.patch.object(
+                llm_client_module, "completion", side_effect=RuntimeError("down")
+            ):
+                with mock.patch.object(llm_client_module.time, "sleep"):
+                    with self.assertRaises(LLMError):
+                        client.complete([{"role": "user", "content": "yo"}])
+
+
+class ContextPreflightTests(unittest.TestCase):
+    def test_oversized_prompt_is_rejected_before_the_request(self) -> None:
+        client = _client(llm_context_tokens=1_000, llm_context_reserve_tokens=0)
+
+        with mock.patch.object(llm_client_module, "completion") as call:
+            with self.assertRaises(LLMContextLengthError):
+                client.complete([{"role": "user", "content": "a" * 8_000}])
+
+        call.assert_not_called()
+
+    def test_the_reserve_is_subtracted_from_the_window(self) -> None:
+        # Budget = 1000 - 400 = 600 tokens; 3000 chars is roughly 750 tokens.
+        client = _client(llm_context_tokens=1_000, llm_context_reserve_tokens=400)
+
+        with mock.patch.object(llm_client_module, "completion") as call:
+            with self.assertRaises(LLMContextLengthError):
+                client.complete([{"role": "user", "content": "a" * 3_000}])
+
+        call.assert_not_called()
+
+    def test_an_oversized_reserve_is_clamped_to_half_the_window(self) -> None:
+        client = _client(llm_context_tokens=1_000, llm_context_reserve_tokens=900)
+
+        self.assertEqual(client._context_budget(), 500)
+
+    def test_a_small_prompt_is_sent(self) -> None:
+        client = _client(llm_context_tokens=1_000, llm_context_reserve_tokens=0)
+
+        with mock.patch.object(
+            llm_client_module, "completion", return_value=_response("hi")
+        ) as call:
+            result = client.complete([{"role": "user", "content": "yo"}])
+
+        self.assertEqual(result.text, "hi")
+        call.assert_called_once()
+
+
+class ToolResultContextTests(unittest.TestCase):
+    def _client(self, **overrides: Any) -> LLMClient:
+        values: dict[str, Any] = {
+            "llm_context_tokens": 1_000_000,
+            "llm_context_reserve_tokens": 0,
+            "llm_context_summary": False,
+        }
+        values.update(overrides)
+        return _client(**values)
+
+    def test_results_are_capped_and_identical_reads_are_deduplicated(self) -> None:
+        client = self._client(llm_tool_result_max_chars=100)
+        reads = [0]
+
+        def read(path: str) -> str:
+            reads[0] += 1
+            return "x" * 500
+
+        responses = [
+            _tool_response(_ToolCall("1", "read_file", {"path": "a.txt"})),
+            _tool_response(_ToolCall("2", "read_file", {"path": "a.txt"})),
+            _response("done"),
+        ]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            result = client.complete(
+                [{"role": "user", "content": "read it"}],
+                tools=[READ_TOOL],
+                handlers={"read_file": read},
+            )
+
+        self.assertEqual(result.text, "done")
+        self.assertEqual(reads[0], 1)
+        self.assertEqual(result.tool_calls_made, 1)
+
+        sent = call.call_args_list[-1].kwargs["messages"]
+        tool_messages = [message for message in sent if message.get("role") == "tool"]
+        self.assertIn("truncated", tool_messages[0]["content"])
+        self.assertIn("duplicate", tool_messages[1]["content"])
+
+    def test_a_mutating_tool_clears_the_dedupe_cache(self) -> None:
+        client = self._client()
+        reads = [0]
+
+        def read(path: str) -> str:
+            reads[0] += 1
+            return f"v{reads[0]}"
+
+        responses = [
+            _tool_response(_ToolCall("1", "read_file", {"path": "a"})),
+            _tool_response(_ToolCall("2", "write_file", {"path": "a", "content": "x"})),
+            _tool_response(_ToolCall("3", "read_file", {"path": "a"})),
+            _response("done"),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            client.complete(
+                [{"role": "user", "content": "go"}],
+                tools=[READ_TOOL, WRITE_TOOL],
+                handlers={"read_file": read, "write_file": lambda path, content=None: "ok"},
+            )
+
+        self.assertEqual(reads[0], 2)
+
+
+class CompactionWiringTests(unittest.TestCase):
+    def _messages(self) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "the goal"},
+        ]
+        for index in range(20):
+            messages.append({"role": "user", "content": f"step {index} " + "a" * 200})
+            messages.append({"role": "assistant", "content": "ok"})
+        return messages
+
+    def _client(self, **overrides: Any) -> LLMClient:
+        values: dict[str, Any] = {
+            "llm_context_tokens": 2_000,
+            "llm_context_reserve_tokens": 0,
+            "llm_context_compact_ratio": 0.5,
+            "llm_context_keep_last": 2,
+        }
+        values.update(overrides)
+        return _client(**values)
+
+    def test_compaction_happens_before_the_first_request(self) -> None:
+        client = self._client(llm_context_summary=False)
+
+        with mock.patch.object(
+            llm_client_module, "completion", return_value=_response("done")
+        ) as call:
+            result = client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                context_notes=("Plan: plans/p.md",),
+            )
+
+        self.assertEqual(result.compactions, 1)
+        sent = call.call_args.kwargs["messages"]
+        notice = next(
+            message["content"]
+            for message in sent
+            if "context compacted" in str(message.get("content"))
+        )
+        self.assertIn("Plan: plans/p.md", notice)
+
+    def test_the_summary_is_added_to_the_notice(self) -> None:
+        client = self._client(
+            llm_context_summary=True,
+            llm_context_summary_max_words=120,
+        )
+        responses = [_response("RECAP OF WORK"), _response("done")]
+
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            result = client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+            )
+
+        self.assertEqual(result.text, "done")
+        sent = call.call_args_list[-1].kwargs["messages"]
+        notice = next(
+            message["content"]
+            for message in sent
+            if "context compacted" in str(message.get("content"))
+        )
+        self.assertIn("RECAP OF WORK", notice)
+
+    def test_checkpoint_observer_fires_before_the_context_is_replaced(self) -> None:
+        client = self._client(llm_context_summary=True)
+        seen: list[str] = []
+
+        with mock.patch.object(client, "_consolidate", return_value="CHECKPOINT"), \
+                mock.patch.object(llm_client_module, "completion", return_value=_response("done")):
+            result = client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                on_compaction=seen.append,
+            )
+
+        self.assertEqual(result.compactions, 1)
+        self.assertEqual(seen, ["CHECKPOINT"])
+
+    def test_empty_consolidation_falls_back_to_the_prose_summary(self) -> None:
+        client = self._client(llm_context_summary=True)
+
+        with mock.patch.object(client, "_consolidate", return_value=""), \
+                mock.patch.object(client, "_summarize", return_value="PROSE RECAP"), \
+                mock.patch.object(
+                    llm_client_module, "completion", return_value=_response("done")
+                ) as call:
+            client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+            )
+
+        notice = next(
+            message["content"]
+            for message in call.call_args.kwargs["messages"]
+            if "context compacted" in str(message.get("content"))
+        )
+        self.assertIn("PROSE RECAP", notice)
+
+    def test_a_failed_checkpoint_write_does_not_stop_compaction(self) -> None:
+        client = self._client(llm_context_summary=True)
+
+        def boom(_text: str) -> None:
+            raise OSError("read-only filesystem")
+
+        with mock.patch.object(client, "_consolidate", return_value="CHECKPOINT"), \
+                mock.patch.object(llm_client_module, "completion", return_value=_response("done")):
+            result = client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                on_compaction=boom,
+            )
+
+        self.assertEqual(result.compactions, 1)
+
+    def test_parse_checkpoint_strips_fences_and_caps_words(self) -> None:
+        client = self._client(llm_context_summary_max_words=50)
+
+        text = client._parse_checkpoint("```\n" + "w " * 60 + "\n```")
+
+        self.assertFalse(text.startswith("```"))
+        self.assertLessEqual(len(text.split()), 51)  # capped words plus the ellipsis
+
+
+class ElisionGatingTests(unittest.TestCase):
+    def _client(self, **overrides: Any) -> LLMClient:
+        values: dict[str, Any] = {
+            "llm_context_tokens": 4_000,
+            "llm_context_reserve_tokens": 0,
+            "llm_context_compact_ratio": 0.99,
+            "llm_context_summary": False,
+            "llm_context_elide_ratio": 0.5,
+            "llm_tool_result_keep_last": 1,
+            "llm_tool_result_keep_bytes": 10,
+            "llm_tool_result_max_chars": 0,
+        }
+        values.update(overrides)
+        return _client(**values)
+
+    def _messages(self, client: LLMClient) -> list[dict[str, Any]]:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+            _response("done"),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses) as call:
+            client.complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city, "data": "x" * 6_000}},
+            )
+        return call.call_args_list[-1].kwargs["messages"]
+
+    def test_old_results_are_elided_under_pressure(self) -> None:
+        messages = self._messages(self._client())
+
+        tool_messages = [m for m in messages if m.get("role") == "tool"]
+        self.assertTrue(any("[elided" in str(message.get("content")) for message in tool_messages))
+
+    def test_no_elision_below_the_ratio(self) -> None:
+        messages = self._messages(
+            self._client(llm_context_tokens=1_000_000, llm_context_elide_ratio=0.9)
+        )
+
+        tool_messages = [m for m in messages if m.get("role") == "tool"]
+        self.assertFalse(any("[elided" in str(message.get("content")) for message in tool_messages))
+
+
+class ContextFailureAccountingTests(unittest.TestCase):
+    def test_a_context_failure_carries_the_loop_progress(self) -> None:
+        client = _client(
+            llm_context_tokens=1_000_000,
+            llm_context_reserve_tokens=0,
+            llm_context_summary=False,
+        )
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+            LLMContextLengthError("too big"),
+        ]
+
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            with self.assertRaises(LLMContextLengthError) as raised:
+                client.complete(
+                    [{"role": "user", "content": "go"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                )
+
+        # Two completed turns and two executed calls, not the single-turn defaults.
+        self.assertEqual(raised.exception.iterations, 3)
+        self.assertEqual(raised.exception.tool_calls_made, 2)
+        self.assertIsNotNone(raised.exception.elapsed_ms)
 
 
 if __name__ == "__main__":

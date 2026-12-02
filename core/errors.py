@@ -34,7 +34,27 @@ class LLMConnectionError(LLMError):
 
 
 class LLMContextLengthError(LLMError):
-    """The prompt exceeded the model context window."""
+    """The prompt exceeded the model context window.
+
+    Carries the tool loop's progress so an aborted run still reports its real
+    iteration and tool-call counts instead of the single-turn defaults.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        original: BaseException | None = None,
+        iterations: int = 1,
+        tool_calls_made: int = 0,
+        elapsed_ms: float | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, original=original)
+        self.iterations = iterations
+        self.tool_calls_made = tool_calls_made
+        self.elapsed_ms = elapsed_ms
+        self.usage = usage or {}
 
 
 class LLMRequestError(LLMError):

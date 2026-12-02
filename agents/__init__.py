@@ -7,6 +7,7 @@ importing litellm.
 """
 
 from agents.agent import Agent
+from agents.memory import MemoryStore
 from agents.session import ChatSession, RunResult, RunStatus
 
-__all__ = ["Agent", "ChatSession", "RunResult", "RunStatus"]
+__all__ = ["Agent", "ChatSession", "MemoryStore", "RunResult", "RunStatus"]

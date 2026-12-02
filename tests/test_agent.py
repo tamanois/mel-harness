@@ -10,7 +10,7 @@ from unittest import mock
 from agents import Agent, ChatSession, RunStatus
 from client.llm_client import LLMClient, LLMResult
 from core.config import Settings
-from core.errors import LLMError, LLMToolLoopError
+from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
 
 def _result(
@@ -152,6 +152,51 @@ class ChatSessionTests(unittest.TestCase):
             run.usage,
             {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
         )
+
+    def test_compaction_count_reaches_the_run_result(self) -> None:
+        session = ChatSession(self.client, self.agent)
+        result = _result("done")
+        result.compactions = 2
+        with mock.patch.object(self.client, "complete", return_value=result):
+            run = session.send("hi")
+
+        self.assertEqual(run.compactions, 2)
+
+    def test_context_failure_reports_the_real_progress(self) -> None:
+        session = ChatSession(self.client, self.agent)
+        exc = LLMContextLengthError(
+            "prompt estimate exceeds the context budget",
+            iterations=7,
+            tool_calls_made=12,
+            elapsed_ms=4200.0,
+            usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        )
+
+        with mock.patch.object(self.client, "complete", side_effect=exc):
+            run = session.send("hi")
+
+        self.assertEqual(run.status, RunStatus.FAILED)
+        self.assertEqual(run.iterations, 7)
+        self.assertEqual(run.tool_calls_made, 12)
+        self.assertEqual(run.elapsed_ms, 4200.0)
+        self.assertEqual(run.usage["total_tokens"], 7)
+
+    def test_context_notes_are_forwarded_to_the_client(self) -> None:
+        agent = Agent(instructions="x", context_notes=("Plan: plans/p.md",))
+        session = ChatSession(self.client, agent)
+
+        with mock.patch.object(self.client, "complete", return_value=_result("ok")) as complete:
+            session.send("hi")
+
+        self.assertEqual(complete.call_args.kwargs["context_notes"], ("Plan: plans/p.md",))
+
+    def test_context_notes_are_omitted_when_empty(self) -> None:
+        session = ChatSession(self.client, self.agent)
+
+        with mock.patch.object(self.client, "complete", return_value=_result("ok")) as complete:
+            session.send("hi")
+
+        self.assertNotIn("context_notes", complete.call_args.kwargs)
 
     def test_on_loop_is_forwarded_only_when_configured(self) -> None:
         agent = Agent(

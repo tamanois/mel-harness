@@ -29,6 +29,9 @@ class Agent:
     tools: list[dict[str, Any]] | None = None
     handlers: dict[str, Callable[..., Any]] | None = None
     model_kwargs: dict[str, Any] = field(default_factory=dict)
+    # Client-side context hints (plan and state paths) added to a compaction notice.
+    # Like ``on_loop`` they never enter the provider payload.
+    context_notes: tuple[str, ...] = ()
 
     def system_message(self) -> dict[str, Any] | None:
         """The system message seeding the conversation, or ``None`` if empty."""

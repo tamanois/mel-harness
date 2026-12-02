@@ -9,7 +9,7 @@ adds multi-turn persistence and a per-turn status result.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -17,7 +17,7 @@ from typing import Any
 from agents.agent import Agent
 from client.llm_client import LLMClient, LLMResult
 from client.tool_loop import LoopProgress
-from core.errors import LLMError, LLMToolLoopError
+from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
 
 def _elapsed_ms(reported: float | None, started: float) -> float:
@@ -49,6 +49,10 @@ class RunResult:
     # Wall-clock milliseconds for the whole turn and the tokens it consumed.
     elapsed_ms: float | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    # Provider-reported prefill speed from the final turn; a context-cache proxy.
+    prefill_tokens_per_second: float | None = None
+    # Times the conversation was compacted during the turn.
+    compactions: int = 0
 
 
 @dataclass(slots=True)
@@ -62,6 +66,10 @@ class ChatSession:
     client: LLMClient
     agent: Agent
     on_loop: Callable[[LoopProgress], None] | None = None
+    # Append-only execution-journal observer; one call per message the loop appends.
+    journal: Callable[[Mapping[str, Any]], None] | None = None
+    # Compaction checkpoint observer; called with the recovered knowledge text.
+    on_compaction: Callable[[str], None] | None = None
     history: list[dict[str, Any]] = field(init=False, default_factory=list)
 
     def __post_init__(self) -> None:
@@ -92,6 +100,16 @@ class ChatSession:
                 elapsed_ms=_elapsed_ms(exc.elapsed_ms, started),
                 usage=dict(exc.usage),
             )
+        except LLMContextLengthError as exc:
+            # Fatal for the turn, but the loop's real progress is still worth reporting.
+            return RunResult(
+                status=RunStatus.FAILED,
+                error=str(exc),
+                iterations=exc.iterations,
+                tool_calls_made=exc.tool_calls_made,
+                elapsed_ms=_elapsed_ms(exc.elapsed_ms, started),
+                usage=dict(exc.usage),
+            )
         except LLMError as exc:
             # Provider/boundary failure: leave history unchanged so the turn
             # can be retried.
@@ -116,6 +134,8 @@ class ChatSession:
             tool_calls_made=result.tool_calls_made,
             elapsed_ms=_elapsed_ms(result.elapsed_ms, started),
             usage=dict(result.cumulative_usage),
+            prefill_tokens_per_second=result.prefill_tokens_per_second,
+            compactions=result.compactions,
         )
 
     def reset(self) -> None:
@@ -129,4 +149,10 @@ class ChatSession:
             kwargs["handlers"] = self.agent.handlers
             if self.on_loop is not None:
                 kwargs["on_loop"] = self.on_loop
+            if self.journal is not None:
+                kwargs["journal"] = self.journal
+            if self.on_compaction is not None:
+                kwargs["on_compaction"] = self.on_compaction
+        if self.agent.context_notes:
+            kwargs["context_notes"] = self.agent.context_notes
         return self.client.complete(messages, **kwargs)

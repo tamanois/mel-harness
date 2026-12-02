@@ -107,7 +107,7 @@ class BuildAgentTests(unittest.TestCase):
             _settings(
                 llm_agent_dir=self.agent_dir,
                 max_agent_loop=5,
-                max_tool_calls=9,
+                max_tool_calls_per_loop=9,
                 llm_agent_max_seconds=1.5,
                 default_temperature=0.2,
             ),
@@ -115,15 +115,27 @@ class BuildAgentTests(unittest.TestCase):
         )
         self.assertEqual(
             agent.model_kwargs,
-            {"max_agent_loop": 5, "max_tool_calls": 9, "max_seconds": 1.5, "temperature": 0.2},
+            {
+                "max_agent_loop": 5,
+                "max_tool_calls_per_loop": 9,
+                "max_seconds": 1.5,
+                "temperature": 0.2,
+            },
         )
 
     def test_optional_budget_and_temperature_are_omitted(self) -> None:
         agent = build_agent(
-            _settings(llm_agent_dir=self.agent_dir, max_agent_loop=200, max_tool_calls=25),
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                max_agent_loop=200,
+                max_tool_calls_per_loop=25,
+            ),
             TOOLS,
         )
-        self.assertEqual(agent.model_kwargs, {"max_agent_loop": 200, "max_tool_calls": 25})
+        self.assertEqual(
+            agent.model_kwargs,
+            {"max_agent_loop": 200, "max_tool_calls_per_loop": 25},
+        )
 
     def test_instructions_default_and_override(self) -> None:
         self.assertEqual(
@@ -240,7 +252,7 @@ class BuildSessionTests(unittest.TestCase):
         self.assertEqual(fields["model"], "openai/planner")
         self.assertEqual(fields["api_base"], "http://executor/v1")
         self.assertEqual(fields["max_agent_loop"], 4)
-        self.assertEqual(fields["max_tool_calls"], 6)
+        self.assertEqual(fields["max_tool_calls_per_loop"], 6)
 
     def test_run_fields_default_to_the_executor_model(self) -> None:
         fields = run_agent._run_fields(_settings(model_name="openai/executor"))
@@ -547,7 +559,7 @@ class PlanModeDispatchTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
 
-    def test_auto_mode_seeds_the_state_file_and_protects_the_records(self) -> None:
+    def test_auto_mode_seeds_the_state_file_and_protects_it(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
                 mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
@@ -559,10 +571,10 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertIn("plans/plan-x.md", extra)
         self.assertIn("plans/plan-x.state.md", extra)
         self.assertIn("tick_checklist_item", extra)
-        # The plan and its state file are the executor's records to read, not to write.
+        # The state file is the append-only record; the plan itself may be revised.
         self.assertEqual(
             build.call_args.kwargs["protected_paths"],
-            ("plans/plan-x.md", "plans/plan-x.state.md"),
+            ("plans/plan-x.state.md",),
         )
         self.assertTrue((self.agent_dir / "plans" / "plan-x.state.md").is_file())
         self.assertIn("plan state plans/plan-x.state.md", out.getvalue())

@@ -61,15 +61,22 @@ Always use the venv interpreter; never `python3` from PATH.
 | `core/text.py` | `stringify`, `shorten`, `canonical_json` (log previews, repeat detection) |
 | `client/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
 | `client/tool_loop.py` | Guarded tool loop: limits, guard notices, stagnation detection, per-loop progress + accounting |
+| `client/context.py` | Prompt estimation, tool-result capping, elision and compaction (never imports litellm) |
 | `client/images.py` | Image download → EXIF fix → resize → data URL; `image_part` content helper |
 | `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
 | `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
+| `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under the workspace root |
+| `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
+| `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
 | `tools/web.py` | `get_time`, `web_search`, `web_fetch` schemas + handlers |
+| `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`) |
+| `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `search.py`, `operations.py`, `checklist.py`, `service.py` (`FileTools`) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
+| `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
 | `main.py` | Launcher only: delegates to `cli.demo.main()` |
@@ -88,6 +95,8 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | Cross-cutting helper (formatting, logging, banners, text) | `core/` |
 | A demo runner | `demo/`, dispatched from `cli/demo.py` |
 | Planning-phase behaviour (plan naming, plan file I/O, planner agent, executor addendum) | `agents/planner.py`; mode dispatch stays in `cli/run_agent.py` |
+| Working memory / evidence / journal store | `agents/`; the model-facing tool lives in `tools/` |
+| An evaluation run | `cli/`, manual, never in `tests/` |
 | A test | `tests/test_<module>.py`, flat (no test sub-packages: `unittest discover` skips them) |
 
 Never add a second way to do something that already exists in `core/` — extend it.
@@ -152,11 +161,21 @@ The library must stay silent when embedded — never call `configure_logging` fr
 - Bad JSON, unknown tool names and handler exceptions become tool error messages — they must **not** raise.
 - `max_agent_loop` is the hard assistant-turn ceiling; it raises `LLMToolLoopError` with
   `stop_reason="max_agent_loop"`.
-- `max_tool_calls`, `max_consecutive_tool_errors`, `max_identical_tool_calls` and `max_seconds` are
+- `max_tool_calls_per_loop` caps the calls executed in one assistant turn and resets every turn;
+  there is deliberately **no cap on the total for the run** (`max_agent_loop` bounds that).
+  `max_consecutive_tool_errors`, `max_identical_tool_calls` and `max_seconds` are
   soft. They append a `[tool-loop guard]` user message and continue; blocked calls get tool error
-  messages. `tool_calls_made` counts executed calls only.
+  messages. `tool_calls_made` counts executed calls across the whole run.
+- `max_identical_tool_calls` and `max_consecutive_tool_errors` are counted **per assistant turn** and
+  restart on every turn, so the same call — or the same failure — in a later turn is a fresh
+  decision. Only repeats or failures inside one turn trip them; the error counter also resets on any
+  successful call.
+- A context failure after a turn is re-raised as `LLMContextLengthError` carrying the loop's real
+  `iterations`, `tool_calls_made`, `elapsed_ms` and `usage`, so an aborted run is reported honestly.
 - `max_stagnant_rounds` hashes each round's tool calls + results; it warns on a repeated complete
-  cycle and hard-stops with `stop_reason="stagnation"` if the cycle persists.
+  cycle and hard-stops with `stop_reason="stagnation"` if the cycle persists. The count is
+  **successive per cycle period**: a round that does not repeat the cycle resets it, and the warning
+  re-arms once the cycle breaks.
 - **Loop accounting**: `LLMResult.elapsed_ms` is the whole call's wall clock (request for a single
   turn, every loop for a tool run) and `LLMResult.cumulative_usage` sums `prompt/completion/total`
   tokens across loops. `LLMToolLoopError` carries the same two values so an abort still reports them.
@@ -179,6 +198,34 @@ so the model never has to compute line numbers. Both files are write-protected: 
 `write_file`/`edit_file` to refuse them. `checklist_status` reads the state file (never the model's
 claims) for the `plan status: N/M steps ticked` line. A failed plan phase logs at `WARNING`, keeps no
 plan file and lets the goal run anyway.
+
+**Context handling** — `client/context.py` owns estimation (chars/4), the `Composition` breakdown,
+`cap_tool_result`, `elide_old_tool_results` and `compact_history`; it never imports litellm and never
+raises from estimation. `LLMClient._invoke` logs one `context …` line (INFO at ≥50% of the budget or
+≥20% growth, DEBUG otherwise) and raises `LLMContextLengthError` before sending when the estimate
+exceeds `llm_context_tokens` minus the reserve (the reserve is clamped to half the window). Only
+transient provider errors are retried; context, bad-request and auth errors fail on the first
+attempt. Tool results are capped at insertion (`llm_tool_result_max_chars`); below
+`llm_context_elide_ratio` of the budget the context is append-only, and under pressure old results
+are elided while at least `llm_tool_result_keep_last` recent ones are kept and older ones fit
+`llm_tool_result_keep_bytes` (`0` disables elision). An identical read-only call is answered from the
+earlier result unless that result was elided or a mutating tool ran since. At
+`llm_context_compact_ratio` the conversation is consolidated into a checkpoint (progress, findings,
+decisions, open questions, next actions) that is persisted through `on_compaction` **before** the
+context is rebuilt to system + first user + a notice + the last `llm_context_keep_last` turns; the
+checkpoint is free text and falls back to the prose summary, capped at
+`llm_context_summary_max_words`. `Agent.context_notes` carries the plan/state/memory/evidence paths
+into that notice and, like `on_loop`, never enters the provider payload. Compaction that would not
+shrink the estimate is skipped. `LLMResult.compactions` / `RunResult.compactions` report the count.
+
+**Working memory, evidence and journal** — `web_fetch` persists its full payload to
+`llm_agent_dir/<evidence_dir>` and returns `{evidence_id, preview, chars, truncated}`; the sink is
+bound in `cli/run_agent.py` and never enters the tool schema. `MemoryStore` (`agents/memory.py`) is
+append-only (`records.jsonl`): `supersede` appends a pointer, never overwrites. The loop mirrors every
+message it appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`.
+`investigate` runs a fresh read-only `ChatSession` with the subagent budgets and no `investigate`
+tool (recursion guard); its findings are persisted by the handler. `cli/eval_agent.py` is a manual
+harness, not a unit test.
 
 **Metrics** — `prefill_tokens_per_second` / `decode_tokens_per_second` come from llama.cpp's
 `timings` block (`response.model_extra["timings"]`). `thinking_tokens` prefers
@@ -233,6 +280,9 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
 - `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
+- The context estimate is chars/4 and deliberately under-counts code and JSON. Preflight is a
+  safety rail, not a measurement: the provider-error path compacts once and retries a single time
+  when the estimate was too optimistic.
 - `LOG_LEVEL` defaults to `INFO`; only the CLI entry points call the shared `configure_logging`,
   so importing the library does not change the host application's logging. Default file output is
   `logs/agent-<date>.log`; `logs/` and `*.log` are gitignored. A pre-rename `agent.log` at the repo

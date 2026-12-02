@@ -73,6 +73,48 @@ class WebSearchTests(unittest.TestCase):
                 web_tools.web_search("x")
 
 
+class WebFetchTests(unittest.TestCase):
+    def test_without_sink_returns_the_raw_payload(self) -> None:
+        response = _Response({"content": "hello world"})
+        with mock.patch.object(web_tools.requests, "get", return_value=response):
+            result = web_tools.web_fetch("https://example.com/page")
+
+        self.assertEqual(result, {"url": "https://example.com/page", "results": {"content": "hello world"}})
+
+    def test_with_sink_persists_and_returns_a_preview(self) -> None:
+        response = _Response({"content": "x" * 100})
+        calls: list[tuple[str, str]] = []
+
+        def sink(kind: str, text: str) -> str:
+            calls.append((kind, text))
+            return f"evidence/{kind}-abc.md"
+
+        with mock.patch.object(web_tools.requests, "get", return_value=response):
+            result = web_tools.web_fetch(
+                "https://example.com/page", _sink=sink, _preview_chars=10
+            )
+
+        self.assertEqual(result["evidence_id"], "evidence/fetch-abc.md")
+        self.assertEqual(result["preview"], "x" * 10)
+        self.assertEqual(result["chars"], 100)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "fetch")
+        self.assertIn("https://example.com/page", calls[0][1])
+        self.assertIn("x" * 100, calls[0][1])
+
+    def test_preview_is_not_truncated_for_small_payloads(self) -> None:
+        response = _Response({"content": "short"})
+
+        with mock.patch.object(web_tools.requests, "get", return_value=response):
+            result = web_tools.web_fetch(
+                "https://example.com", _sink=lambda kind, text: "e", _preview_chars=100
+            )
+
+        self.assertEqual(result["preview"], "short")
+        self.assertFalse(result["truncated"])
+
+
 class GetTimeTests(unittest.TestCase):
     def test_returns_iso_timestamp(self) -> None:
         value = web_tools.get_time()["time"]

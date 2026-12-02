@@ -16,9 +16,15 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from core.errors import LLMToolLoopError
+from core.errors import LLMContextLengthError, LLMToolLoopError
 from core.metrics import token_totals
 from core.text import canonical_json, shorten
+from client.context import (
+    cap_tool_result,
+    elide_old_tool_results,
+    estimate_request,
+    should_compact,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from client.llm_client import LLMResult
@@ -26,6 +32,24 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 Invoke = Callable[[Sequence[Mapping[str, Any]], dict[str, Any]], "LLMResult"]
 RunHandler = Callable[[Mapping[str, Callable[..., Any]], str, str], tuple[str, bool]]
 ProgressCallback = Callable[["LoopProgress"], None]
+Compactor = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+
+#: Read-only tools whose repeated call can be answered from the earlier result.
+_CACHEABLE_TOOLS = frozenset(
+    {"read_file", "list_files", "search_names", "search_content", "web_fetch"}
+)
+
+#: Tools that can change the workspace, so a cached read may no longer hold.
+_MUTATING_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "delete_path",
+        "move_path",
+        "create_directory",
+        "tick_checklist_item",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -33,7 +57,7 @@ class ToolLoopLimits:
     """Guard thresholds for one tool loop."""
 
     agent_loop: int
-    tool_calls: int
+    tool_calls_per_loop: int
     consecutive_errors: int
     identical_calls: int
     stagnant_rounds: int
@@ -65,14 +89,31 @@ def run_tool_loop(
     run_handler: RunHandler,
     logger: logging.Logger,
     on_loop: ProgressCallback | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
+    tool_result_max_chars: int = 0,
+    tool_result_keep_last: int = 6,
+    tool_result_keep_bytes: int | None = None,
+    tool_result_dedupe: bool = False,
+    context_limit: int | None = None,
+    context_ratio: float = 0.75,
+    elide_ratio: float = 0.6,
+    compact: Compactor | None = None,
 ) -> "LLMResult":
     """Drive the model until it answers without requesting tools.
 
-    ``agent_loop`` is the hard turn ceiling. ``tool_calls``, ``consecutive_errors``,
+    ``agent_loop`` is the hard turn ceiling. ``tool_calls_per_loop``, ``consecutive_errors``,
     ``identical_calls`` and ``max_seconds`` are soft: they inject a
     ``[tool-loop guard]`` user message and keep the loop running.
     ``stagnant_rounds`` is the second hard stop: it detects a repeated
     tool-call/result cycle after a warning.
+
+    ``tool_calls_per_loop`` bounds the calls executed in a single assistant turn; there
+    is deliberately no cap on the total for the run, which ``agent_loop`` bounds instead.
+    ``identical_calls`` and ``consecutive_errors`` are counted per assistant turn and restart on
+    every turn, so a repeat or a failure in a later turn is a fresh decision rather than a
+    continuation of an earlier one; ``consecutive_errors`` also resets on any successful call.
+    ``stagnant_rounds`` counts *successive* repeats of the same cycle; a round that does not
+    repeat the cycle resets the count for that period.
 
     ``on_loop`` receives one :class:`LoopProgress` per assistant turn, including
     the final answer and the turn that trips a guard.
@@ -82,11 +123,11 @@ def run_tool_loop(
     loop_started = time.perf_counter()
 
     logger.info(
-        "tool loop start tools=%s agent_loop=%d tool_calls=%d consecutive_errors=%d "
+        "tool loop start tools=%s agent_loop=%d tool_calls_per_loop=%d consecutive_errors=%d "
         "identical_calls=%d stagnant_rounds=%d max_seconds=%s",
         [str((tool.get("function") or {}).get("name")) for tool in tools if isinstance(tool, Mapping)],
         limits.agent_loop,
-        limits.tool_calls,
+        limits.tool_calls_per_loop,
         limits.consecutive_errors,
         limits.identical_calls,
         limits.stagnant_rounds,
@@ -94,18 +135,26 @@ def run_tool_loop(
     )
 
     conversation: list[dict[str, Any]] = [dict(message) for message in messages]
+
+    def append(message: dict[str, Any]) -> None:
+        """Append one context message and mirror it into the journal observer."""
+        conversation.append(message)
+        if journal is not None:
+            journal(message)
+
     payload = {**payload, "tools": list(tools)}
     iterations = 0
     tool_calls_made = 0
-    consecutive_errors = 0
-    last_error: str | None = None
-    seen_calls: dict[str, int] = {}
     round_history: list[tuple[tuple[str, str, str], ...]] = []
     cycle_streaks: dict[int, int] = {}
+    streak_rounds: dict[int, int] = {}
     cumulative_usage: dict[str, int] = {}
     stagnation_warned = False
     deadline_warned = False
-    tool_budget_warned = False
+    compactions = 0
+    descriptions: dict[str, str] = {}
+    elided_ids: set[str] = set()
+    result_cache: dict[str, tuple[str, str]] = {}
 
     def emit(
         iteration_started: float,
@@ -154,11 +203,50 @@ def run_tool_loop(
                 elapsed_ms=_elapsed_ms(loop_started),
                 usage=dict(cumulative_usage),
             )
-        _append_guard_notice(logger, conversation, top_notices)
+        _append_guard_notice(logger, conversation, top_notices, journal)
+
+        # Keep the context bounded before asking again. Elide only once the prompt
+        # is near the budget: below it the conversation stays append-only so the
+        # provider prefix cache survives, and a small tool result never evicts a
+        # large page it is not competing with.
+        if context_limit:
+            composition = estimate_request(conversation, tools)
+            if composition.total >= int(context_limit * elide_ratio):
+                conversation, elided_ids = elide_old_tool_results(
+                    conversation,
+                    keep_last=tool_result_keep_last,
+                    keep_bytes=tool_result_keep_bytes,
+                    descriptions=descriptions,
+                    already_elided=elided_ids,
+                )
+        if compact is not None and context_limit:
+            composition = estimate_request(conversation, tools)
+            if should_compact(composition, context_limit, context_ratio):
+                compacted = compact(conversation)
+                if compacted is not conversation:
+                    conversation = compacted
+                    compactions += 1
 
         iterations += 1
         logger.info("tool loop agent_loop %d/%d", iterations, limits.agent_loop)
-        result = invoke(conversation, payload)
+        try:
+            result = invoke(conversation, payload)
+        except LLMContextLengthError as exc:
+            # The estimator under-counted: compact once and give the turn one retry.
+            compacted = None if compact is None else compact(conversation)
+            if compacted is None or compacted is conversation:
+                raise _context_error(
+                    exc, iterations, tool_calls_made, loop_started, cumulative_usage
+                ) from exc
+            logger.warning("context overflow from the provider; compacting and retrying once")
+            conversation = compacted
+            compactions += 1
+            try:
+                result = invoke(conversation, payload)
+            except LLMContextLengthError as retry_exc:
+                raise _context_error(
+                    retry_exc, iterations, tool_calls_made, loop_started, cumulative_usage
+                ) from retry_exc
         _accumulate(cumulative_usage, result.usage)
 
         if not result.tool_calls:
@@ -174,6 +262,7 @@ def run_tool_loop(
             result.tool_calls_made = tool_calls_made
             result.elapsed_ms = _elapsed_ms(loop_started)
             result.cumulative_usage = dict(cumulative_usage)
+            result.compactions = compactions
             return result
 
         tool_names = [str((call.get("function") or {}).get("name")) for call in result.tool_calls]
@@ -183,7 +272,7 @@ def run_tool_loop(
             tool_names,
         )
 
-        conversation.append(
+        append(
             {
                 "role": "assistant",
                 "content": result.text,
@@ -194,6 +283,15 @@ def run_tool_loop(
         turn_notices: list[str] = []
         round_items: list[tuple[str, str, str]] = []
         repeated_notice = False
+        round_calls = 0
+        loop_budget_warned = False
+        # Per-turn by design: the same arguments in a later turn are a fresh
+        # decision, not a continuation of the previous turn's repeats.
+        seen_calls: dict[str, int] = {}
+        # Errors are per turn too: a failing turn must not push the next one
+        # over the threshold.
+        consecutive_errors = 0
+        last_error: str | None = None
 
         for call in result.tool_calls:
             function = call.get("function") or {}
@@ -204,21 +302,26 @@ def run_tool_loop(
             signature = f"{name}:{canonical_arguments}"
             seen_calls[signature] = seen_calls.get(signature, 0) + 1
             logger.debug("tool call %s seen %d time(s)", name, seen_calls[signature])
+            descriptions[str(call.get("id") or "")] = f"{name}({shorten(raw_arguments, 80)})"
 
-            if tool_calls_made >= limits.tool_calls:
+            cached = result_cache.get(signature)
+            executed = False
+            if round_calls >= limits.tool_calls_per_loop:
                 content = json.dumps(
                     {
-                        "error": f"tool call budget reached ({limits.tool_calls})",
-                        "hint": "Do not call more tools; finish with the information you have "
-                        "or report what is still missing.",
+                        "error": f"per-turn tool budget reached "
+                        f"({limits.tool_calls_per_loop})",
+                        "hint": "This turn's tool budget is used up; finish with the information "
+                        "you have and request fewer tools in your next turn.",
                     }
                 )
                 ok = False
-                if not tool_budget_warned:
+                if not loop_budget_warned:
                     turn_notices.append(
-                        f"max_tool_calls={limits.tool_calls} was reached; further calls are blocked."
+                        f"max_tool_calls_per_loop={limits.tool_calls_per_loop} was reached in "
+                        "this turn; further calls were blocked."
                     )
-                    tool_budget_warned = True
+                    loop_budget_warned = True
             elif seen_calls[signature] > limits.identical_calls:
                 content = json.dumps(
                     {
@@ -234,9 +337,33 @@ def run_tool_loop(
                         f"tool '{name}' was blocked because it repeated identical arguments."
                     )
                     repeated_notice = True
+            elif (
+                tool_result_dedupe
+                and name in _CACHEABLE_TOOLS
+                and cached is not None
+                and cached[0] not in elided_ids
+            ):
+                # The result is still in the conversation: do not pay for it twice.
+                content = json.dumps(
+                    {
+                        "duplicate": f"identical {name} call already ran earlier; the result is "
+                        "unchanged",
+                        "hint": "Reuse the earlier result, or call it with different arguments.",
+                    }
+                )
+                ok = True
             else:
                 tool_calls_made += 1
+                round_calls += 1
                 content, ok = run_handler(handlers, name, raw_arguments)
+                executed = True
+
+            content = cap_tool_result(content, tool_result_max_chars)
+            if name in _MUTATING_TOOLS:
+                # Anything cached may now be stale.
+                result_cache.clear()
+            elif executed and ok and name in _CACHEABLE_TOOLS:
+                result_cache[signature] = (str(call.get("id") or ""), content)
 
             if ok:
                 consecutive_errors = 0
@@ -245,7 +372,7 @@ def run_tool_loop(
                 consecutive_errors += 1
                 last_error = content
 
-            conversation.append(
+            append(
                 {
                     "role": "tool",
                     "tool_call_id": call.get("id", ""),
@@ -266,26 +393,31 @@ def run_tool_loop(
                 f"{shorten(last_error or '', 200)} Retry with different arguments, try "
                 "another approach, or finish and report the failure."
             )
-            consecutive_errors = 0
-            last_error = None
 
         if round_items:
             round_history.append(tuple(round_items))
-            max_period = min(5, len(round_history) // 2)
+            rounds = len(round_history)
+            max_period = min(5, rounds // 2)
             matched = False
             hard_period = 0
             for period in range(1, max_period + 1):
                 # Only compare complete, aligned cycles; this avoids treating
                 # a half-finished cycle (A,B,A,B,A) as a full repeated block.
-                if len(round_history) % period:
+                if rounds % period:
                     continue
-                if round_history[-period:] == round_history[-2 * period : -period]:
+                repeats = round_history[-period:] == round_history[-2 * period : -period]
+                # Successive only: the streak survives when this period also
+                # matched at its previous checkpoint, exactly `period` rounds
+                # ago. Any round that breaks the cycle restarts the count.
+                if repeats and streak_rounds.get(period) == rounds - period:
                     cycle_streaks[period] = cycle_streaks.get(period, 0) + 1
+                else:
+                    cycle_streaks[period] = 1 if repeats else 0
+                streak_rounds[period] = rounds
+                if repeats:
                     matched = True
                     if cycle_streaks[period] >= limits.stagnant_rounds - 1:
                         hard_period = period
-                else:
-                    cycle_streaks[period] = 0
             if matched:
                 if not stagnation_warned:
                     turn_notices.append(
@@ -294,7 +426,7 @@ def run_tool_loop(
                     )
                     stagnation_warned = True
                 if hard_period:
-                    _append_guard_notice(logger, conversation, turn_notices)
+                    _append_guard_notice(logger, conversation, turn_notices, journal)
                     emit(iteration_started, tool_names=tool_names, text=result.text, usage=result.usage)
                     raise _loop_error(
                         logger,
@@ -307,10 +439,12 @@ def run_tool_loop(
                         elapsed_ms=_elapsed_ms(loop_started),
                         usage=dict(cumulative_usage),
                     )
-            elif not any(cycle_streaks.values()):
+            else:
+                # A round that repeats nothing ends the stagnation: re-arm the
+                # warning so a later cycle is reported again.
                 stagnation_warned = False
 
-        _append_guard_notice(logger, conversation, turn_notices)
+        _append_guard_notice(logger, conversation, turn_notices, journal)
         emit(iteration_started, tool_names=tool_names, text=result.text, usage=result.usage)
 
 
@@ -328,17 +462,37 @@ def _append_guard_notice(
     logger: logging.Logger,
     conversation: list[dict[str, Any]],
     notices: Sequence[str],
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> None:
     if not notices:
         return
     message = "[tool-loop guard] " + " ".join(notices)
     logger.warning("tool loop guard: %s", message)
     conversation.append({"role": "user", "content": message})
+    if journal is not None:
+        journal({"role": "user", "content": message})
+
+
+def _context_error(
+    exc: LLMContextLengthError,
+    iterations: int,
+    tool_calls_made: int,
+    loop_started: float,
+    usage: Mapping[str, Any],
+) -> LLMContextLengthError:
+    """Re-raise a context failure with the loop's real progress attached."""
+    return LLMContextLengthError(
+        str(exc),
+        original=exc.original or exc,
+        iterations=iterations,
+        tool_calls_made=tool_calls_made,
+        elapsed_ms=_elapsed_ms(loop_started),
+        usage=dict(usage),
+    )
 
 
 def _loop_error(
-    logger: logging.Logger,
-    message: str,
+    logger: logging.Logger,    message: str,
     stop_reason: str,
     messages: list[dict[str, Any]],
     iterations: int,

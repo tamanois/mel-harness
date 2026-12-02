@@ -33,6 +33,13 @@ from litellm.exceptions import (
 from litellm.utils import token_counter
 
 from client.images import image_part
+from client.context import (
+    Composition,
+    compact_history,
+    estimate_request,
+    hard_limit_exceeded,
+    should_compact,
+)
 from client.tool_loop import LoopProgress, ToolLoopLimits, run_tool_loop
 from core.config import Settings
 from core.errors import (
@@ -85,6 +92,8 @@ class LLMResult:
     messages: list[dict[str, Any]] | None = None
     iterations: int = 1
     tool_calls_made: int = 0
+    # Number of times the conversation was compacted during the call.
+    compactions: int = 0
     # Wall-clock milliseconds for the whole call: the request for a single turn,
     # the entire tool loop when tools were driven.
     elapsed_ms: float | None = None
@@ -211,6 +220,11 @@ def _completion(**kwargs: Any) -> Any:
     return completion(**kwargs)
 
 
+#: Provider errors that will never succeed on a retry.
+_DETERMINISTIC_ERRORS = (ContextWindowExceededError, BadRequestError, AuthenticationError)
+_RETRY_BACKOFF_CAP = 8.0
+
+
 def _usage_dict(usage: Any) -> dict[str, Any]:
     if usage is None:
         return {}
@@ -333,7 +347,7 @@ class LLMClient:
         self.show_thinking = config.llm_show_thinking
 
         self.max_agent_loop = config.max_agent_loop
-        self.max_tool_calls = config.max_tool_calls
+        self.max_tool_calls_per_loop = config.max_tool_calls_per_loop
         self.max_consecutive_tool_errors = config.max_consecutive_tool_errors
         self.max_identical_tool_calls = config.max_identical_tool_calls
         self.max_stagnant_rounds = config.max_stagnant_rounds
@@ -348,6 +362,8 @@ class LLMClient:
 
         self._log_payloads = config.log_payloads
         self._logger = logger or logging.getLogger(__name__)
+        self.settings = config
+        self._last_prompt_estimate = 0
         self._defaults: dict[str, Any] = {
             "temperature": config.default_temperature,
             "max_tokens": config.default_max_tokens,
@@ -357,7 +373,7 @@ class LLMClient:
         self._logger.debug(
             "llm client ready model=%s api_base=%s timeout=%ss retries=%d "
             "defaults(temperature=%s max_tokens=%s thinking=%s) "
-            "guards(agent_loop=%d calls=%d consecutive_errors=%d identical_calls=%d stagnant_rounds=%d) "
+            "guards(agent_loop=%d calls_per_loop=%d consecutive_errors=%d identical_calls=%d stagnant_rounds=%d) "
             "images(max_side=%d quality=%d download_timeout=%ss max_download_bytes=%d)",
             self.model_name,
             self.api_base,
@@ -367,7 +383,7 @@ class LLMClient:
             self._defaults["max_tokens"],
             config.enable_thinking,
             self.max_agent_loop,
-            self.max_tool_calls,
+            self.max_tool_calls_per_loop,
             self.max_consecutive_tool_errors,
             self.max_identical_tool_calls,
             self.max_stagnant_rounds,
@@ -398,12 +414,15 @@ class LLMClient:
         stream: bool | _Unset = UNSET,
         handlers: Mapping[str, Callable[..., Any]] | None = None,
         max_agent_loop: int | _Unset = UNSET,
-        max_tool_calls: int | _Unset = UNSET,
+        max_tool_calls_per_loop: int | _Unset = UNSET,
         max_consecutive_tool_errors: int | _Unset = UNSET,
         max_identical_tool_calls: int | _Unset = UNSET,
         max_stagnant_rounds: int | _Unset = UNSET,
         max_seconds: float | None | _Unset = UNSET,
         on_loop: Callable[[LoopProgress], None] | None = None,
+        journal: Callable[[Mapping[str, Any]], None] | None = None,
+        on_compaction: Callable[[str], None] | None = None,
+        context_notes: Sequence[str] = (),
         **overrides: Any,
     ) -> LLMResult:
         """Run one turn, or a guarded tool loop when ``handlers`` is given.
@@ -455,19 +474,27 @@ class LLMClient:
         if isinstance(tools, _Unset) or not tools:
             raise ValueError("handlers require tools; declare the tool schemas first")
 
-        return self._run_tool_loop(
+        prepared, pre_compactions = self._compact_if_needed(
+            prepared, list(tools), context_notes, on_compaction
+        )
+        result = self._run_tool_loop(
             prepared,
             tools=list(tools),
             handlers=handlers,
             payload=payload,
             max_agent_loop=max_agent_loop,
-            max_tool_calls=max_tool_calls,
+            max_tool_calls_per_loop=max_tool_calls_per_loop,
             max_consecutive_tool_errors=max_consecutive_tool_errors,
             max_identical_tool_calls=max_identical_tool_calls,
             max_stagnant_rounds=max_stagnant_rounds,
             max_seconds=max_seconds,
             on_loop=on_loop,
+            journal=journal,
+            on_compaction=on_compaction,
+            context_notes=context_notes,
         )
+        result.compactions += pre_compactions
+        return result
 
     def stream(
         self,
@@ -496,18 +523,23 @@ class LLMClient:
         handlers: Mapping[str, Callable[..., Any]],
         payload: dict[str, Any],
         max_agent_loop: int | _Unset,
-        max_tool_calls: int | _Unset,
+        max_tool_calls_per_loop: int | _Unset,
         max_consecutive_tool_errors: int | _Unset,
         max_identical_tool_calls: int | _Unset,
         max_stagnant_rounds: int | _Unset,
         max_seconds: float | None | _Unset,
         on_loop: Callable[[LoopProgress], None] | None = None,
+        journal: Callable[[Mapping[str, Any]], None] | None = None,
+        on_compaction: Callable[[str], None] | None = None,
+        context_notes: Sequence[str] = (),
     ) -> LLMResult:
         """Resolve the guard limits and hand control to :mod:`client.tool_loop`."""
         self._validate_tools(tools, handlers)
         limits = ToolLoopLimits(
             agent_loop=_resolve(max_agent_loop, self.max_agent_loop),
-            tool_calls=_resolve(max_tool_calls, self.max_tool_calls),
+            tool_calls_per_loop=_resolve(
+                max_tool_calls_per_loop, self.max_tool_calls_per_loop
+            ),
             consecutive_errors=_resolve(
                 max_consecutive_tool_errors, self.max_consecutive_tool_errors
             ),
@@ -525,6 +557,17 @@ class LLMClient:
             run_handler=self._run_handler,
             logger=self._logger,
             on_loop=on_loop,
+            journal=journal,
+            tool_result_max_chars=self.settings.llm_tool_result_max_chars,
+            tool_result_keep_last=self.settings.llm_tool_result_keep_last,
+            tool_result_keep_bytes=self.settings.llm_tool_result_keep_bytes,
+            tool_result_dedupe=self.settings.llm_tool_result_dedupe,
+            context_limit=self._context_budget(),
+            context_ratio=self.settings.llm_context_compact_ratio,
+            elide_ratio=self.settings.llm_context_elide_ratio,
+            compact=lambda history: self._compact(
+                history, notes=context_notes, tools=tools, on_checkpoint=on_compaction
+            ),
         )
 
     def _prepare_messages(
@@ -573,17 +616,231 @@ class LLMClient:
     def _invoke(self, messages: Sequence[Mapping[str, Any]], payload: dict[str, Any]) -> LLMResult:
         kwargs = self._build_kwargs(messages, dict(payload))
         started = time.perf_counter()
+
+        composition = estimate_request(kwargs["messages"], kwargs.get("tools"))
+        self._log_composition(composition)
+        budget = self._context_budget()
+        if hard_limit_exceeded(composition, budget):
+            raise LLMContextLengthError(
+                f"prompt estimate exceeds the context budget: {composition.format(budget)}"
+            )
+
         self._log_request(kwargs)
-        try:
-            response = _completion(**kwargs)
-        except Exception as exc:  # noqa: BLE001 - boundary layer translates everything
-            translated = _translate(exc)
-            self._log_error(exc, translated, started)
-            raise translated from exc
+        # litellm would retry a deterministic 4xx as well; retry here instead.
+        retries = max(0, int(kwargs.pop("num_retries", 0) or 0))
+        attempt = 0
+        while True:
+            try:
+                response = _completion(**kwargs)
+                break
+            except Exception as exc:  # noqa: BLE001 - boundary layer translates everything
+                translated = _translate(exc)
+                if isinstance(exc, _DETERMINISTIC_ERRORS) or attempt >= retries:
+                    self._log_error(exc, translated, started)
+                    raise translated from exc
+                attempt += 1
+                self._logger.warning(
+                    "llm request failed after %.0f ms (attempt %d/%d, retrying): %s",
+                    (time.perf_counter() - started) * 1000,
+                    attempt,
+                    retries,
+                    exc,
+                )
+                time.sleep(min(2 ** (attempt - 1), _RETRY_BACKOFF_CAP))
 
         result = _to_result(response, (time.perf_counter() - started) * 1000, self._logger)
         self._log_response(result)
         return result
+
+    # ---------------------------------------------------------------- context
+
+    def _context_budget(self) -> int:
+        """Usable prompt budget: the window minus the room kept for the answer."""
+        window = max(1, self.settings.llm_context_tokens)
+        # A reserve larger than the window would leave no budget at all.
+        reserve = min(max(0, self.settings.llm_context_reserve_tokens), window // 2)
+        return max(1, window - reserve)
+
+    def _log_composition(self, composition: Composition) -> None:
+        """One line per request: INFO when it matters, DEBUG otherwise."""
+        budget = self._context_budget()
+        growing = composition.total >= self._last_prompt_estimate * 1.2
+        if composition.total * 2 >= budget or growing:
+            self._logger.info("context %s", composition.format(budget))
+        else:
+            self._logger.debug("context %s", composition.format(budget))
+        self._last_prompt_estimate = composition.total
+
+    def _compact_if_needed(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Sequence[Mapping[str, Any]],
+        notes: Sequence[str],
+        on_checkpoint: Callable[[str], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Compact before the first request when it is already over the ratio."""
+        composition = estimate_request(messages, tools)
+        budget = self._context_budget()
+        if not should_compact(composition, budget, self.settings.llm_context_compact_ratio):
+            return messages, 0
+        compacted = self._compact(messages, notes=notes, tools=tools, on_checkpoint=on_checkpoint)
+        if compacted is messages:
+            return messages, 0
+        return compacted, 1
+
+    def _compact(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        notes: Sequence[str] = (),
+        tools: Sequence[Mapping[str, Any]] = (),
+        on_checkpoint: Callable[[str], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Consolidate the conversation into a checkpoint, then drop the middle.
+
+        Returns the same list object when compaction would not shrink the prompt
+        (for example when the tool schemas dominate), so callers can detect it.
+        """
+        before = estimate_request(messages, tools).total
+        budget = self._context_budget()
+        checkpoint = None
+        # A consolidation costs a round trip and cannot remove tool schemas, so it
+        # is pointless once the prompt is already over the hard limit.
+        if self.settings.llm_context_summary and before <= budget:
+            try:
+                checkpoint = self._consolidate(messages) or self._summarize(messages)
+            except Exception as exc:  # noqa: BLE001 - consolidation must never break a run
+                self._logger.warning(
+                    "context consolidation failed: %s: %s", type(exc).__name__, exc
+                )
+        elif self.settings.llm_context_summary:
+            self._logger.info("context consolidation skipped: prompt is already over the budget")
+
+        compacted = compact_history(
+            messages,
+            keep_last=self.settings.llm_context_keep_last,
+            summary=checkpoint,
+            notes=notes,
+        )
+        after = estimate_request(compacted, tools).total
+        if after >= before:
+            self._logger.debug("context compaction skipped: estimated %d -> %d", before, after)
+            return messages
+
+        # Persist the checkpoint before the caller swaps in the compacted context,
+        # so nothing important is lost if the swap is interrupted.
+        if checkpoint and on_checkpoint is not None:
+            try:
+                on_checkpoint(checkpoint)
+            except Exception as exc:  # noqa: BLE001 - a failed write must not kill the run
+                self._logger.warning(
+                    "checkpoint persistence failed: %s: %s", type(exc).__name__, exc
+                )
+
+        self._logger.info(
+            "context compacted messages=%d->%d est=%d->%d checkpoint=%s",
+            len(messages),
+            len(compacted),
+            before,
+            after,
+            "yes" if checkpoint else "no",
+        )
+        return compacted
+
+    def _consolidate(self, messages: Sequence[Mapping[str, Any]]) -> str:
+        """Ask the model for a checkpoint that lets the run continue after compaction."""
+        budget = self._context_budget()
+        transcript = self._summary_input(messages, max_chars=max(2_000, (budget // 2) * 4))
+        system = (
+            "You are preparing an agent to continue its task with less conversation context. "
+            "Write a checkpoint, not a summary. Preserve: progress (what is done, what remains); "
+            "active findings with the evidence paths or ids that support them; decisions and why; "
+            "unresolved questions and contradictions; failed approaches; and the next actions. "
+            "Reference files and evidence ids verbatim so they can be re-read, and keep the numbers "
+            "the next step needs. Do not invent facts. Plain text with short headings."
+        )
+        kwargs = self._build_kwargs(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": transcript},
+            ],
+            {},
+        )
+        kwargs.pop("num_retries", None)
+        kwargs["max_tokens"] = max(128, self.settings.llm_context_summary_max_words * 2)
+        model = self.settings.llm_context_summary_model.strip()
+        if model:
+            kwargs["model"] = model
+
+        self._logger.info("context consolidation start chars=%d", len(transcript))
+        response = _completion(**kwargs)
+        text = (_to_result(response, 0.0, self._logger).text or "").strip()
+        text = self._parse_checkpoint(text)
+        self._logger.info("context consolidation done chars=%d", len(text))
+        return text
+
+    def _parse_checkpoint(self, text: str) -> str:
+        """Leniently clean a free-text checkpoint; never raises."""
+        body = text.strip()
+        if body.startswith("```") and body.endswith("```"):
+            lines = body.splitlines()
+            if len(lines) >= 3:
+                body = "\n".join(lines[1:-1]).strip()
+        limit = self.settings.llm_context_summary_max_words
+        words = body.split()
+        if len(words) > limit:
+            body = " ".join(words[:limit]) + " …"
+        return body
+
+    def _summarize(self, messages: Sequence[Mapping[str, Any]]) -> str:
+        """Ask the model for a short recap of the turns about to be elided."""
+        budget = self._context_budget()
+        transcript = self._summary_input(messages, max_chars=max(2_000, (budget // 2) * 4))
+        system = (
+            "Summarise the work so far in at most "
+            f"{self.settings.llm_context_summary_max_words} words. Keep the goal, the decisions, "
+            "the files created or changed, the commands run, the errors hit and what is still "
+            "pending. Do not invent facts. Plain text, no headings."
+        )
+        kwargs = self._build_kwargs(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": transcript},
+            ],
+            {},
+        )
+        kwargs.pop("num_retries", None)
+        kwargs["max_tokens"] = max(128, self.settings.llm_context_summary_max_words * 2)
+        model = self.settings.llm_context_summary_model.strip()
+        if model:
+            kwargs["model"] = model
+
+        self._logger.info("context summary start chars=%d", len(transcript))
+        response = _completion(**kwargs)
+        text = (_to_result(response, 0.0, self._logger).text or "").strip()
+        self._logger.info("context summary done chars=%d", len(text))
+        return text
+
+    @staticmethod
+    def _summary_input(messages: Sequence[Mapping[str, Any]], *, max_chars: int) -> str:
+        """Render the transcript for the summariser, truncated head+tail when needed."""
+        parts: list[str] = []
+        for message in messages:
+            role = str(message.get("role") or "")
+            if role == "system":
+                continue
+            content = message.get("content")
+            if not isinstance(content, str) or not content:
+                calls = message.get("tool_calls") or []
+                content = f"[{len(calls)} tool call(s)]" if calls else ""
+            if content:
+                parts.append(f"{role}: {content}")
+        text = "\n\n".join(parts)
+        if len(text) <= max_chars:
+            return text
+        half = max_chars // 2
+        omitted = len(text) - max_chars
+        return f"{text[:half]}\n\n[...{omitted} chars omitted...]\n\n{text[-half:]}"
 
     def _iter_stream(
         self,

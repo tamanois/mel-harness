@@ -224,5 +224,51 @@ class PlanningSettingsTests(unittest.TestCase):
         self.assertEqual(planner_config.api_key.get_secret_value(), "base-key")
 
 
+class ContextSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_context_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_context_tokens, 131_072)
+        self.assertEqual(settings.llm_context_reserve_tokens, 4_096)
+        self.assertEqual(settings.llm_context_compact_ratio, 0.75)
+        self.assertEqual(settings.llm_context_elide_ratio, 0.6)
+        self.assertEqual(settings.llm_context_keep_last, 6)
+        self.assertEqual(settings.llm_context_summary_max_words, 500)
+        self.assertEqual(settings.llm_context_summary_model, "")
+
+    def test_the_summary_is_on_by_default(self) -> None:
+        self.assertTrue(self._settings().llm_context_summary)
+
+    def test_tool_result_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_tool_result_max_chars, 16_000)
+        self.assertEqual(settings.llm_tool_result_keep_last, 6)
+        self.assertEqual(settings.llm_tool_result_keep_bytes, 24_000)
+        self.assertTrue(settings.llm_tool_result_dedupe)
+
+    def test_working_memory_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_evidence_dir, "evidence")
+        self.assertEqual(settings.llm_agent_memory_dir, "memory")
+        self.assertEqual(settings.llm_agent_journal_dir, "journal")
+        self.assertEqual(settings.llm_agent_subagent_max_loop, 8)
+        self.assertEqual(settings.llm_agent_subagent_max_calls, 20)
+
+    def test_compact_ratio_must_be_a_fraction(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(llm_context_compact_ratio=1.5)
+
+    def test_tool_result_cap_can_be_disabled(self) -> None:
+        self.assertEqual(self._settings(llm_tool_result_max_chars=0).llm_tool_result_max_chars, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

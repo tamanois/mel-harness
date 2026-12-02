@@ -175,13 +175,16 @@ class PlannerAgentTests(unittest.TestCase):
             _settings(
                 llm_agent_dir=self.agent_dir,
                 max_agent_loop=200,
-                max_tool_calls=50,
+                max_tool_calls_per_loop=50,
                 llm_agent_plan_max_loop=3,
                 llm_agent_plan_max_calls=7,
             ),
             plan_target="plans/p.md",
         )
-        self.assertEqual(agent.model_kwargs, {"max_agent_loop": 3, "max_tool_calls": 7})
+        self.assertEqual(
+            agent.model_kwargs,
+            {"max_agent_loop": 3, "max_tool_calls_per_loop": 7},
+        )
 
     def test_default_temperature_is_forwarded_when_set(self) -> None:
         agent = planner.build_planner(
@@ -315,11 +318,11 @@ class PlanInstructionsTests(unittest.TestCase):
         self.assertIn("plans/p.state.md", text)
         self.assertIn("starting at 1", text)
 
-    def test_addendum_forbids_rewriting_the_records(self) -> None:
+    def test_addendum_keeps_the_state_file_authoritative(self) -> None:
         text = planner.plan_instructions("plans/p.md", "plans/p.state.md")
 
-        self.assertIn("records, not deliverables", text)
-        self.assertIn("never rewrite", text)
+        self.assertIn("may revise the plan", text)
+        self.assertIn("never rewrite the state file", text)
 
 
 if __name__ == "__main__":

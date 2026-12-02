@@ -73,10 +73,10 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `IMAGE_DOWNLOAD_TIMEOUT` | `20` | Image download timeout (seconds) |
 | `IMAGE_USER_AGENT` | Chrome UA | User-Agent for image downloads (override if a CDN blocks it) |
 | `MAX_AGENT_LOOP` | `200` | Hard stop after this many assistant/model turns in one agent run |
-| `MAX_TOOL_CALLS` | `25` | Soft cap: further tool calls are rejected with an error message |
-| `MAX_CONSECUTIVE_TOOL_ERRORS` | `3` | Soft: inject a reminder and reset after N failures |
-| `MAX_IDENTICAL_TOOL_CALLS` | `4` | Soft: block repeated identical calls |
-| `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool-call/result cycle |
+| `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft cap per assistant turn: extra calls in that turn are rejected. No run-wide cap |
+| `MAX_CONSECUTIVE_TOOL_ERRORS` | `3` | Soft: inject a reminder after N failures within one assistant turn (resets each turn) |
+| `MAX_IDENTICAL_TOOL_CALLS` | `4` | Soft: block identical calls repeated within one assistant turn (resets each turn) |
+| `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after the same tool-call/result cycle repeats this many times in a row |
 | `LOG_LEVEL` | `INFO` | Console logging level (`DEBUG` shows diagnostics) |
 | `LOG_FILE_LEVEL` | `INFO` | File logging level; independent, so a quiet console keeps the run record |
 | `LOG_DIR` | `logs` | Directory for run logs, created on demand; empty disables file logging |
@@ -107,6 +107,23 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_AGENT_PLANNER_MODEL` | empty → `MODEL_NAME` | Model used by the planner |
 | `LLM_AGENT_PLANNER_API_BASE` | empty → `API_BASE` | Base URL used by the planner |
 | `LLM_AGENT_PLANNER_API_KEY` | empty → `API_KEY` | Key used by the planner |
+| `LLM_CONTEXT_TOKENS` | `131072` | Model context window used by preflight and compaction |
+| `LLM_CONTEXT_RESERVE_TOKENS` | `4096` | Room kept for the answer (clamped to half the window) |
+| `LLM_CONTEXT_COMPACT_RATIO` | `0.75` | Compact once the estimated prompt reaches this fraction |
+| `LLM_CONTEXT_ELIDE_RATIO` | `0.6` | Elide only near the budget; below it the context is append-only |
+| `LLM_CONTEXT_KEEP_LAST` | `6` | Assistant turns kept verbatim when compacting |
+| `LLM_CONTEXT_SUMMARY` | `true` | Consolidate the elided turns into a checkpoint before replacing context |
+| `LLM_CONTEXT_SUMMARY_MAX_WORDS` | `500` | Word budget for that checkpoint |
+| `LLM_CONTEXT_SUMMARY_MODEL` | empty → `MODEL_NAME` | Model used for the checkpoint |
+| `LLM_TOOL_RESULT_MAX_CHARS` | `16000` | Cap for one tool result (`0` disables) |
+| `LLM_TOOL_RESULT_KEEP_LAST` | `6` | Recent tool results always kept (recency floor) |
+| `LLM_TOOL_RESULT_KEEP_BYTES` | `24000` | Byte budget for kept tool results (`0` disables elision) |
+| `LLM_TOOL_RESULT_DEDUPE` | `true` | Reuse the earlier result for a repeated read |
+| `LLM_AGENT_EVIDENCE_DIR` | `evidence` | Persisted `web_fetch` payloads (under `LLM_AGENT_DIR`) |
+| `LLM_AGENT_MEMORY_DIR` | `memory` | Findings store and its `working_memory.md` view |
+| `LLM_AGENT_JOURNAL_DIR` | `journal` | Append-only JSONL execution journal (empty disables) |
+| `LLM_AGENT_SUBAGENT_MAX_LOOP` | `8` | Assistant turns a delegated investigation may take |
+| `LLM_AGENT_SUBAGENT_MAX_CALLS` | `20` | Tool calls a delegated investigation may make |
 
 > `MODEL_NAME` must carry a provider prefix (`openai/…`, `anthropic/…`) unless it is a name litellm
 > already maps. Without it litellm raises `LLM Provider NOT provided`.
@@ -222,11 +239,11 @@ exceptions are returned to the model as `{"role": "tool", "content": "{\"error\"
 | Guard | Default | Per-call override | Behavior |
 | --- | --- | --- | --- |
 | `max_agent_loop` | `200` | ✅ | Hard stop after this many assistant/model turns. |
-| `max_tool_calls` | `25` | ✅ | Soft: reject further calls with a tool error; continue. |
-| `max_consecutive_tool_errors` | `3` | ✅ | Soft: inject a reminder with the last error and reset. |
-| `max_identical_tool_calls` | `4` | ✅ | Soft: block the repeated call and report it. |
+| `max_tool_calls_per_loop` | `25` | ✅ | Soft: calls past this limit **in the same turn** are rejected; the run itself is uncapped. |
+| `max_consecutive_tool_errors` | `3` | ✅ | Soft: inject a reminder with the last error, **within one turn**; resets each turn and on any success. |
+| `max_identical_tool_calls` | `4` | ✅ | Soft: block identical calls repeated **within one turn**; the count resets every turn. |
 | `max_seconds` | unset | ✅ | Soft: warn once and continue. |
-| `max_stagnant_rounds` | `3` | ✅ | Hard stop after a warning if the same tool/result cycle persists. |
+| `max_stagnant_rounds` | `3` | ✅ | Hard stop after a warning if the same tool/result cycle repeats **successively**; a different round resets the count. |
 
 Soft guards append a `[tool-loop guard]` user message and keep the loop running. The two hard
 stops raise `LLMToolLoopError` with `stop_reason`, `messages`, `iterations` and `tool_calls_made`:
@@ -283,7 +300,7 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--llm-agent-tools` | `LLM_AGENT_TOOLS` | `true` | Enable the web/time/file tools |
 | `--llm-agent-interactive` | `LLM_AGENT_INTERACTIVE` | `false` | Multi-turn chat session |
 | `--max-agent-loop` | `MAX_AGENT_LOOP` | `200` | Hard maximum assistant/model turns |
-| `--max-tool-calls` | `MAX_TOOL_CALLS` | `25` | Soft cap before further calls are rejected |
+| `--max-tool-calls-per-loop` | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft per-turn cap on tool calls |
 | `--max-stagnant-rounds` | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool/result cycle |
 | `--llm-agent-max-seconds` | `LLM_AGENT_MAX_SECONDS` | unset | Wall-clock budget for the loop |
 | `--llm-agent-verbose-loop` | `LLM_AGENT_VERBOSE_LOOP` | `false` | Print one metrics line + the assistant message per agent loop |
@@ -366,7 +383,8 @@ for sensitive workspaces.
 A long goal is easier to follow when it is written down first. With
 `LLM_AGENT_PLAN_MODE` enabled, a **planner agent** studies the goal and writes a Markdown plan into
 the workspace; a **state file** beside it records progress, and the executor ticks that state file
-off as it works. The plan itself stays a read-only record of what was agreed.
+off as it works. The state file is the append-only record and is write-protected; the plan itself may
+be revised by the executor when the approach must change.
 
 | Mode | What happens |
 | --- | --- |
@@ -409,6 +427,64 @@ using existing plan plans/plan-2026-12-01-0715-create-notes-md-containing.md
 plan state plans/plan-2026-12-01-0715-create-notes-md-containing.state.md
 [completed] iterations=7 tool_calls=9 elapsed=12.8s tokens(prompt=19770 completion=1247 total=21017)
 plan status: 4/4 steps ticked (plans/plan-2026-12-01-0715-create-notes-md-containing.state.md)
+```
+
+### Working memory, evidence and investigation
+
+Context is only a working set; the workspace is the record. Three mechanisms keep knowledge that
+would otherwise be lost to elision or compaction:
+
+- **Evidence.** `web_fetch` writes the full payload to `LLM_AGENT_EVIDENCE_DIR` and returns a bounded
+  preview plus an `evidence_id`. A page can be re-read with `read_file` even after its tool result
+  has been elided, so a small result can no longer evict a large one it was never competing with.
+- **Working memory.** The `memory` tool records findings, decisions and open questions in an
+  append-only `records.jsonl`; `supersede` keeps the old record and points at it, and `read` returns
+  the materialized `working_memory.md`. Compaction recovers unrecorded knowledge into a checkpoint and
+  persists it (through the same store) *before* the context is replaced.
+- **Delegated investigation.** `investigate` runs a read-only sub-agent with its own context and
+  auto-persists the findings it returns, so a narrow question over a large source never enters the
+  parent transcript.
+
+Every message the loop appends is also mirrored to `LLM_AGENT_JOURNAL_DIR` (`journal-*.jsonl`), so a
+run stays auditable after its working set shrinks. Set the directory to empty to disable it.
+
+```bash
+# Compare reactive / filesystem-only / memory-aware configurations on the same goal.
+.venv/bin/python cli/eval_agent.py --goal "..." --runs 5
+```
+
+### Context handling
+
+A long tool loop grows the prompt until the provider refuses it — the request is then a
+*deterministic* 400, and retrying it only burns time. The client now bounds that from four sides:
+
+1. **Preflight.** Every request is estimated (chars/4, composition split into system, tool schemas,
+   messages and tool results). If the estimate exceeds `LLM_CONTEXT_TOKENS` minus
+   `LLM_CONTEXT_RESERVE_TOKENS`, `LLMContextLengthError` is raised before anything is sent.
+2. **Selective retries.** Only transient failures are retried; context, bad-request and auth errors
+   fail immediately.
+3. **Tool-result hygiene.** Each result is capped at `LLM_TOOL_RESULT_MAX_CHARS` when it enters the
+   transcript, and identical read-only calls (`read_file`, `list_files`, `search_*`, `web_fetch`) are
+   answered from the earlier result instead of running again. Any mutating tool clears that cache.
+4. **Append-only, then elision and compaction.** Below `LLM_CONTEXT_ELIDE_RATIO` of the budget the
+   conversation is append-only, which keeps the provider prefix cache valid. Under pressure old tool
+   results become a one-line `[elided: …]` marker: at least `LLM_TOOL_RESULT_KEEP_LAST` recent
+   results are always kept, and older ones survive while they fit `LLM_TOOL_RESULT_KEEP_BYTES`
+   (`0` disables elision entirely). Once the estimate reaches `LLM_CONTEXT_COMPACT_RATIO` the middle
+   of the conversation is dropped: the system message, the first user turn, a notice, and the last
+   `LLM_CONTEXT_KEEP_LAST` turns are kept. With `LLM_CONTEXT_SUMMARY=true` (the default) the model
+   first writes a checkpoint (progress, findings, decisions, open questions, next actions) at most
+   `LLM_CONTEXT_SUMMARY_MAX_WORDS` words, which is persisted through the memory store and added to
+   the notice before the context is replaced.
+
+When a run has a plan, the compaction notice also names the plan and state files, so the executor
+can re-read them after losing its history. Compaction is skipped when it would not actually shrink
+the prompt (for example when the tool schemas dominate), and the CLI reports `compactions=N` when it
+did happen.
+
+```text
+context prompt~1657 limit=127976 sys=197 tools=1429 msgs=13 tool_results=18
+context compacted messages=42->13 est=61240->9110 summary=yes
 ```
 
 #### Smoke test
@@ -492,7 +568,7 @@ share one file — each run is still separable because every turn is bracketed:
 ```text
 =================== RUN 2026-11-30T18:23:45 run_id=6e271c label=goal ===================
 prompt: Find the 5 most promising stocks and save the report in a file
-model=openai/lfm3-1.7b api_base=http://10.0.0.65:11435/v1 tools=True max_agent_loop=200 max_tool_calls=25
+model=openai/lfm3-1.7b api_base=http://10.0.0.65:11435/v1 tools=True max_agent_loop=200 max_tool_calls_per_loop=25
 ...
 ----------------- RUN 6e271c END status=completed elapsed=42.7s -----------------
 iterations=6 tool_calls=12 elapsed=42.7s tokens=prompt=8120 completion=1204 total=9324
@@ -537,8 +613,13 @@ client/                     # the only package that imports litellm
   images.py                 # download / EXIF / resize / data-URL pipeline
 agents/                     # Agent + ChatSession: conversational persistence over complete()
   planner.py                # planning phase: plan naming, plan file I/O, executor addendum
+  evidence.py               # persist web_fetch payloads inside the workspace (survives elision)
+  journal.py                # append-only JSONL execution journal
+  memory.py                 # append-only findings store + materialized working-memory view
 tools/
   web.py                    # get_time / web_search / web_fetch schema + handlers
+  memory.py                 # one memory tool: record / supersede / read
+  investigate.py            # delegated read-only sub-agent; auto-persists findings
   demo_weather.py           # get_weather (offline demo tool)
   files/                    # sandboxed file tools
     schemas.py              # the nine tool schemas
@@ -550,6 +631,7 @@ tools/
 cli/
   demo.py                   # demo dispatch
   run_agent.py              # agent entry point: run a goal or an interactive session
+  eval_agent.py             # manual evaluation harness (real endpoint, not a unit test)
   smoke_agent.py            # end-to-end agent smoke test (real model)
 demo/                       # demo runners (chat, tools, stream, image) + rendering/prompts
 tests/test_config.py        # Settings ↔ .env.example parity, demo flags
@@ -565,12 +647,16 @@ tests/test_planner.py       # plan naming, confinement, planner agent, checklist
 tests/test_text.py          # stringify / shorten / canonical JSON / slug
 tests/test_tools.py         # web + demo tool handlers
 tests/test_tools_files.py   # sandbox confinement and file-handler behavior
+tests/test_journal.py       # append-only execution journal
+tests/test_evidence.py      # evidence persistence and sandbox confinement
+tests/test_memory.py        # working-memory store and memory tool
+tests/test_investigate.py   # delegated investigation parsing + persistence
 ```
 
 ## Development
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 267 tests, no network
+.venv/bin/python -m unittest discover -s tests -v   # 364 tests, no network
 .venv/bin/python main.py                            # chat demo
 LLM_DEMO_STREAM=true .venv/bin/python main.py       # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py        # tool-calling demo

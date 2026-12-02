@@ -140,6 +140,34 @@ def latest_plan(settings: Settings) -> str | None:
     return sandbox.relative(newest)
 
 
+def stray_plans(sandbox: PathSandbox, plan_target: str, *, since: float) -> list[str]:
+    """Plan files written during the run that are not the target it was given.
+
+    A small model sometimes ignores the requested path; surfaces that instead of
+    leaving two plans where one was expected.
+    """
+    folder, _, _ = plan_target.rpartition("/")
+    directory = folder or "."
+    lexical, _ = sandbox.resolve(directory)
+    if not lexical.is_dir():
+        return []
+
+    strays: list[str] = []
+    for entry in sorted(lexical.glob(f"{PLAN_PREFIX}-*.md")):
+        if not entry.is_file():
+            continue
+        try:
+            modified = entry.stat().st_mtime
+        except OSError:
+            continue
+        if modified < since:
+            continue
+        relative = sandbox.relative(entry)
+        if relative != plan_target:
+            strays.append(relative)
+    return strays
+
+
 def read_plan(sandbox: PathSandbox, plan_target: str) -> str:
     """Read a plan file, rejecting binaries and oversized content."""
     lexical, _ = sandbox.resolve(plan_target)
@@ -277,9 +305,9 @@ def plan_instructions(plan_target: str, state_target: str) -> str:
         "index=<that item's position, starting at 1>).\n"
         "4. Before your final answer, tick every step you completed.\n\n"
         f"The run is not finished while `{state_target}` still shows an unticked item you "
-        "completed. The plan file and the state file are records, not deliverables: never rewrite "
-        "them with write_file or edit_file, and put your output in a path of its own. "
-        "If you must deviate from the plan, explain the deviation in your report."
+        "completed. You may revise the plan with edit_file when the approach must change, and note "
+        "why in the plan itself; never rewrite the state file — tick it with tick_checklist_item. "
+        "Put your output in a file of its own."
     )
 
 
@@ -292,7 +320,7 @@ def build_planner(settings: Settings, *, plan_target: str) -> Agent:
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.llm_agent_plan_max_loop,
-        "max_tool_calls": settings.llm_agent_plan_max_calls,
+        "max_tool_calls_per_loop": settings.llm_agent_plan_max_calls,
     }
     if settings.default_temperature is not None:
         model_kwargs["temperature"] = settings.default_temperature

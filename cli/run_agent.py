@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 import posixpath
 import sys
+import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
+from agents.evidence import EvidenceSink  # noqa: E402
+from agents.journal import Journal  # noqa: E402
+from agents.memory import MemoryStore  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
 from core import run_log  # noqa: E402
@@ -37,6 +42,8 @@ from core.metrics import format_duration, format_usage  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import CHECKLIST_TOOL, checklist_status, tick_checklist_item  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
+from tools.investigate import INVESTIGATE_TOOL, investigate  # noqa: E402
+from tools.memory import MEMORY_TOOL, memory  # noqa: E402
 from tools.web import (
     GET_TIME_TOOL, get_time,
     WEB_FETCH_TOOL, web_fetch,
@@ -51,16 +58,63 @@ DEFAULT_INSTRUCTIONS = (
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
     "Use search_names/search_content to locate files or information before opening files. "
     "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
+    "Record durable findings, decisions and open questions with the memory tool as you learn them, "
+    "and read the working memory back when you need context you may have lost. "
     "Finish with a concise report of the result."
 )
 
 TOOLS: list[dict[str, Any]] = [GET_TIME_TOOL, WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
 HANDLERS: dict[str, Any] = {"get_time": get_time, "web_search": web_search, "web_fetch": web_fetch}
 
+#: Read-only file tools a delegated investigation may use.
+SUBAGENT_FILE_TOOLS: tuple[str, ...] = ("list_files", "search_names", "search_content", "read_file")
+
+SUBAGENT_INSTRUCTIONS = (
+    "You are an investigation sub-agent. Answer the objective using only read-only tools: "
+    "list_files, search_names, search_content, read_file, web_search and web_fetch. "
+    "Read the sources you need instead of guessing. Reply in short sections: '## Findings' as "
+    "bullets, and '## Open questions' as bullets when something is unresolved. Cite the file path "
+    "or evidence id for each finding. Do not edit or create files."
+)
+
 LOGGER = logging.getLogger(run_log.RUN_LOGGER)
 
 
 # --------------------------------------------------------------------- wiring
+
+
+def _investigator(
+    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+) -> Callable[[str], str]:
+    """A runner that answers an objective with a fresh, read-only sub-agent."""
+    tools = [
+        schema
+        for schema in file_tools.tools
+        if str((schema.get("function") or {}).get("name")) in SUBAGENT_FILE_TOOLS
+    ]
+    tools.extend([WEB_SEARCH_TOOL, WEB_FETCH_TOOL])
+    handlers: dict[str, Any] = {name: file_tools.handlers[name] for name in SUBAGENT_FILE_TOOLS}
+    handlers["web_search"] = web_search
+    handlers["web_fetch"] = partial(web_fetch, _sink=evidence.persist)
+
+    model_kwargs: dict[str, Any] = {
+        "max_agent_loop": settings.llm_agent_subagent_max_loop,
+        "max_tool_calls_per_loop": settings.llm_agent_subagent_max_calls,
+    }
+    if settings.default_temperature is not None:
+        model_kwargs["temperature"] = settings.default_temperature
+    agent = Agent(
+        instructions=SUBAGENT_INSTRUCTIONS,
+        tools=tools,
+        handlers=handlers,
+        model_kwargs=model_kwargs,
+    )
+
+    def run(prompt: str) -> str:
+        # A fresh session per investigation keeps the parent context isolated.
+        return ChatSession(LLMClient(settings), agent).send(prompt).text or ""
+
+    return run
 
 
 def build_agent(
@@ -69,6 +123,8 @@ def build_agent(
     *,
     extra_instructions: str = "",
     protected_paths: tuple[str, ...] = (),
+    context_notes: tuple[str, ...] = (),
+    memory_store: MemoryStore | None = None,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings` and the enabled tool schemas.
 
@@ -80,8 +136,18 @@ def build_agent(
     handlers = None
     if tools:
         file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
         all_tools = [*tools, *file_tools.tools]
         handlers = {**HANDLERS, **file_tools.handlers}
+        # Persist every fetched payload and return a bounded preview plus its path,
+        # so a page survives context elision and can be re-read with read_file.
+        handlers["web_fetch"] = partial(web_fetch, _sink=evidence.persist)
+        if memory_store is not None:
+            all_tools.append(MEMORY_TOOL)
+            handlers["memory"] = partial(memory, memory_store)
+            runner = _investigator(settings, file_tools, evidence)
+            all_tools.append(INVESTIGATE_TOOL)
+            handlers["investigate"] = partial(investigate, runner, memory_store)
         if extra_instructions:
             # A plan is in play: offer the deterministic checklist tool instead of
             # making the model compute edit_file line numbers by hand.
@@ -96,7 +162,7 @@ def build_agent(
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.max_agent_loop,
-        "max_tool_calls": settings.max_tool_calls,
+        "max_tool_calls_per_loop": settings.max_tool_calls_per_loop,
     }
     if settings.llm_agent_max_seconds is not None:
         model_kwargs["max_seconds"] = settings.llm_agent_max_seconds
@@ -107,6 +173,7 @@ def build_agent(
         tools=all_tools,
         handlers=handlers,
         model_kwargs=model_kwargs,
+        context_notes=context_notes,
     )
 
 
@@ -116,6 +183,10 @@ def build_session(
     verbose_loop: bool | None = None,
     extra_instructions: str = "",
     protected_paths: tuple[str, ...] = (),
+    context_notes: tuple[str, ...] = (),
+    journal: Callable[[dict[str, Any]], None] | None = None,
+    memory_store: MemoryStore | None = None,
+    on_compaction: Callable[[str], None] | None = None,
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -127,8 +198,12 @@ def build_session(
             tools,
             extra_instructions=extra_instructions,
             protected_paths=protected_paths,
+            context_notes=context_notes,
+            memory_store=memory_store,
         ),
         on_loop=_print_loop if show_loop else None,
+        journal=journal,
+        on_compaction=on_compaction,
     )
 
 
@@ -196,6 +271,8 @@ def _report(run: RunResult, *, show_text: bool = True) -> None:
     ]
     if run.usage:
         parts.append(f"tokens({format_usage(run.usage)})")
+    if run.compactions:
+        parts.append(f"compactions={run.compactions}")
     print(" ".join(parts))
     if show_text and run.text:
         print(run.text)
@@ -214,6 +291,8 @@ def _result_fields(run: RunResult) -> dict[str, Any]:
     }
     if run.usage:
         fields["tokens"] = format_usage(run.usage)
+    if run.compactions:
+        fields["compactions"] = run.compactions
     if run.stop_reason:
         fields["stop_reason"] = run.stop_reason
     if run.error:
@@ -232,7 +311,7 @@ def _run_fields(
         "api_base": api_base or settings.api_base or settings.llm_host,
         "tools": settings.llm_agent_tools,
         "max_agent_loop": settings.max_agent_loop,
-        "max_tool_calls": settings.max_tool_calls,
+        "max_tool_calls_per_loop": settings.max_tool_calls_per_loop,
     }
 
 
@@ -244,7 +323,7 @@ def _plan_fields(settings: Settings) -> dict[str, Any]:
         "api_base": planner_config.api_base or planner_config.llm_host,
         "tools": True,
         "max_agent_loop": settings.llm_agent_plan_max_loop,
-        "max_tool_calls": settings.llm_agent_plan_max_calls,
+        "max_tool_calls_per_loop": settings.llm_agent_plan_max_calls,
     }
 
 
@@ -314,6 +393,7 @@ def _plan_phase(
 
     sandbox = PathSandbox(settings.llm_agent_dir)
     session = build_planner_session(settings, target)
+    started = time.time()
     run = _turn(session, goal, label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
 
@@ -328,6 +408,11 @@ def _plan_phase(
         LOGGER.warning("plan phase produced no usable plan: %s", exc)
         print(f"warning: no usable plan ({exc}); continuing without one")
         return run, None
+
+    strays = planner.stray_plans(sandbox, target, since=started)
+    if strays:
+        LOGGER.warning("plan phase wrote unexpected plan file(s): %s", strays)
+        print(f"warning: the planner also wrote {', '.join(strays)}")
 
     print(f"plan saved to {plan.path}")
     return run, plan
@@ -387,13 +472,44 @@ def _report_total(phases: list[tuple[str, RunResult]]) -> None:
     LOGGER.info("%s", line)
 
 
+def _journal_observer(
+    settings: Settings, sandbox: PathSandbox
+) -> Callable[[dict[str, Any]], None] | None:
+    """One append-only journal per run; disabled when the directory is empty."""
+    directory = settings.llm_agent_journal_dir.strip()
+    if not directory:
+        return None
+    journal = Journal(sandbox, directory)
+    LOGGER.info("journal %s", journal.path)
+    return journal.append
+
+
 def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     """Run the configured goal, honouring the planning mode."""
     goal = settings.llm_agent_goal or ""
     mode = settings.llm_agent_plan_mode
+    sandbox = PathSandbox(settings.llm_agent_dir)
+    journal = _journal_observer(settings, sandbox)
+    memory_store = MemoryStore(sandbox, settings.llm_agent_memory_dir) if settings.llm_agent_tools else None
+    compaction = memory_store.record_checkpoint if memory_store is not None else None
+    notes: list[str] = ["Re-read files rather than reasoning from memory."]
+    if memory_store is not None:
+        notes.append(f"Working memory: {memory_store.view_path}")
+        notes.append(f"Evidence: {settings.llm_agent_evidence_dir}/")
 
     if mode == "off":
-        run = _turn(build_session(settings), goal, label="goal", fields=fields)
+        run = _turn(
+            build_session(
+                settings,
+                journal=journal,
+                memory_store=memory_store,
+                on_compaction=compaction,
+                context_notes=tuple(notes),
+            ),
+            goal,
+            label="goal",
+            fields=fields,
+        )
         _report(run)
         return 0 if run.status is RunStatus.COMPLETED else 1
 
@@ -421,10 +537,20 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
         plan.state = planner.prepare_state(sandbox, plan)
         print(f"plan state {plan.state}")
         extra = planner.plan_instructions(plan.path, plan.state)
-        protected = (plan.path, plan.state)
+        # The plan may be revised; only the append-only state record is protected.
+        protected = (plan.state,)
+        notes.extend([f"Authoritative plan: {plan.path}", f"Live progress: {plan.state}"])
 
     run = _turn(
-        build_session(settings, extra_instructions=extra, protected_paths=protected),
+        build_session(
+            settings,
+            extra_instructions=extra,
+            protected_paths=protected,
+            context_notes=tuple(notes),
+            journal=journal,
+            memory_store=memory_store,
+            on_compaction=compaction,
+        ),
         goal,
         label="goal",
         fields=fields,
@@ -475,7 +601,21 @@ def main() -> int:
                 "llm_agent_plan_mode=%s is ignored in interactive mode",
                 settings.llm_agent_plan_mode,
             )
-        return _interactive(build_session(settings), fields=fields, initial=settings.llm_agent_goal)
+        sandbox = PathSandbox(settings.llm_agent_dir)
+        journal = _journal_observer(settings, sandbox)
+        memory_store = (
+            MemoryStore(sandbox, settings.llm_agent_memory_dir) if settings.llm_agent_tools else None
+        )
+        return _interactive(
+            build_session(
+                settings,
+                journal=journal,
+                memory_store=memory_store,
+                on_compaction=memory_store.record_checkpoint if memory_store else None,
+            ),
+            fields=fields,
+            initial=settings.llm_agent_goal,
+        )
 
     if settings.llm_agent_goal is None:
         print("error: set --llm-agent-goal or --llm-agent-interactive true", file=sys.stderr)

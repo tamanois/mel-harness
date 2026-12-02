@@ -77,10 +77,11 @@ class Settings(BaseSettings):
         ge=1,
         description="Hard stop after this many assistant/model turns in one agent run.",
     )
-    max_tool_calls: int = Field(
+    max_tool_calls_per_loop: int = Field(
         default=25,
         ge=1,
-        description="Tool executions before further calls are rejected with an error message.",
+        description="Tool executions allowed in one assistant turn; later calls in that same "
+        "turn are rejected with an error message. The whole run has no tool-call cap.",
     )
     max_consecutive_tool_errors: int = Field(
         default=3,
@@ -206,7 +207,8 @@ class Settings(BaseSettings):
     llm_agent_plan_max_calls: int = Field(
         default=20,
         ge=1,
-        description="Tool executions the planner may make; kept separate from max_tool_calls.",
+        description="Tool executions the planner may make in one turn; kept separate from "
+        "max_tool_calls_per_loop.",
     )
     llm_agent_planner_model: str = Field(
         default="",
@@ -219,6 +221,100 @@ class Settings(BaseSettings):
     llm_agent_planner_api_key: SecretStr = Field(
         default=SecretStr(""),
         description="API key for the planner; empty reuses api_key.",
+    )
+
+    # --- Context handling ------------------------------------------------
+    llm_context_tokens: int = Field(
+        default=131_072,
+        ge=1,
+        description="Model context window in tokens; used for preflight and compaction.",
+    )
+    llm_context_reserve_tokens: int = Field(
+        default=4_096,
+        ge=0,
+        description="Tokens kept free for the answer; the prompt must fit inside window minus reserve.",
+    )
+    llm_context_compact_ratio: float = Field(
+        default=0.75,
+        gt=0.0,
+        le=1.0,
+        description="Compact the conversation once the estimated prompt reaches this fraction of the budget.",
+    )
+    llm_context_elide_ratio: float = Field(
+        default=0.6,
+        gt=0.0,
+        le=1.0,
+        description="Elide old tool results only once the estimated prompt reaches this fraction of the "
+        "budget; below it the context is append-only so the provider prefix cache stays valid.",
+    )
+    llm_context_keep_last: int = Field(
+        default=6,
+        ge=1,
+        description="Assistant turns kept verbatim when the conversation is compacted.",
+    )
+    llm_context_summary: bool = Field(
+        default=True,
+        description="Ask the model for a short summary of the elided turns before compacting.",
+    )
+    llm_context_summary_max_words: int = Field(
+        default=500,
+        ge=50,
+        le=2_000,
+        description="Word budget for the compaction summary.",
+    )
+    llm_context_summary_model: str = Field(
+        default="",
+        description="Model used for the compaction summary; empty reuses model_name.",
+    )
+    llm_tool_result_max_chars: int = Field(
+        default=16_000,
+        ge=0,
+        description="Cap for one tool result before it enters the transcript; 0 disables the cap.",
+    )
+    llm_tool_result_keep_last: int = Field(
+        default=6,
+        ge=1,
+        description="Minimum number of most recent tool results always kept, even when they exceed the "
+        "byte budget; older ones are elided.",
+    )
+    llm_tool_result_keep_bytes: int = Field(
+        default=24_000,
+        ge=0,
+        description="Byte budget for kept tool results: older ones are elided once the prompt exceeds "
+        "llm_context_elide_ratio. 0 disables elision entirely (append-only).",
+    )
+    llm_tool_result_dedupe: bool = Field(
+        default=True,
+        description="Answer a repeated read-only tool call from the earlier result instead of running it again.",
+    )
+
+    # --- Working memory, evidence and journal ----------------------------
+    llm_agent_evidence_dir: str = Field(
+        default="evidence",
+        description="Directory (relative to llm_agent_dir) where fetched payloads are persisted so "
+        "they survive context elision and compaction.",
+    )
+    llm_agent_memory_dir: str = Field(
+        default="memory",
+        description="Directory (relative to llm_agent_dir) holding the append-only findings store and "
+        "materialized working-memory view.",
+    )
+    llm_agent_journal_dir: str = Field(
+        default="journal",
+        description="Directory (relative to llm_agent_dir) where the append-only execution journal "
+        "is written. Empty disables journalling.",
+    )
+    llm_agent_subagent_max_loop: int = Field(
+        default=8,
+        ge=1,
+        description="Assistant turns a delegated investigation may take; kept separate from the "
+        "executor's max_agent_loop.",
+    )
+    llm_agent_subagent_max_calls: int = Field(
+        default=20,
+        ge=1,
+        description="Tool executions a delegated investigation may make in one turn; kept separate "
+        "from max_tool_calls_per_loop.",
     )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------
