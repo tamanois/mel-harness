@@ -33,6 +33,7 @@ from agents import planner  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.journal import Journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
+from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
 from core import run_log  # noqa: E402
@@ -42,6 +43,7 @@ from core.metrics import format_duration, format_usage  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import CHECKLIST_TOOL, checklist_status, tick_checklist_item  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
+from tools.files.router import RoutedSandbox  # noqa: E402
 from tools.investigate import INVESTIGATE_TOOL, investigate  # noqa: E402
 from tools.memory import MEMORY_TOOL, memory  # noqa: E402
 from tools.web import (
@@ -56,6 +58,8 @@ DEFAULT_INSTRUCTIONS = (
     "When asked for actual information or that you may not know, look on the web using the web_search and web_fetch tools. "
     "When getting result from web search, never answer directly from the search results, fetch the content of the at least top two results before summarizing. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
+    "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
+    "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are unsure, call list_files('.task/evidence') first and copy the returned name. "
     "Use search_names/search_content to locate files or information before opening files. "
     "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
     "Record durable findings, decisions and open questions with the memory tool as you learn them, "
@@ -74,7 +78,10 @@ SUBAGENT_INSTRUCTIONS = (
     "list_files, search_names, search_content, read_file, web_search and web_fetch. "
     "Read the sources you need instead of guessing. Reply in short sections: '## Findings' as "
     "bullets, and '## Open questions' as bullets when something is unresolved. Cite the file path "
-    "or evidence id for each finding. Do not edit or create files."
+    "or evidence id for each finding. "
+    "If you approach your turn budget, stop calling tools and reply with the findings so far. "
+    "Evidence ids are exact filenames under .task/evidence/; list that directory if unsure. "
+    "Do not edit or create files."
 )
 
 LOGGER = logging.getLogger(run_log.RUN_LOGGER)
@@ -85,7 +92,7 @@ LOGGER = logging.getLogger(run_log.RUN_LOGGER)
 
 def _investigator(
     settings: Settings, file_tools: FileTools, evidence: EvidenceSink
-) -> Callable[[str], str]:
+) -> Callable[[str], RunResult]:
     """A runner that answers an objective with a fresh, read-only sub-agent."""
     tools = [
         schema
@@ -110,9 +117,9 @@ def _investigator(
         model_kwargs=model_kwargs,
     )
 
-    def run(prompt: str) -> str:
+    def run(prompt: str) -> RunResult:
         # A fresh session per investigation keeps the parent context isolated.
-        return ChatSession(LLMClient(settings), agent).send(prompt).text or ""
+        return ChatSession(LLMClient(settings), agent).send(prompt)
 
     return run
 
@@ -125,6 +132,7 @@ def build_agent(
     protected_paths: tuple[str, ...] = (),
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
+    task_root: str | Path | None = None,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings` and the enabled tool schemas.
 
@@ -135,8 +143,12 @@ def build_agent(
     all_tools = None
     handlers = None
     if tools:
-        file_tools = FileTools(settings.llm_agent_dir)
-        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
+        evidence = EvidenceSink(
+            file_tools.task_sandbox or file_tools.sandbox,
+            settings.llm_agent_evidence_dir,
+            logical_prefix=".task/" if file_tools.task_sandbox else "",
+        )
         all_tools = [*tools, *file_tools.tools]
         handlers = {**HANDLERS, **file_tools.handlers}
         # Persist every fetched payload and return a bounded preview plus its path,
@@ -187,6 +199,7 @@ def build_session(
     journal: Callable[[dict[str, Any]], None] | None = None,
     memory_store: MemoryStore | None = None,
     on_compaction: Callable[[str], None] | None = None,
+    task_root: str | Path | None = None,
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -200,6 +213,7 @@ def build_session(
             protected_paths=protected_paths,
             context_notes=context_notes,
             memory_store=memory_store,
+            task_root=task_root,
         ),
         on_loop=_print_loop if show_loop else None,
         journal=journal,
@@ -212,12 +226,13 @@ def build_planner_session(
     plan_target: str,
     *,
     verbose_loop: bool | None = None,
+    task_root: str | Path | None = None,
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
     return ChatSession(
         LLMClient(planner_settings(settings)),
-        planner.build_planner(settings, plan_target=plan_target),
+        planner.build_planner(settings, plan_target=plan_target, task_root=task_root),
         on_loop=_print_loop if show_loop else None,
     )
 
@@ -373,11 +388,21 @@ def _turn(
 # -------------------------------------------------------------------- planning
 
 
+def _plan_sandbox(
+    settings: Settings, task_root: str | Path | None
+) -> PathSandbox | RoutedSandbox:
+    """Sandbox for plan files: routed into task storage when a task root is given."""
+    if task_root is None:
+        return PathSandbox(settings.llm_agent_dir)
+    return RoutedSandbox(settings.llm_agent_dir, task_root)
+
+
 def _plan_phase(
     settings: Settings,
     goal: str,
     *,
     report_text: bool,
+    task_root: str | Path | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -386,13 +411,13 @@ def _plan_phase(
     without one and logs the degradation.
     """
     try:
-        target = planner.plan_path(settings, goal)
+        target = planner.plan_path(settings, goal, task_root=task_root)
     except ValueError as exc:
         print(f"error: invalid plan path: {exc}", file=sys.stderr)
         return None, None
 
-    sandbox = PathSandbox(settings.llm_agent_dir)
-    session = build_planner_session(settings, target)
+    sandbox = _plan_sandbox(settings, task_root)
+    session = build_planner_session(settings, target, task_root=task_root)
     started = time.time()
     run = _turn(session, goal, label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
@@ -418,10 +443,15 @@ def _plan_phase(
     return run, plan
 
 
-def _load_existing_plan(settings: Settings) -> planner.Plan | None:
+def _load_existing_plan(
+    settings: Settings, *, task_root: str | Path | None = None
+) -> planner.Plan | None:
     """Load the plan named by ``llm_agent_plan_file``, else the newest one on disk."""
-    sandbox = PathSandbox(settings.llm_agent_dir)
-    target = settings.llm_agent_plan_file.strip() or planner.latest_plan(settings)
+    sandbox = _plan_sandbox(settings, task_root)
+    configured = settings.llm_agent_plan_file.strip()
+    if configured and task_root is not None and not configured.startswith(".task/"):
+        configured = f".task/{configured}"
+    target = configured or planner.latest_plan(settings, task_root=task_root)
     if not target:
         print(
             f"error: no plan file found in {settings.llm_agent_plan_dir!r}; "
@@ -444,11 +474,13 @@ def _load_existing_plan(settings: Settings) -> planner.Plan | None:
     return planner.Plan(path=target, text=text)
 
 
-def _report_plan_status(settings: Settings, plan: planner.Plan) -> None:
+def _report_plan_status(
+    settings: Settings, plan: planner.Plan, *, task_root: str | Path | None = None
+) -> None:
     """Report progress read from the state file, so a lazy model cannot fake it."""
     if not plan.state:
         return
-    done, total = checklist_status(PathSandbox(settings.llm_agent_dir), plan.state)
+    done, total = checklist_status(_plan_sandbox(settings, task_root), plan.state)
     if not total:
         return
     line = f"plan status: {done}/{total} steps ticked ({plan.state})"
@@ -473,10 +505,10 @@ def _report_total(phases: list[tuple[str, RunResult]]) -> None:
 
 
 def _journal_observer(
-    settings: Settings, sandbox: PathSandbox
+    sandbox: PathSandbox, directory: str
 ) -> Callable[[dict[str, Any]], None] | None:
     """One append-only journal per run; disabled when the directory is empty."""
-    directory = settings.llm_agent_journal_dir.strip()
+    directory = directory.strip()
     if not directory:
         return None
     journal = Journal(sandbox, directory)
@@ -484,27 +516,86 @@ def _journal_observer(
     return journal.append
 
 
+GOAL_FILE_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _resolve_goal(settings: Settings) -> str | None:
+    """Return the goal text from the inline value or a UTF-8 file.
+
+    The two sources are mutually exclusive. A file path resolves against the
+    process working directory, like ``.env``.
+    """
+    inline = (settings.llm_agent_goal or "").strip()
+    goal_file = settings.llm_agent_goal_file.strip()
+    if inline and goal_file:
+        raise ValueError(
+            "set only one of llm_agent_goal (--goal) and llm_agent_goal_file (--goal-file)"
+        )
+    if not goal_file:
+        return inline or None
+
+    path = Path(goal_file).expanduser()
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read goal file {goal_file!r}: {exc}") from exc
+    if len(data) > GOAL_FILE_MAX_BYTES:
+        raise ValueError(
+            f"goal file is too large ({len(data)} bytes; limit {GOAL_FILE_MAX_BYTES})"
+        )
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"goal file {goal_file!r} is not valid UTF-8 text") from exc
+    if not text:
+        raise ValueError(f"goal file {goal_file!r} is empty")
+    return text
+
+
 def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     """Run the configured goal, honouring the planning mode."""
-    goal = settings.llm_agent_goal or ""
+    try:
+        goal = _resolve_goal(settings) or ""
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     mode = settings.llm_agent_plan_mode
-    sandbox = PathSandbox(settings.llm_agent_dir)
-    journal = _journal_observer(settings, sandbox)
-    memory_store = MemoryStore(sandbox, settings.llm_agent_memory_dir) if settings.llm_agent_tools else None
+    try:
+        layout = resolve_task(
+            settings, goal, resume=settings.llm_agent_resume, task_id=settings.llm_agent_task_id
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    LOGGER.info("task %s workspace=%s", layout.task_id, layout.workspace)
+    fields = {**fields, "task_id": layout.task_id}
+    workspace_settings = bind_workspace(settings, layout)
+    container_sandbox = PathSandbox(settings.llm_agent_dir)
+    journal_directory = (
+        runtime_relative(layout, settings.llm_agent_journal_dir)
+        if settings.llm_agent_journal_dir.strip()
+        else ""
+    )
+    journal = _journal_observer(container_sandbox, journal_directory)
+    memory_store = (
+        MemoryStore(container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir))
+        if settings.llm_agent_tools
+        else None
+    )
     compaction = memory_store.record_checkpoint if memory_store is not None else None
     notes: list[str] = ["Re-read files rather than reasoning from memory."]
     if memory_store is not None:
-        notes.append(f"Working memory: {memory_store.view_path}")
-        notes.append(f"Evidence: {settings.llm_agent_evidence_dir}/")
+        notes.append(f"Evidence: .task/{settings.llm_agent_evidence_dir}/")
 
     if mode == "off":
         run = _turn(
             build_session(
-                settings,
+                workspace_settings,
                 journal=journal,
                 memory_store=memory_store,
                 on_compaction=compaction,
                 context_notes=tuple(notes),
+                task_root=layout.storage,
             ),
             goal,
             label="goal",
@@ -516,24 +607,26 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     plan: planner.Plan | None
     plan_run: RunResult | None = None
     if mode == "existing":
-        plan = _load_existing_plan(settings)
+        plan = _load_existing_plan(workspace_settings, task_root=layout.storage)
         if plan is None:
             return 2
     else:
-        plan_run, plan = _plan_phase(settings, goal, report_text=mode == "only")
+        plan_run, plan = _plan_phase(
+            workspace_settings, goal, report_text=mode == "only", task_root=layout.storage
+        )
         if mode == "only":
             if plan is None:
                 return 1
             print(
-                "reuse it with: --llm-agent-plan-mode existing "
-                f"--llm-agent-plan-file {plan.path}"
+                f"task {layout.task_id}; reuse it with: --llm-agent-resume "
+                "--llm-agent-plan-mode existing"
             )
             return 0
 
     protected: tuple[str, ...] = ()
     extra = ""
     if plan is not None:
-        sandbox = PathSandbox(settings.llm_agent_dir)
+        sandbox = _plan_sandbox(workspace_settings, layout.storage)
         plan.state = planner.prepare_state(sandbox, plan)
         print(f"plan state {plan.state}")
         extra = planner.plan_instructions(plan.path, plan.state)
@@ -543,13 +636,14 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
 
     run = _turn(
         build_session(
-            settings,
+            workspace_settings,
             extra_instructions=extra,
             protected_paths=protected,
             context_notes=tuple(notes),
             journal=journal,
             memory_store=memory_store,
             on_compaction=compaction,
+            task_root=layout.storage,
         ),
         goal,
         label="goal",
@@ -558,7 +652,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     _report(run)
 
     if plan is not None:
-        _report_plan_status(settings, plan)
+        _report_plan_status(workspace_settings, plan, task_root=layout.storage)
 
     phases: list[tuple[str, RunResult]] = []
     if plan_run is not None:
@@ -590,10 +684,54 @@ def _interactive(
         _report(_turn(session, line, label="interactive", fields=fields))
 
 
+def _normalize_cli_flags(argv: list[str]) -> list[str]:
+    """Map short CLI flags onto the Settings field names.
+
+    pydantic-settings derives flags from field names and requires a value for
+    boolean flags, so a bare ``--resume`` expands to ``--llm-agent-resume=true``.
+    """
+    out: list[str] = []
+    for index, token in enumerate(argv):
+        if token.startswith("--resume="):
+            out.append("--llm-agent-resume=" + token.split("=", 1)[1])
+        elif token == "--resume":
+            following = argv[index + 1] if index + 1 < len(argv) else ""
+            if following and not following.startswith("-"):
+                out.append("--llm-agent-resume")
+            else:
+                out.append("--llm-agent-resume=true")
+        elif token.startswith("--task-id="):
+            out.append("--llm-agent-task-id=" + token.split("=", 1)[1])
+        elif token == "--task-id":
+            out.append("--llm-agent-task-id")
+        elif token.startswith("--workspace="):
+            out.append("--llm-agent-workspace=" + token.split("=", 1)[1])
+        elif token == "--workspace":
+            out.append("--llm-agent-workspace")
+        elif token.startswith("--goal-file="):
+            out.append("--llm-agent-goal-file=" + token.split("=", 1)[1])
+        elif token == "--goal-file":
+            out.append("--llm-agent-goal-file")
+        elif token.startswith("--goal="):
+            out.append("--llm-agent-goal=" + token.split("=", 1)[1])
+        elif token == "--goal":
+            out.append("--llm-agent-goal")
+        elif token.startswith("--plan-mode="):
+            out.append("--llm-agent-plan-mode=" + token.split("=", 1)[1])
+        elif token == "--plan-mode":
+            out.append("--llm-agent-plan-mode")
+        else:
+            out.append(token)
+    return out
+
+
 def main() -> int:
+    sys.argv = _normalize_cli_flags(sys.argv)
     settings = Settings()
     configure_logging(settings)
     fields = _run_fields(settings)
+    if settings.llm_agent_goal_file.strip():
+        LOGGER.info("goal file %s", settings.llm_agent_goal_file.strip())
 
     if settings.llm_agent_interactive:
         if settings.llm_agent_plan_mode != "off":
@@ -601,24 +739,50 @@ def main() -> int:
                 "llm_agent_plan_mode=%s is ignored in interactive mode",
                 settings.llm_agent_plan_mode,
             )
-        sandbox = PathSandbox(settings.llm_agent_dir)
-        journal = _journal_observer(settings, sandbox)
+        try:
+            goal_text = _resolve_goal(settings)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        goal = goal_text or "interactive"
+        try:
+            layout = resolve_task(
+                settings, goal, resume=settings.llm_agent_resume, task_id=settings.llm_agent_task_id
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        LOGGER.info("task %s workspace=%s", layout.task_id, layout.workspace)
+        workspace_settings = bind_workspace(settings, layout)
+        container_sandbox = PathSandbox(settings.llm_agent_dir)
+        journal_directory = (
+            runtime_relative(layout, settings.llm_agent_journal_dir)
+            if settings.llm_agent_journal_dir.strip()
+            else ""
+        )
+        journal = _journal_observer(container_sandbox, journal_directory)
         memory_store = (
-            MemoryStore(sandbox, settings.llm_agent_memory_dir) if settings.llm_agent_tools else None
+            MemoryStore(container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir))
+            if settings.llm_agent_tools
+            else None
         )
         return _interactive(
             build_session(
-                settings,
+                workspace_settings,
                 journal=journal,
                 memory_store=memory_store,
                 on_compaction=memory_store.record_checkpoint if memory_store else None,
+                task_root=layout.storage,
             ),
             fields=fields,
-            initial=settings.llm_agent_goal,
+            initial=goal_text,
         )
 
-    if settings.llm_agent_goal is None:
-        print("error: set --llm-agent-goal or --llm-agent-interactive true", file=sys.stderr)
+    if not settings.llm_agent_goal and not settings.llm_agent_goal_file.strip():
+        print(
+            "error: set --goal, --goal-file, or --llm-agent-interactive true",
+            file=sys.stderr,
+        )
         return 2
 
     return _run_goal(settings, fields)

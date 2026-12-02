@@ -156,11 +156,22 @@ class Settings(BaseSettings):
     # --- Agent entry point (scripts/run_agent.py) --------------------------
     llm_agent_dir: Path = Field(
         default=Path("agent_dir"),
-        description="Root directory the agent file tools may access; paths outside it are rejected.",
+        description="Container holding the shared workspace and one directory per task "
+        "(tasks/<id>/storage and tasks/<id>/runtime); paths outside it are rejected.",
+    )
+    llm_agent_workspace: Path = Field(
+        default=Path("shared_workspace"),
+        description="Shared, persistent workspace the agent browses and writes (user inputs and "
+        "outputs). Relative paths resolve against llm_agent_dir; an absolute path is used as-is.",
     )
     llm_agent_goal: str | None = Field(
         default=None,
         description="Goal for scripts/run_agent.py; empty runs an interactive session when llm_agent_interactive is set.",
+    )
+    llm_agent_goal_file: str = Field(
+        default="",
+        description="Read the goal from this UTF-8 file at startup, mutually exclusive with "
+        "llm_agent_goal; relative to the process working directory.",
     )
     llm_agent_instructions: str | None = Field(
         default=None,
@@ -173,6 +184,14 @@ class Settings(BaseSettings):
     llm_agent_interactive: bool = Field(
         default=False,
         description="Run an interactive multi-turn session in scripts/run_agent.py.",
+    )
+    llm_agent_resume: bool = Field(
+        default=False,
+        description="Resume the most recent task instead of starting a new one.",
+    )
+    llm_agent_task_id: str = Field(
+        default="",
+        description="Resume this specific task id (under tasks/); empty starts a new task.",
     )
     llm_agent_max_seconds: float | None = Field(
         default=None,
@@ -191,12 +210,13 @@ class Settings(BaseSettings):
     )
     llm_agent_plan_dir: str = Field(
         default="plans",
-        description="Directory (relative to llm_agent_dir) the planner writes plan files into.",
+        description="Directory (relative to this task's .task/ storage) the planner writes plan "
+        "files into.",
     )
     llm_agent_plan_file: str = Field(
         default="",
-        description="Exact plan path relative to llm_agent_dir, overriding the generated name; "
-        "pins which plan 'existing' mode loads.",
+        description="Exact plan path relative to this task's .task/ storage, overriding the "
+        "generated name; pins which plan 'existing' mode loads.",
     )
     llm_agent_plan_max_loop: int = Field(
         default=8,
@@ -207,8 +227,8 @@ class Settings(BaseSettings):
     llm_agent_plan_max_calls: int = Field(
         default=20,
         ge=1,
-        description="Tool executions the planner may make in one turn; kept separate from "
-        "max_tool_calls_per_loop.",
+        description="Tool executions the planner may make per assistant turn (the cap resets "
+        "each turn); kept separate from max_tool_calls_per_loop.",
     )
     llm_agent_planner_model: str = Field(
         default="",
@@ -291,18 +311,18 @@ class Settings(BaseSettings):
     # --- Working memory, evidence and journal ----------------------------
     llm_agent_evidence_dir: str = Field(
         default="evidence",
-        description="Directory (relative to llm_agent_dir) where fetched payloads are persisted so "
-        "they survive context elision and compaction.",
+        description="Directory (relative to this task's .task/ storage) where fetched payloads "
+        "are persisted so they survive context elision and compaction.",
     )
     llm_agent_memory_dir: str = Field(
         default="memory",
-        description="Directory (relative to llm_agent_dir) holding the append-only findings store and "
-        "materialized working-memory view.",
+        description="Directory (relative to the task runtime) holding the append-only findings "
+        "store and materialized working-memory view.",
     )
     llm_agent_journal_dir: str = Field(
         default="journal",
-        description="Directory (relative to llm_agent_dir) where the append-only execution journal "
-        "is written. Empty disables journalling.",
+        description="Directory (relative to the task runtime) where the append-only execution "
+        "journal is written. Empty disables journalling.",
     )
     llm_agent_subagent_max_loop: int = Field(
         default=8,
@@ -313,8 +333,8 @@ class Settings(BaseSettings):
     llm_agent_subagent_max_calls: int = Field(
         default=20,
         ge=1,
-        description="Tool executions a delegated investigation may make in one turn; kept separate "
-        "from max_tool_calls_per_loop.",
+        description="Tool executions a delegated investigation may make per assistant turn "
+        "(the cap resets each turn); kept separate from max_tool_calls_per_loop.",
     )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------

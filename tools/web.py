@@ -148,7 +148,11 @@ def web_fetch(
         "preview": preview,
         "chars": len(body),
         "truncated": len(body) > _preview_chars,
-        "hint": f"Full payload saved as {evidence_id}; read it with read_file if needed.",
+        "hint": (
+            f"Full payload saved as {evidence_id}; re-read it with "
+            f"read_file(path=\"{evidence_id}\"). If unsure of the name, call "
+            "list_files('.task/evidence') first and copy it exactly."
+        ),
     }
 
 

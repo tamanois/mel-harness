@@ -98,6 +98,8 @@ class WebFetchTests(unittest.TestCase):
         self.assertEqual(result["preview"], "x" * 10)
         self.assertEqual(result["chars"], 100)
         self.assertTrue(result["truncated"])
+        self.assertIn("read_file", result["hint"])
+        self.assertIn("list_files", result["hint"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], "fetch")
         self.assertIn("https://example.com/page", calls[0][1])

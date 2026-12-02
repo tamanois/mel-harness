@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents.memory import MemoryStore  # noqa: E402
+from agents.session import RunResult, RunStatus  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.investigate import _parse, investigate  # noqa: E402
 
@@ -64,6 +65,43 @@ class InvestigateTests(unittest.TestCase):
     def test_empty_objective_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             investigate(lambda prompt: "", self.store, "   ")
+
+    def test_an_aborted_subagent_reports_truncation(self) -> None:
+        def runner(prompt: str) -> RunResult:
+            return RunResult(
+                status=RunStatus.ABORTED,
+                stop_reason="max_agent_loop",
+                iterations=8,
+                tool_calls_made=7,
+            )
+
+        result = investigate(runner, self.store, "broad objective")
+
+        self.assertEqual(result["answer"], "")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["unresolved_questions"], [])
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["stop_reason"], "max_agent_loop")
+        self.assertEqual(result["status"], "aborted")
+        self.assertEqual(result["iterations"], 8)
+        self.assertEqual(result["tool_calls"], 7)
+        self.assertIn("hint", result)
+
+    def test_a_completed_subagent_is_not_truncated(self) -> None:
+        def runner(prompt: str) -> RunResult:
+            return RunResult(
+                status=RunStatus.COMPLETED,
+                text="## Findings\n- done\n",
+                iterations=2,
+                tool_calls_made=3,
+            )
+
+        result = investigate(runner, self.store, "objective")
+
+        self.assertFalse(result["truncated"])
+        self.assertIsNone(result["stop_reason"])
+        self.assertEqual(result["findings"], ["F001"])
+        self.assertNotIn("hint", result)
 
 
 if __name__ == "__main__":

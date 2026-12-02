@@ -16,9 +16,12 @@ from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
 class EvidenceSink:
     """Write tool payloads into a directory under the agent workspace root."""
 
-    def __init__(self, sandbox: PathSandbox, directory: str) -> None:
+    def __init__(self, sandbox: PathSandbox, directory: str, *, logical_prefix: str = "") -> None:
         self.sandbox = sandbox
         self.directory = directory.strip()
+        # Prefix added to the returned path so the model sees the logical location
+        # (e.g. ``.task/``) while the file is written through the task sandbox.
+        self.logical_prefix = logical_prefix
 
     def persist(self, kind: str, text: str) -> str:
         """Store ``text`` as ``<directory>/<kind>-<sha16>.md`` and return its path.
@@ -38,4 +41,4 @@ class EvidenceSink:
 
         lexical.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(resolved, data)
-        return self.sandbox.relative(lexical)
+        return f"{self.logical_prefix}{self.sandbox.relative(lexical)}"

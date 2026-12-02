@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agents.memory import MemoryStore
+    from agents.session import RunResult
 
 INVESTIGATE_TOOL: dict[str, Any] = {
     "type": "function",
@@ -47,12 +48,17 @@ _BULLET = re.compile(r"^\s*[-*]\s+(?P<text>.+?)\s*$")
 
 
 def investigate(
-    runner: Callable[[str], str],
+    runner: Callable[[str], "str | RunResult"],
     store: "MemoryStore",
     objective: str,
     sources: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run ``runner`` on the objective, parse its answer, and persist the findings."""
+    """Run ``runner`` on the objective, parse its answer, and persist the findings.
+
+    ``runner`` may return a plain answer string or a :class:`RunResult`; the latter
+    lets a sub-agent that hit a guard report `stop_reason`/`truncated` instead of
+    looking like an empty success.
+    """
     objective = (objective or "").strip()
     if not objective:
         raise ValueError("investigate requires a non-empty objective")
@@ -62,7 +68,7 @@ def investigate(
     if references:
         prompt = f"{objective}\n\nSources:\n" + "\n".join(f"- {item}" for item in references)
 
-    answer = runner(prompt) or ""
+    answer, status, stop_reason, iterations, tool_calls = _read_outcome(runner(prompt))
     findings, questions = _parse(answer)
 
     finding_ids = [
@@ -71,12 +77,44 @@ def investigate(
     question_ids = [
         store.record("open_question", text, evidence=references)["id"] for text in questions
     ]
-    return {
+    truncated = status not in (None, "completed") or stop_reason is not None
+    result: dict[str, Any] = {
         "answer": answer,
         "findings": finding_ids,
         "unresolved_questions": question_ids,
         "chars": len(answer),
+        "status": status,
+        "stop_reason": stop_reason,
+        "iterations": iterations,
+        "tool_calls": tool_calls,
+        "truncated": truncated,
     }
+    if truncated:
+        result["hint"] = (
+            "The investigation stopped before answering; narrow the objective, raise its "
+            "budget, or research directly."
+        )
+    return result
+
+
+def _read_outcome(raw: Any) -> tuple[str, str | None, str | None, int, int]:
+    """Pull text and stop metadata from a plain string or a ``RunResult``."""
+    if isinstance(raw, str):
+        return raw, None, None, 0, 0
+
+    text = getattr(raw, "text", None)
+    status = getattr(raw, "status", None)
+    status_value = getattr(status, "value", status)
+    stop_reason = getattr(raw, "stop_reason", None)
+    iterations = int(getattr(raw, "iterations", 0) or 0)
+    tool_calls = int(getattr(raw, "tool_calls_made", 0) or 0)
+    return (
+        str(text or ""),
+        str(status_value) if status_value is not None else None,
+        str(stop_reason) if stop_reason else None,
+        iterations,
+        tool_calls,
+    )
 
 
 def _parse(text: str) -> tuple[list[str], list[str]]:

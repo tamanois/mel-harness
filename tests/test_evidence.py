@@ -44,6 +44,15 @@ class EvidenceSinkTests(unittest.TestCase):
         self.assertTrue(relative.startswith("fetch-"))
         self.assertNotIn("/", relative)
 
+    def test_logical_prefix_is_prepended_to_the_returned_path(self) -> None:
+        sink = EvidenceSink(self.sandbox, "evidence", logical_prefix=".task/")
+
+        relative = sink.persist("fetch", "x")
+
+        self.assertTrue(relative.startswith(".task/evidence/fetch-"))
+        stored = Path(self._tmp.name) / relative.split("/", 1)[1]
+        self.assertTrue(stored.is_file())
+
     def test_oversized_payload_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             self.sink.persist("fetch", "x" * (MAX_WRITE_BYTES + 1))

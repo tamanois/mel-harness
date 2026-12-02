@@ -26,9 +26,12 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
 8. **No dead code**: remove unused imports, prints, commented blocks.
 9. **Images leave as data URLs.** Local paths, HTTP(S) URLs and `data:` URLs are normalized in
    `client/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
-10. **File tools stay inside `LLM_AGENT_DIR`.** Reject absolute paths and `..`; symlinks are allowed
-    only when their resolved target is inside the root. Delete/move act on the link itself. The
-    confinement lives in `tools/files/paths.py::PathSandbox` — add new file tools through it.
+10. **File tools see the shared workspace plus this task's `.task/` storage.** Reject absolute paths
+    and `..`; symlinks are allowed only when their resolved target is inside the selected root.
+    Ordinary paths resolve in `LLM_AGENT_WORKSPACE` (default `agent_dir/shared_workspace`),
+    `.task/…` in `tasks/<id>/storage`. Delete/move act on the link itself, and `move_path` refuses
+    to cross the two namespaces. Confinement lives in `tools/files/paths.py::PathSandbox` and the
+    routing in `tools/files/router.py::RoutedSandbox` — add new file tools through them.
 
 ## Commands
 
@@ -39,6 +42,7 @@ LLM_DEMO_STREAM=true .venv/bin/python main.py        # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py         # tool-calling demo
 LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
 .venv/bin/python cli/run_agent.py --llm-agent-goal "goal"  # agent entry point (real endpoint)
+.venv/bin/python cli/run_agent.py --goal-file brief.md        # read the goal from a file
 .venv/bin/python cli/run_agent.py --llm-agent-goal "goal" --llm-agent-plan-mode only  # write a plan, stop
 .venv/bin/python cli/run_agent.py --llm-agent-goal "goal" --llm-agent-plan-mode existing  # run that plan
 .venv/bin/python cli/smoke_agent.py              # agent smoke test (real endpoint)
@@ -66,14 +70,15 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
 | `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
-| `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under the workspace root |
+| `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
+| `agents/tasks.py` | Task identity: shared workspace + per-task `storage/` + `runtime/`, id resolution, `bind_workspace` |
 | `tools/web.py` | `get_time`, `web_search`, `web_fetch` schemas + handlers |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`) |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
-| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `search.py`, `operations.py`, `checklist.py`, `service.py` (`FileTools`) |
+| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py`, `service.py` (`FileTools`) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
@@ -96,6 +101,7 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | A demo runner | `demo/`, dispatched from `cli/demo.py` |
 | Planning-phase behaviour (plan naming, plan file I/O, planner agent, executor addendum) | `agents/planner.py`; mode dispatch stays in `cli/run_agent.py` |
 | Working memory / evidence / journal store | `agents/`; the model-facing tool lives in `tools/` |
+| Task identity / workspace layout | `agents/tasks.py`; `.task/` path routing in `tools/files/router.py`; the CLI wiring stays in `cli/` |
 | An evaluation run | `cli/`, manual, never in `tests/` |
 | A test | `tests/test_<module>.py`, flat (no test sub-packages: `unittest discover` skips them) |
 
@@ -120,19 +126,24 @@ a trailing `user` message only.
 **Error boundary** — `_translate()` maps litellm exceptions once. Never let a raw litellm exception
 escape a public method. Preserve the original on `.original`.
 
-**File sandbox** (`tools/files/`) — every path is resolved against `LLM_AGENT_DIR` (default
-`agent_dir`, relative to the process CWD). Absolute paths and `..` are rejected; symlinks are allowed
-only when they resolve inside the root. The root cannot be deleted or moved, recursive directory
-deletion is explicit, reads are UTF-8-only and capped at 512 KiB, writes at 1 MiB, and listings at
-500 entries. `search_names` and `search_content` use case-insensitive literal matching; recursive
-search skips symlinked entries, content search skips binary/oversized files, and searches cap at
-200 results, 500 files and 8 MiB per call. `edit_file` uses inclusive 1-based line ranges, writes
-atomically via a same-directory temp file plus `os.replace`, and preserves the target mode.
-`tick_checklist_item` addresses the Nth Markdown checklist item (never a line number), preserves the
-bullet character, indentation, line endings and file mode, and writes atomically the same way; it is
-only offered to an executor that is following a plan. Moves
-use `os.rename` so cross-filesystem copies cannot follow symlinks; symlink moves are recreated with
-absolute in-root targets.
+**File sandbox** (`tools/files/`) — every path is resolved against one of two roots: the shared
+workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, relative to `LLM_AGENT_DIR`)
+for ordinary paths, and `LLM_AGENT_DIR/tasks/<id>/storage` for the reserved `.task/` prefix.
+`RoutedSandbox` (`router.py`) implements the same API as `PathSandbox` and dispatches per path;
+`.task/runtime`, journal and checkpoints are unreachable because they live in a sibling directory.
+Absolute paths and `..` are rejected; symlinks are allowed only when they resolve inside the selected
+root. Neither root can be deleted or moved, recursive directory deletion is explicit, reads are
+UTF-8-only and capped at 512 KiB, writes at 1 MiB, and listings at 500 entries. `search_names` and
+`search_content` use case-insensitive literal matching; recursive search skips symlinked entries,
+content search skips binary/oversized files, and searches cap at 200 results, 500 files and 8 MiB per
+call. Listing and searching default to the shared workspace, so task evidence never pollutes an
+ordinary search. `edit_file` uses inclusive 1-based line ranges, writes atomically via a
+same-directory temp file plus `os.replace`, and preserves the target mode. `tick_checklist_item`
+addresses the Nth Markdown checklist item (never a line number), preserves the bullet character,
+indentation, line endings and file mode, and writes atomically the same way; it is only offered to an
+executor that is following a plan. Moves use `os.rename` so cross-filesystem copies cannot follow
+symlinks; symlink moves are recreated with absolute in-root targets, and `move_path` refuses to move
+an entry between the shared workspace and `.task/`.
 
 **Logging contract** — levels are deliberate: `ERROR` only when the caller receives an exception;
 `WARNING` for recovered or deliberately aborted paths (tool errors fed back to the model, soft
@@ -190,7 +201,8 @@ purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `
 `list_files`, `search_names`, `search_content`, `read_file`, `write_file` and nothing destructive. It
 writes the plan to `llm_agent_plan_dir`/`plan-YYYY-MM-DD-HHMM-<slug>.md` (or `llm_agent_plan_file`),
 its transcript is **never** merged into the executor's, and its budgets
-(`llm_agent_plan_max_loop`/`llm_agent_plan_max_calls`) are separate from the executor's. The executor
+(`llm_agent_plan_max_loop`/`llm_agent_plan_max_calls`) are separate from the executor's and apply
+per assistant turn (`max_calls` resets each turn). The executor
 reads the plan file and reports progress in a sibling `plan-*.state.md`, seeded by the runner with one
 `- [ ]` item per `## Steps` entry so the path and format are never left to the model to invent; it
 ticks items with `tools/files/checklist.py::tick_checklist_item`, which addresses an item by position
@@ -214,18 +226,32 @@ earlier result unless that result was elided or a mutating tool ran since. At
 decisions, open questions, next actions) that is persisted through `on_compaction` **before** the
 context is rebuilt to system + first user + a notice + the last `llm_context_keep_last` turns; the
 checkpoint is free text and falls back to the prose summary, capped at
-`llm_context_summary_max_words`. `Agent.context_notes` carries the plan/state/memory/evidence paths
+`llm_context_summary_max_words`. `Agent.context_notes` carries the plan/state/evidence paths
 into that notice and, like `on_loop`, never enters the provider payload. Compaction that would not
 shrink the estimate is skipped. `LLMResult.compactions` / `RunResult.compactions` report the count.
 
+**Task identity** (`agents/tasks.py`) — the workspace belongs to the user and is shared by every run
+(`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); each run resolves to
+`LLM_AGENT_DIR/tasks/<task-id>/`, split into a `storage/` (the `.task/` root: `plans/` and
+`evidence/`, reachable only through the router) and a `runtime/` (journal, memory records,
+checkpoints) that file tools cannot reach. `task-id` is `<YYYY-MM-DD-HHMMSS>-<slug>`; a run starts a
+new task unless `--resume` is passed, `--task-id` narrows a resume to one task (ignored without
+`--resume`), and `--workspace <path>` (or an absolute `LLM_AGENT_WORKSPACE`) points the shared
+workspace elsewhere. `bind_workspace` returns a settings copy with `llm_agent_dir` pointed at the
+shared workspace; task storage is reached via the router, not the binding.
+
 **Working memory, evidence and journal** — `web_fetch` persists its full payload to
-`llm_agent_dir/<evidence_dir>` and returns `{evidence_id, preview, chars, truncated}`; the sink is
-bound in `cli/run_agent.py` and never enters the tool schema. `MemoryStore` (`agents/memory.py`) is
-append-only (`records.jsonl`): `supersede` appends a pointer, never overwrites. The loop mirrors every
-message it appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`.
-`investigate` runs a fresh read-only `ChatSession` with the subagent budgets and no `investigate`
-tool (recursion guard); its findings are persisted by the handler. `cli/eval_agent.py` is a manual
-harness, not a unit test.
+`tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns
+`{evidence_id, preview, chars, truncated}`; the sink is bound in `cli/run_agent.py` and never enters
+the tool schema. `MemoryStore` (`agents/memory.py`) is append-only (`records.jsonl`): `supersede`
+appends a pointer, never overwrites. `MemoryStore` and `Journal` live under the task `runtime/`,
+outside the shared workspace and the router's reach. The loop mirrors every message it
+appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`. `investigate` runs a
+fresh read-only `ChatSession` with the subagent budgets (per assistant turn) and no `investigate`
+tool (recursion guard); its findings are persisted by the handler, and a sub-agent that stops early
+returns `stop_reason`/`truncated` so the parent is not fooled by an empty answer. Evidence ids are
+exact `.task/evidence/` filenames; the instructions tell the model to list that directory rather
+than guess. `cli/eval_agent.py` is a manual harness, not a unit test.
 
 **Metrics** — `prefill_tokens_per_second` / `decode_tokens_per_second` come from llama.cpp's
 `timings` block (`response.model_extra["timings"]`). `thinking_tokens` prefers
@@ -268,8 +294,10 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `MAX_TOOL_ITERATIONS` was renamed to `MAX_AGENT_LOOP`; update existing `.env` files. The old name
   is not a Settings field.
 - `cli_parse_args=True` uses a strict parser: any unknown CLI flag terminates the process.
-- File tools reject absolute paths, `..`, and symlinks that resolve outside `LLM_AGENT_DIR`; they also
-  refuse to delete/move the root. Use `os.rename` rather than `shutil.move` for sandboxed moves.
+- File tools reject absolute paths, `..`, and symlinks that resolve outside the selected root
+  (shared workspace or `.task/` storage); they also refuse to delete/move either root, and
+  `move_path` refuses to cross the shared-workspace / `.task` boundary. Use `os.rename` rather than
+  `shutil.move` for sandboxed moves.
 - `edit_file` line numbers are 1-based and `end_line` is inclusive. Insert with
   `end_line = start_line - 1`; delete with an empty `content`. Its result must stay under the 1 MiB
   write cap, and it never creates a missing file.

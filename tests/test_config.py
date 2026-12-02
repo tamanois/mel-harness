@@ -86,6 +86,43 @@ class DemoFlagTests(unittest.TestCase):
 
         self.assertEqual(settings.llm_agent_dir, Path("/tmp/agent-root"))
 
+    def test_agent_workspace_defaults_to_shared_workspace(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_workspace, Path("shared_workspace"))
+
+    def test_agent_workspace_parses_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("API_KEY=none\nLLM_AGENT_WORKSPACE=/tmp/ws\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.llm_agent_workspace, Path("/tmp/ws"))
+
+    def test_goal_file_defaults_to_empty(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_goal_file, "")
+
+    def test_goal_file_parses_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("API_KEY=none\nLLM_AGENT_GOAL_FILE=brief.md\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.llm_agent_goal_file, "brief.md")
+
+    def test_resume_defaults_to_a_new_task(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertFalse(settings.llm_agent_resume)
+        self.assertEqual(settings.llm_agent_task_id, "")
+
 
 class ChatScriptArgumentTests(unittest.TestCase):
     def test_chat_overrides_parse_from_cli(self) -> None:

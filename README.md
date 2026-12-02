@@ -29,8 +29,15 @@ tokens for a whole agent turn.
 - **Conversational agents** — `agents.ChatSession` persists history across turns and returns a
   per-turn `RunResult`, composing the guarded tool loop.
 - **Sandboxed file tools** — `list_files`, `search_names`, `search_content`, `read_file`,
-  `write_file`, `edit_file`, `create_directory`, `delete_path` and `move_path` are confined to
-  `LLM_AGENT_DIR` (default `agent_dir`).
+  `write_file`, `edit_file`, `create_directory`, `delete_path` and `move_path` browse a persistent
+  shared workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); the reserved
+  `.task/` prefix reaches only this task's plans and evidence.
+- **Shared workspace, per-task state** — every run reuses the same workspace for user input and
+  output, while plans, evidence, working memory, journal and checkpoints stay per-task. New runs
+  start a fresh task; `--resume` continues the latest one, `--task-id <id>` narrows that to a task,
+  and `--workspace <path>` (or `LLM_AGENT_WORKSPACE`) points the workspace at another directory,
+  including one outside `agent_dir`. Every directory is created on demand, so a fresh checkout
+  (where `agent_dir/` is gitignored and absent) needs no setup step.
 - **Typed errors** — litellm exceptions (and image preparation failures) are translated once, at
   the boundary.
 - **Logging** — one line per request/response/tool call, secrets and base64 image payloads redacted,
@@ -92,18 +99,22 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_PROMPT` | unset | Chat demo only: prompt override (also `--llm-prompt`) |
 | `LLM_SYSTEM_PROMPT` | unset | Chat demo only: system prompt override (also `--llm-system-prompt`) |
 | `LLM_IMAGES` | `[]` | Chat demo only: JSON list of image sources (also `--llm-images`) |
-| `LLM_AGENT_GOAL` | unset | Agent entry point: goal to run (also `--llm-agent-goal`) |
+| `LLM_AGENT_GOAL` | unset | Agent entry point: inline goal to run (also `--goal`); mutually exclusive with `LLM_AGENT_GOAL_FILE` |
+| `LLM_AGENT_GOAL_FILE` | empty | Agent entry point: read the goal from a UTF-8 file instead (also `--goal-file`); mutually exclusive with `LLM_AGENT_GOAL` |
 | `LLM_AGENT_INSTRUCTIONS` | unset | Agent entry point: system instructions (empty = built-in task prompt) |
-| `LLM_AGENT_DIR` | `agent_dir` | Root directory the file tools may access; relative to the process CWD |
+| `LLM_AGENT_DIR` | `agent_dir` | Container for the shared workspace and per-task `tasks/<id>/` storage/runtime; relative to the process CWD |
+| `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared, persistent workspace the agent browses and writes; relative to `LLM_AGENT_DIR`, or absolute (also `--workspace`) |
 | `LLM_AGENT_TOOLS` | `true` | Agent entry point: enable the web/time/file tools |
 | `LLM_AGENT_INTERACTIVE` | `false` | Agent entry point: multi-turn session instead of one goal |
+| `LLM_AGENT_RESUME` | `false` | Agent entry point: continue the most recent task (`--resume`) |
+| `LLM_AGENT_TASK_ID` | empty | Agent entry point: task id to resume; only with `LLM_AGENT_RESUME` (`--task-id`) |
 | `LLM_AGENT_MAX_SECONDS` | unset | Agent entry point: wall-clock budget for the loop |
 | `LLM_AGENT_VERBOSE_LOOP` | `false` | Agent entry point: print one metrics line plus the assistant message per loop |
 | `LLM_AGENT_PLAN_MODE` | `off` | Planning phase: `off`, `only`, `auto` or `existing` |
-| `LLM_AGENT_PLAN_DIR` | `plans` | Directory under `LLM_AGENT_DIR` holding plan files |
-| `LLM_AGENT_PLAN_FILE` | empty | Exact plan path; pins which plan `existing` loads |
+| `LLM_AGENT_PLAN_DIR` | `plans` | Directory under this task's `.task/` storage holding plan files |
+| `LLM_AGENT_PLAN_FILE` | empty | Exact plan path (`.task/`-relative); pins which plan `existing` loads |
 | `LLM_AGENT_PLAN_MAX_LOOP` | `8` | Assistant turns the planner may take (separate budget) |
-| `LLM_AGENT_PLAN_MAX_CALLS` | `20` | Tool executions the planner may make (separate budget) |
+| `LLM_AGENT_PLAN_MAX_CALLS` | `20` | Tool executions the planner may make per assistant turn (resets each turn; separate budget) |
 | `LLM_AGENT_PLANNER_MODEL` | empty → `MODEL_NAME` | Model used by the planner |
 | `LLM_AGENT_PLANNER_API_BASE` | empty → `API_BASE` | Base URL used by the planner |
 | `LLM_AGENT_PLANNER_API_KEY` | empty → `API_KEY` | Key used by the planner |
@@ -119,11 +130,11 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_TOOL_RESULT_KEEP_LAST` | `6` | Recent tool results always kept (recency floor) |
 | `LLM_TOOL_RESULT_KEEP_BYTES` | `24000` | Byte budget for kept tool results (`0` disables elision) |
 | `LLM_TOOL_RESULT_DEDUPE` | `true` | Reuse the earlier result for a repeated read |
-| `LLM_AGENT_EVIDENCE_DIR` | `evidence` | Persisted `web_fetch` payloads (under `LLM_AGENT_DIR`) |
-| `LLM_AGENT_MEMORY_DIR` | `memory` | Findings store and its `working_memory.md` view |
-| `LLM_AGENT_JOURNAL_DIR` | `journal` | Append-only JSONL execution journal (empty disables) |
+| `LLM_AGENT_EVIDENCE_DIR` | `evidence` | Persisted `web_fetch` payloads (readable as `.task/evidence/`) |
+| `LLM_AGENT_MEMORY_DIR` | `memory` | Findings store and its `working_memory.md` view (under the task runtime) |
+| `LLM_AGENT_JOURNAL_DIR` | `journal` | Append-only JSONL execution journal (under the task runtime; empty disables) |
 | `LLM_AGENT_SUBAGENT_MAX_LOOP` | `8` | Assistant turns a delegated investigation may take |
-| `LLM_AGENT_SUBAGENT_MAX_CALLS` | `20` | Tool calls a delegated investigation may make |
+| `LLM_AGENT_SUBAGENT_MAX_CALLS` | `20` | Tool calls a delegated investigation may make per assistant turn (resets each turn) |
 
 > `MODEL_NAME` must carry a provider prefix (`openai/…`, `anthropic/…`) unless it is a name litellm
 > already maps. Without it litellm raises `LLM Provider NOT provided`.
@@ -295,10 +306,16 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `--llm-agent-goal` | `LLM_AGENT_GOAL` | unset | Goal to accomplish (needed unless interactive) |
+| `--goal` | `LLM_AGENT_GOAL` | unset | Shortcut for `--llm-agent-goal` |
+| `--goal-file` | `LLM_AGENT_GOAL_FILE` | empty | Read the goal from a UTF-8 file (shortcut for `--llm-agent-goal-file`); do not combine with `--goal` |
+| `--plan-mode` | `LLM_AGENT_PLAN_MODE` | `off` | Shortcut for `--llm-agent-plan-mode` (`off`/`only`/`auto`/`existing`) |
 | `--llm-agent-instructions` | `LLM_AGENT_INSTRUCTIONS` | built-in task prompt | System instructions |
-| `--llm-agent-dir` | `LLM_AGENT_DIR` | `agent_dir` | Root directory for file tools |
+| `--llm-agent-dir` | `LLM_AGENT_DIR` | `agent_dir` | Container for the shared workspace and per-task state |
+| `--workspace` | `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared workspace root (relative to `LLM_AGENT_DIR`, or absolute) |
 | `--llm-agent-tools` | `LLM_AGENT_TOOLS` | `true` | Enable the web/time/file tools |
 | `--llm-agent-interactive` | `LLM_AGENT_INTERACTIVE` | `false` | Multi-turn chat session |
+| `--resume` | `LLM_AGENT_RESUME` | `false` | Continue the most recent task |
+| `--task-id` | `LLM_AGENT_TASK_ID` | empty | Continue that specific task (only with `--resume`) |
 | `--max-agent-loop` | `MAX_AGENT_LOOP` | `200` | Hard maximum assistant/model turns |
 | `--max-tool-calls-per-loop` | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft per-turn cap on tool calls |
 | `--max-stagnant-rounds` | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool/result cycle |
@@ -309,8 +326,10 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--log-level` | `LOG_LEVEL` | `INFO` | Logging level |
 
 Booleans take an explicit value (`--llm-agent-tools false`): `Settings` does not enable implicit
-`--no-*` flags. Exit code is `0` when the goal completes, `1` when a turn fails or a hard guard
-aborts.
+`--no-*` flags. The one exception is `--resume`, which the entry point expands to a `true` value so
+it can be written bare; add `--task-id <id>` to resume a specific task. `--workspace <path>` sets
+the shared workspace. `--goal`, `--goal-file` and `--plan-mode` are shortcuts for the long flags.
+Exit code is `0` when the goal completes, `1` when a turn fails or a hard guard aborts.
 
 Every turn ends with a metrics line, and the same numbers go to the log at `INFO`:
 
@@ -347,7 +366,10 @@ Pair it with a quieter console for a clean transcript — the file keeps the ful
 
 When agent tools are enabled, the agent also receives `list_files`, `search_names`,
 `search_content`, `read_file`, `write_file`, `edit_file`, `create_directory`, `delete_path` and
-`move_path`. All paths are relative to `LLM_AGENT_DIR` (created automatically if missing):
+`move_path`. Ordinary paths are relative to the shared workspace
+(`LLM_AGENT_WORKSPACE`, default `LLM_AGENT_DIR/shared_workspace`, created automatically); the
+reserved `.task/` prefix reaches this task's plans and evidence (`.task/plans/`, `.task/evidence/`),
+which live outside the shared workspace so they never pollute it:
 
 ```bash
 LLM_AGENT_DIR=./agent_dir .venv/bin/python cli/run_agent.py \
@@ -360,7 +382,11 @@ After a `read_file` call reports line numbers, `edit_file` can replace line 2 wi
 
 Security rules enforced by every handler:
 
-- Absolute paths and `..` components are rejected; paths that resolve outside `LLM_AGENT_DIR` fail.
+- Absolute paths and `..` components are rejected, on both the shared workspace and `.task/` sides.
+- Listing and searching default to the shared workspace; task evidence is searched only through an
+  explicit `.task/…` path, so it never appears in an ordinary search.
+- `move_path` refuses to move an entry between the shared workspace and `.task/`, keeping the two
+  namespaces separate.
 - Symlinks are allowed only when their resolved target stays inside the root. `delete_path` and
   `move_path` operate on the link itself, and `move_path` recreates it with an absolute in-root target.
 - The root cannot be deleted or moved. Recursive directory deletion requires `recursive=true`.
@@ -396,15 +422,16 @@ be revised by the executor when the approach must change.
 ```bash
 # 1. write a plan only
 .venv/bin/python cli/run_agent.py --llm-agent-goal "Create a product CRUD API" --llm-agent-plan-mode only
-# 2. later, execute exactly that plan
+# 2. later, resume that task and execute its plan
 .venv/bin/python cli/run_agent.py --llm-agent-goal "Create a product CRUD API" \
-    --llm-agent-plan-mode existing --llm-agent-plan-file plans/plan-2026-11-30-1845-create-a-product.md
+    --resume --llm-agent-plan-mode existing
 # 3. or do both in one shot
 .venv/bin/python cli/run_agent.py --llm-agent-goal "Create a product CRUD API" --llm-agent-plan-mode auto
 ```
 
 Plans are named `plan-YYYY-MM-DD-HHMM-<goal-slug>.md` inside `LLM_AGENT_PLAN_DIR` (`plans/` by
-default), so the date, the time and a few words of the goal identify them at a glance. Before the
+default) in this task's `.task/` storage, so the date, the time and a few words of the goal identify
+them at a glance (the model reads them as `.task/plans/…`). Before the
 executor starts, the runner seeds `<plan>.state.md` next to the plan with one `- [ ]` item per plan
 step, so progress has a known path and format instead of being left to the model to invent. The
 executor ticks items with `tick_checklist_item`, a deterministic tool that addresses an item by
@@ -422,11 +449,11 @@ Each phase is bracketed by the usual run banners, so one daily log file shows a 
 followed by a `label=goal` block with the same numbers in the console report:
 
 ```text
-plan saved to plans/plan-2026-12-01-0715-create-notes-md-containing.md
-using existing plan plans/plan-2026-12-01-0715-create-notes-md-containing.md
-plan state plans/plan-2026-12-01-0715-create-notes-md-containing.state.md
+plan saved to .task/plans/plan-2026-12-01-0715-create-notes-md-containing.md
+using existing plan .task/plans/plan-2026-12-01-0715-create-notes-md-containing.md
+plan state .task/plans/plan-2026-12-01-0715-create-notes-md-containing.state.md
 [completed] iterations=7 tool_calls=9 elapsed=12.8s tokens(prompt=19770 completion=1247 total=21017)
-plan status: 4/4 steps ticked (plans/plan-2026-12-01-0715-create-notes-md-containing.state.md)
+plan status: 4/4 steps ticked (.task/plans/plan-2026-12-01-0715-create-notes-md-containing.state.md)
 ```
 
 ### Working memory, evidence and investigation
@@ -434,19 +461,23 @@ plan status: 4/4 steps ticked (plans/plan-2026-12-01-0715-create-notes-md-contai
 Context is only a working set; the workspace is the record. Three mechanisms keep knowledge that
 would otherwise be lost to elision or compaction:
 
-- **Evidence.** `web_fetch` writes the full payload to `LLM_AGENT_EVIDENCE_DIR` and returns a bounded
-  preview plus an `evidence_id`. A page can be re-read with `read_file` even after its tool result
-  has been elided, so a small result can no longer evict a large one it was never competing with.
+- **Evidence.** `web_fetch` writes the full payload to `LLM_AGENT_EVIDENCE_DIR` inside this task's
+  `.task/` storage and returns a bounded preview plus an `evidence_id`. A page can be re-read with
+  `read_file` even after its tool result has been elided, so a small result can no longer evict a
+  large one it was never competing with. Evidence ids are exact filenames: if one is unclear, call
+  `list_files('.task/evidence')` and copy the name rather than guessing.
 - **Working memory.** The `memory` tool records findings, decisions and open questions in an
   append-only `records.jsonl`; `supersede` keeps the old record and points at it, and `read` returns
   the materialized `working_memory.md`. Compaction recovers unrecorded knowledge into a checkpoint and
   persists it (through the same store) *before* the context is replaced.
 - **Delegated investigation.** `investigate` runs a read-only sub-agent with its own context and
   auto-persists the findings it returns, so a narrow question over a large source never enters the
-  parent transcript.
+  parent transcript. If the sub-agent hits its turn limit, the result now carries `stop_reason` and
+  `truncated: true` (with an empty `answer`), instead of looking like an empty success.
 
-Every message the loop appends is also mirrored to `LLM_AGENT_JOURNAL_DIR` (`journal-*.jsonl`), so a
-run stays auditable after its working set shrinks. Set the directory to empty to disable it.
+Every message the loop appends is also mirrored to `LLM_AGENT_JOURNAL_DIR` (`journal-*.jsonl`) under
+the task runtime — outside the agent's file view — so a run stays auditable after its working set
+shrinks. Set the directory to empty to disable it.
 
 ```bash
 # Compare reactive / filesystem-only / memory-aware configurations on the same goal.
@@ -612,8 +643,9 @@ client/                     # the only package that imports litellm
   tool_loop.py              # guarded tool loop, per-loop progress and accounting
   images.py                 # download / EXIF / resize / data-URL pipeline
 agents/                     # Agent + ChatSession: conversational persistence over complete()
+  tasks.py                  # task identity: shared workspace + per-task storage/runtime layout
   planner.py                # planning phase: plan naming, plan file I/O, executor addendum
-  evidence.py               # persist web_fetch payloads inside the workspace (survives elision)
+  evidence.py               # persist web_fetch payloads into task storage (survives elision)
   journal.py                # append-only JSONL execution journal
   memory.py                 # append-only findings store + materialized working-memory view
 tools/
@@ -624,6 +656,7 @@ tools/
   files/                    # sandboxed file tools
     schemas.py              # the nine tool schemas
     paths.py                # PathSandbox: confinement and resource limits
+    router.py               # RoutedSandbox: .task/ → task storage, everything else → workspace
     search.py               # search_names / search_content
     operations.py           # list/read/write/edit/mkdir/delete/move
     checklist.py            # tick_checklist_item: deterministic plan-checklist update
@@ -651,12 +684,14 @@ tests/test_journal.py       # append-only execution journal
 tests/test_evidence.py      # evidence persistence and sandbox confinement
 tests/test_memory.py        # working-memory store and memory tool
 tests/test_investigate.py   # delegated investigation parsing + persistence
+tests/test_tasks.py         # shared workspace and per-task storage layout
+tests/test_router.py        # .task/ routing, listing isolation, cross-namespace move guard
 ```
 
 ## Development
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 364 tests, no network
+.venv/bin/python -m unittest discover -s tests -v   # 410 tests, no network
 .venv/bin/python main.py                            # chat demo
 LLM_DEMO_STREAM=true .venv/bin/python main.py       # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py        # tool-calling demo
@@ -689,7 +724,7 @@ VS Code tasks are provided: **Run unit tests**, **Run agent (goal)**, **Run agen
   `.env` files. The old key is not a `Settings` field.
 - **Unknown CLI flag terminates the app** — `cli_parse_args=True` uses a strict argparse parser.
   Prefer env vars over ad-hoc flags.
-- **File tool path rejected** — file tools accept only paths relative to `LLM_AGENT_DIR`; absolute
+- **File tool path rejected** — file tools accept only paths relative to the task workspace; absolute
   paths, `..`, and symlinks that resolve outside the root are refused.
 - **`UnidentifiedImageError` / `LLMImageError`** — the source is not a decodable image (SVG is not
   supported by Pillow); convert it first.

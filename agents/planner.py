@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from agents.agent import Agent
@@ -21,6 +22,7 @@ from core.config import Settings
 from core.text import slug
 from tools.files import FileTools, operations
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
+from tools.files.router import TASK_PREFIX, RoutedSandbox
 from tools.web import (
     GET_TIME_TOOL, get_time,
     WEB_FETCH_TOOL, web_fetch,
@@ -77,6 +79,9 @@ Write the complete plan to {plan_path} with write_file, using that exact path an
 Then reply with the same plan as your final message: Markdown only, nothing before or after it.
 
 Rules:
+- Ordinary paths (`report.pdf`, `project/`, …) are the shared user workspace: read them freely.
+- Write only the plan, and write it under `.task/`, never into the shared workspace.
+- Do not copy or move user files into `.task/`; never browse `.task/` for project data.
 - Do not start the work: no edits, no deletes, no write_file calls other than the plan.
 - Do not ask questions; record open points under Risks.
 - Be concrete. Another agent must be able to execute the steps line by line.
@@ -101,13 +106,21 @@ def plan_filename(goal: str, *, now: datetime | None = None) -> str:
     return f"{PLAN_PREFIX}-{stamp}-{slug(goal)}.md"
 
 
-def plan_path(settings: Settings, goal: str, *, now: datetime | None = None) -> str:
-    """Workspace-relative path of the plan file for ``goal``.
+def plan_path(
+    settings: Settings,
+    goal: str,
+    *,
+    now: datetime | None = None,
+    task_root: str | Path | None = None,
+) -> str:
+    """Logical path of the plan file for ``goal``.
 
     ``llm_agent_plan_file`` wins when set; otherwise the plan lands in
-    ``llm_agent_plan_dir`` under a timestamped, goal-derived name. The result goes
-    through :class:`PathSandbox`, so absolute paths and ``..`` are rejected exactly
-    like every other file-tool path.
+    ``llm_agent_plan_dir`` under a timestamped, goal-derived name. With
+    ``task_root`` set the path is placed in the ``.task/`` namespace and resolved
+    through the router, so plans stay in this task's storage; without it the
+    original single-root behaviour is kept. Either way the result goes through a
+    sandbox, so absolute paths and ``..`` are rejected exactly like file-tool paths.
     """
     configured = settings.llm_agent_plan_file.strip()
     if configured:
@@ -117,19 +130,34 @@ def plan_path(settings: Settings, goal: str, *, now: datetime | None = None) -> 
         name = plan_filename(goal, now=now)
         candidate = f"{folder}/{name}" if folder else name
 
-    sandbox = PathSandbox(settings.llm_agent_dir)
+    sandbox: PathSandbox | RoutedSandbox
+    if task_root is not None:
+        sandbox = RoutedSandbox(settings.llm_agent_dir, task_root)
+        if candidate != TASK_PREFIX and not candidate.startswith(TASK_PREFIX + "/"):
+            candidate = f"{TASK_PREFIX}/{candidate}"
+    else:
+        sandbox = PathSandbox(settings.llm_agent_dir)
     lexical, _ = sandbox.resolve(candidate)
     return sandbox.relative(lexical)
 
 
-def latest_plan(settings: Settings) -> str | None:
+def latest_plan(
+    settings: Settings, *, task_root: str | Path | None = None
+) -> str | None:
     """Newest ``plan-*.md`` in the plan directory, or ``None`` when there is none."""
     folder = settings.llm_agent_plan_dir.strip()
     if not folder:
         return None
 
-    sandbox = PathSandbox(settings.llm_agent_dir)
-    lexical, _ = sandbox.resolve(folder)
+    sandbox: PathSandbox | RoutedSandbox
+    target = folder
+    if task_root is not None:
+        sandbox = RoutedSandbox(settings.llm_agent_dir, task_root)
+        target = f"{TASK_PREFIX}/{folder}"
+    else:
+        sandbox = PathSandbox(settings.llm_agent_dir)
+
+    lexical, _ = sandbox.resolve(target)
     if not lexical.is_dir():
         return None
 
@@ -311,9 +339,11 @@ def plan_instructions(plan_target: str, state_target: str) -> str:
     )
 
 
-def build_planner(settings: Settings, *, plan_target: str) -> Agent:
+def build_planner(
+    settings: Settings, *, plan_target: str, task_root: str | Path | None = None
+) -> Agent:
     """Read-only planning agent; ``write_file`` exists so it can save the plan itself."""
-    file_tools = FileTools(settings.llm_agent_dir)
+    file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
     file_handlers = file_tools.handlers
     handlers = {**WEB_HANDLERS, **{name: file_handlers[name] for name in PLANNER_FILE_TOOLS}}
     tools = [*WEB_TOOLS, *_file_schemas(file_tools.tools)]

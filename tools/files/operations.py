@@ -315,6 +315,11 @@ def move_path(sandbox: PathSandbox, source: str, destination: str) -> dict[str, 
     lexical_destination, resolved_destination = sandbox.resolve(destination)
     sandbox.require_not_root(lexical_source, "move")
     sandbox.require_not_root(lexical_destination, "move")
+    require_same_namespace = getattr(sandbox, "require_same_namespace", None)
+    if require_same_namespace is not None:
+        # A routed sandbox has two roots: never move an entry across the
+        # shared-workspace / .task boundary.
+        require_same_namespace(lexical_source, lexical_destination)
 
     source_label = sandbox.relative(lexical_source)
     destination_label = sandbox.relative(lexical_destination)

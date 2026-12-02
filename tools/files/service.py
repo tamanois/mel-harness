@@ -8,19 +8,31 @@ from typing import Any
 
 from tools.files import operations
 from tools.files.paths import PathSandbox
+from tools.files.router import RoutedSandbox
 from tools.files.schemas import TOOL_SCHEMAS
 from tools.files.search import search_content, search_names
 
 
 class FileTools:
-    """A set of file handlers confined to one workspace root."""
+    """A set of file handlers confined to the shared workspace plus task storage.
 
-    def __init__(self, root: str | Path) -> None:
-        self.sandbox = PathSandbox(root)
+    With ``task_root`` set, the reserved ``.task/`` prefix routes to that
+    directory while every other path stays in ``root`` (the shared workspace).
+    Without it, all paths stay in ``root`` -- the original single-root behaviour.
+    """
+
+    def __init__(self, root: str | Path, task_root: str | Path | None = None) -> None:
+        if task_root is None:
+            self.sandbox: PathSandbox | RoutedSandbox = PathSandbox(root)
+            self.task_sandbox: PathSandbox | None = None
+        else:
+            routed = RoutedSandbox(root, task_root)
+            self.sandbox = routed
+            self.task_sandbox = routed.task
 
     @property
     def root(self) -> Path:
-        """The resolved workspace root every handler is confined to."""
+        """The resolved default root (the shared workspace)."""
         return self.sandbox.root
 
     @property

@@ -71,6 +71,55 @@ class PlanPathTests(unittest.TestCase):
             planner.plan_path(settings, "goal", now=FIXED_NOW)
 
 
+class RoutedPlanPathTests(unittest.TestCase):
+    """With a task root, plan paths live in the ``.task/`` namespace."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.workspace = root / "workspace"
+        self.storage = root / "tasks" / "task-1" / "storage"
+
+    def test_plan_path_is_placed_under_task_storage(self) -> None:
+        settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_dir="plans")
+
+        target = planner.plan_path(
+            settings, "write a report", now=FIXED_NOW, task_root=self.storage
+        )
+
+        self.assertEqual(target, ".task/plans/plan-2026-11-30-1845-write-a-report.md")
+
+    def test_explicit_plan_file_is_also_routed(self) -> None:
+        settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_file="custom/run.md")
+
+        target = planner.plan_path(settings, "anything", now=FIXED_NOW, task_root=self.storage)
+
+        self.assertEqual(target, ".task/custom/run.md")
+
+    def test_latest_plan_reads_task_storage(self) -> None:
+        settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_dir="plans")
+        (self.storage / "plans").mkdir(parents=True)
+        (self.storage / "plans" / "plan-2026-11-02-0900-old.md").write_text(
+            "old", encoding="utf-8"
+        )
+
+        found = planner.latest_plan(settings, task_root=self.storage)
+
+        self.assertEqual(found, ".task/plans/plan-2026-11-02-0900-old.md")
+
+    def test_planner_writes_the_plan_into_task_storage(self) -> None:
+        settings = _settings(llm_agent_dir=self.workspace)
+        agent = planner.build_planner(
+            settings, plan_target=".task/plans/plan.md", task_root=self.storage
+        )
+
+        agent.handlers["write_file"](path=".task/plans/plan.md", content="# plan\n")
+
+        self.assertTrue((self.storage / "plans" / "plan.md").is_file())
+        self.assertFalse((self.workspace / "plans").exists())
+
+
 class LatestPlanTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

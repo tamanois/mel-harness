@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import RunStatus  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
+from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402
 from cli.run_agent import build_session  # noqa: E402
 from core.config import Settings  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
@@ -57,12 +58,19 @@ class Sample:
 
 
 def _run_once(settings: Settings, goal: str) -> Sample:
-    sandbox = PathSandbox(settings.llm_agent_dir)
-    store = MemoryStore(sandbox, settings.llm_agent_memory_dir) if settings.llm_agent_tools else None
+    layout = resolve_task(settings, goal)
+    workspace_settings = bind_workspace(settings, layout)
+    container_sandbox = PathSandbox(settings.llm_agent_dir)
+    store = (
+        MemoryStore(container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir))
+        if settings.llm_agent_tools
+        else None
+    )
     session = build_session(
-        settings,
+        workspace_settings,
         memory_store=store,
         on_compaction=store.record_checkpoint if store is not None else None,
+        task_root=layout.storage,
     )
     run = session.send(goal)
     answer = (run.text or "").lower()

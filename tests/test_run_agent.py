@@ -6,17 +6,18 @@ import io
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from agents import RunResult, RunStatus, planner
+from agents.evidence import EvidenceSink
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, TOOLS, build_agent, build_session
 from client.tool_loop import LoopProgress
 from core.config import Settings
-from tools.files import TOOL_SCHEMAS
+from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 
 
@@ -520,7 +521,11 @@ class PlanModeDispatchTests(unittest.TestCase):
 
     def _plan(self, status: RunStatus = RunStatus.COMPLETED) -> tuple[RunResult, planner.Plan | None]:
         run = RunResult(status=status, text="# plan", elapsed_ms=500.0)
-        plan = planner.Plan(path="plans/plan-x.md", text="# plan") if status is RunStatus.COMPLETED else None
+        plan = (
+            planner.Plan(path=".task/plans/plan-x.md", text="# plan")
+            if status is RunStatus.COMPLETED
+            else None
+        )
         return run, plan
 
     def test_off_mode_never_builds_a_planner(self) -> None:
@@ -546,8 +551,9 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         build.assert_not_called()
         self.assertEqual(self.turns, [])
+        self.assertIn("--llm-agent-resume", out.getvalue())
         self.assertIn("--llm-agent-plan-mode existing", out.getvalue())
-        self.assertIn("--llm-agent-plan-file plans/plan-x.md", out.getvalue())
+        self.assertNotIn("--llm-agent-plan-file", out.getvalue())
 
     def test_only_mode_fails_when_no_plan_is_produced(self) -> None:
         failed = (RunResult(status=RunStatus.FAILED, elapsed_ms=100.0), None)
@@ -568,16 +574,17 @@ class PlanModeDispatchTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         extra = build.call_args.kwargs["extra_instructions"]
-        self.assertIn("plans/plan-x.md", extra)
-        self.assertIn("plans/plan-x.state.md", extra)
+        self.assertIn(".task/plans/plan-x.md", extra)
+        self.assertIn(".task/plans/plan-x.state.md", extra)
         self.assertIn("tick_checklist_item", extra)
         # The state file is the append-only record; the plan itself may be revised.
         self.assertEqual(
             build.call_args.kwargs["protected_paths"],
-            ("plans/plan-x.state.md",),
+            (".task/plans/plan-x.state.md",),
         )
-        self.assertTrue((self.agent_dir / "plans" / "plan-x.state.md").is_file())
-        self.assertIn("plan state plans/plan-x.state.md", out.getvalue())
+        state_files = list(self.agent_dir.glob("tasks/*/storage/plans/plan-x.state.md"))
+        self.assertEqual(len(state_files), 1)
+        self.assertIn("plan state .task/plans/plan-x.state.md", out.getvalue())
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
         # Two phases ran, so the combined wall clock is reported once.
         self.assertIn("total elapsed=1.5s (plan=500ms goal=1.0s)", out.getvalue())
@@ -594,7 +601,7 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.kwargs["extra_instructions"], "")
 
     def test_existing_mode_skips_the_planner(self) -> None:
-        plan = planner.Plan(path="plans/plan-x.md", text="# plan")
+        plan = planner.Plan(path=".task/plans/plan-x.md", text="# plan")
         with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
                 mock.patch.object(run_agent, "_plan_phase") as plan_phase, \
@@ -618,6 +625,226 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 2)
         build.assert_not_called()
         self.assertEqual(self.turns, [])
+
+
+class TaskFlagTests(unittest.TestCase):
+    """The short ``--resume`` / ``--task-id`` CLI flags map onto Settings."""
+
+    def test_bare_resume_expands_to_a_true_value(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--resume"]),
+            ["x", "--llm-agent-resume=true"],
+        )
+
+    def test_resume_with_an_explicit_value_is_kept(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--resume", "false"]),
+            ["x", "--llm-agent-resume", "false"],
+        )
+
+    def test_resume_equals_form_is_kept(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--resume=false"]),
+            ["x", "--llm-agent-resume=false"],
+        )
+
+    def test_task_id_maps_to_the_settings_flag(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--resume", "--task-id", "abc"]),
+            ["x", "--llm-agent-resume=true", "--llm-agent-task-id", "abc"],
+        )
+
+    def test_unrelated_flags_pass_through(self) -> None:
+        argv = ["x", "--llm-agent-goal", "do it", "--task-id=abc"]
+        self.assertEqual(
+            run_agent._normalize_cli_flags(argv),
+            ["x", "--llm-agent-goal", "do it", "--llm-agent-task-id=abc"],
+        )
+
+    def test_workspace_maps_to_the_settings_flag(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--workspace", "/tmp/ws"]),
+            ["x", "--llm-agent-workspace", "/tmp/ws"],
+        )
+
+    def test_workspace_equals_form_is_kept(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--workspace=/tmp/ws"]),
+            ["x", "--llm-agent-workspace=/tmp/ws"],
+        )
+
+    def test_workspace_normalizes_through_settings(self) -> None:
+        argv = run_agent._normalize_cli_flags(["x", "--workspace", "/tmp/ext"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=argv[1:], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_workspace, Path("/tmp/ext"))
+
+    def test_goal_maps_to_the_settings_flag(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--goal", "do it"]),
+            ["x", "--llm-agent-goal", "do it"],
+        )
+
+    def test_goal_equals_form_is_kept(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--goal=do it"]),
+            ["x", "--llm-agent-goal=do it"],
+        )
+
+    def test_goal_file_maps_to_the_settings_flag(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--goal-file", "brief.md"]),
+            ["x", "--llm-agent-goal-file", "brief.md"],
+        )
+
+    def test_plan_mode_maps_to_the_settings_flag(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--plan-mode", "only"]),
+            ["x", "--llm-agent-plan-mode", "only"],
+        )
+
+    def test_shortcuts_normalize_through_settings(self) -> None:
+        argv = run_agent._normalize_cli_flags(
+            ["x", "--goal-file", "brief.md", "--plan-mode", "auto"]
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=argv[1:], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_goal_file, "brief.md")
+        self.assertEqual(settings.llm_agent_plan_mode, "auto")
+
+    def test_normalized_flags_parse_through_settings(self) -> None:
+        argv = run_agent._normalize_cli_flags(["x", "--resume", "--task-id", "abc"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=argv[1:], _env_file=None, api_key="none")
+
+        self.assertTrue(settings.llm_agent_resume)
+        self.assertEqual(settings.llm_agent_task_id, "abc")
+
+
+class GoalResolutionTests(unittest.TestCase):
+    """Inline goal text and goal files are mutually exclusive."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_inline_goal_is_returned(self) -> None:
+        self.assertEqual(run_agent._resolve_goal(_settings(llm_agent_goal="do it")), "do it")
+
+    def test_goal_file_is_read_and_stripped(self) -> None:
+        path = self.root / "brief.md"
+        path.write_text("# Brief\n\nDo the thing.\n", encoding="utf-8")
+
+        self.assertEqual(
+            run_agent._resolve_goal(_settings(llm_agent_goal_file=str(path))),
+            "# Brief\n\nDo the thing.",
+        )
+
+    def test_both_sources_are_rejected(self) -> None:
+        path = self.root / "brief.md"
+        path.write_text("x", encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            run_agent._resolve_goal(
+                _settings(llm_agent_goal="inline", llm_agent_goal_file=str(path))
+            )
+
+    def test_missing_goal_file_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            run_agent._resolve_goal(
+                _settings(llm_agent_goal_file=str(self.root / "missing.md"))
+            )
+
+    def test_empty_goal_file_raises(self) -> None:
+        path = self.root / "empty.md"
+        path.write_text("   \n", encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            run_agent._resolve_goal(_settings(llm_agent_goal_file=str(path)))
+
+    def test_no_goal_returns_none(self) -> None:
+        self.assertIsNone(run_agent._resolve_goal(_settings()))
+
+
+class GoalFileRunTests(unittest.TestCase):
+    """``_run_goal`` reads the goal from a file and rejects two sources."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.agent_dir = self.root / "agent_dir"
+
+    def test_goal_file_text_is_used_as_the_goal(self) -> None:
+        brief = self.root / "brief.md"
+        brief.write_text("# Brief\n\nDo it.\n", encoding="utf-8")
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_plan_mode="off",
+            llm_agent_goal=None,
+            llm_agent_goal_file=str(brief),
+        )
+        seen: list[str] = []
+
+        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+            seen.append(text)
+            return RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        with mock.patch.object(run_agent, "build_session", return_value="s"), \
+                mock.patch.object(run_agent, "_turn", side_effect=turn), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(settings, {})
+
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, ["# Brief\n\nDo it."])
+
+    def test_both_goal_sources_exit_two(self) -> None:
+        brief = self.root / "brief.md"
+        brief.write_text("x", encoding="utf-8")
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_goal="inline",
+            llm_agent_goal_file=str(brief),
+        )
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = run_agent._run_goal(settings, {})
+
+        self.assertEqual(code, 2)
+        self.assertIn("only one", err.getvalue())
+
+
+class InvestigatorBudgetTests(unittest.TestCase):
+    """The sub-agent budgets map to per-turn tool-loop limits."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_subagent_budgets_map_to_per_turn_limits(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_subagent_max_loop=11,
+            llm_agent_subagent_max_calls=7,
+        )
+        files = FileTools(settings.llm_agent_dir, task_root=self.agent_dir / "task")
+        assert files.task_sandbox is not None
+        evidence = EvidenceSink(files.task_sandbox, "evidence")
+
+        with mock.patch.object(run_agent, "ChatSession") as session_cls:
+            session_cls.return_value.send.return_value = RunResult(
+                status=RunStatus.COMPLETED, text="ok"
+            )
+            runner = run_agent._investigator(settings, files, evidence)
+            runner("objective")
+
+        agent = session_cls.call_args.args[1]
+        self.assertEqual(agent.model_kwargs["max_agent_loop"], 11)
+        self.assertEqual(agent.model_kwargs["max_tool_calls_per_loop"], 7)
 
 
 if __name__ == "__main__":
