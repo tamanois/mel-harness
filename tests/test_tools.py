@@ -21,6 +21,9 @@ _SEARXNG_PAYLOAD = {
     ],
 }
 
+_SEARCH_URL = "http://searx.test/search"
+_FETCH_URL = "http://crawler.test/fetch"
+
 
 class _Response:
     def __init__(self, payload: dict) -> None:
@@ -39,13 +42,17 @@ class WebSearchTests(unittest.TestCase):
         # SearXNG serves HTML unless format=json is requested.
         response = _Response(_SEARXNG_PAYLOAD)
         with mock.patch.object(web_tools.requests, "get", return_value=response) as get:
-            result = web_tools.web_search("latest AI news", num_results=3)
+            result = web_tools.web_search(
+                "latest AI news", num_results=3, _url=_SEARCH_URL, _timeout=5
+            )
 
         self.assertEqual(result["query"], "latest AI news")
         self.assertEqual(len(result["results"]), 3)
         self.assertEqual(result["results"][0]["title"], "Story 0")
         self.assertEqual(result["results"][0]["url"], "https://example.com/0")
 
+        self.assertEqual(get.call_args.args[0], _SEARCH_URL)
+        self.assertEqual(get.call_args.kwargs["timeout"], 5)
         params = get.call_args.kwargs["params"]
         self.assertEqual(params, {"q": "latest AI news", "format": "json"})
         self.assertTrue(response.raise_called)
@@ -53,7 +60,7 @@ class WebSearchTests(unittest.TestCase):
     def test_default_num_results_slices_payload(self) -> None:
         response = _Response(_SEARXNG_PAYLOAD)
         with mock.patch.object(web_tools.requests, "get", return_value=response):
-            result = web_tools.web_search("latest AI news")
+            result = web_tools.web_search("latest AI news", _url=_SEARCH_URL)
 
         self.assertEqual(len(result["results"]), 9)
 
@@ -61,7 +68,7 @@ class WebSearchTests(unittest.TestCase):
         # Defensive: an unexpected but valid JSON body must not raise.
         response = _Response({"query": "x"})
         with mock.patch.object(web_tools.requests, "get", return_value=response):
-            result = web_tools.web_search("x")
+            result = web_tools.web_search("x", _url=_SEARCH_URL)
 
         self.assertEqual(result, {"query": "x", "results": []})
 
@@ -70,16 +77,26 @@ class WebSearchTests(unittest.TestCase):
         response.raise_for_status = mock.Mock(side_effect=web_tools.requests.HTTPError("403"))
         with mock.patch.object(web_tools.requests, "get", return_value=response):
             with self.assertRaises(web_tools.requests.HTTPError):
-                web_tools.web_search("x")
+                web_tools.web_search("x", _url=_SEARCH_URL)
+
+    def test_blank_endpoint_names_the_missing_setting(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            web_tools.web_search("x", _url="  ")
+
+        self.assertIn("WEB_SEARCH_URL", str(raised.exception))
+        self.assertIn("web_search", str(raised.exception))
 
 
 class WebFetchTests(unittest.TestCase):
     def test_without_sink_returns_the_raw_payload(self) -> None:
         response = _Response({"content": "hello world"})
-        with mock.patch.object(web_tools.requests, "get", return_value=response):
-            result = web_tools.web_fetch("https://example.com/page")
+        with mock.patch.object(web_tools.requests, "get", return_value=response) as get:
+            result = web_tools.web_fetch("https://example.com/page", _url=_FETCH_URL)
 
-        self.assertEqual(result, {"url": "https://example.com/page", "results": {"content": "hello world"}})
+        self.assertEqual(
+            result, {"url": "https://example.com/page", "results": {"content": "hello world"}}
+        )
+        self.assertEqual(get.call_args.args[0], _FETCH_URL)
 
     def test_with_sink_persists_and_returns_a_preview(self) -> None:
         response = _Response({"content": "x" * 100})
@@ -91,7 +108,7 @@ class WebFetchTests(unittest.TestCase):
 
         with mock.patch.object(web_tools.requests, "get", return_value=response):
             result = web_tools.web_fetch(
-                "https://example.com/page", _sink=sink, _preview_chars=10
+                "https://example.com/page", _url=_FETCH_URL, _sink=sink, _preview_chars=10
             )
 
         self.assertEqual(result["evidence_id"], "evidence/fetch-abc.md")
@@ -110,11 +127,56 @@ class WebFetchTests(unittest.TestCase):
 
         with mock.patch.object(web_tools.requests, "get", return_value=response):
             result = web_tools.web_fetch(
-                "https://example.com", _sink=lambda kind, text: "e", _preview_chars=100
+                "https://example.com", _url=_FETCH_URL, _sink=lambda kind, text: "e", _preview_chars=100
             )
 
         self.assertEqual(result["preview"], "short")
         self.assertFalse(result["truncated"])
+
+    def test_blank_endpoint_names_the_missing_setting(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            web_tools.web_fetch("https://example.com")
+
+        self.assertIn("WEB_FETCH_URL", str(raised.exception))
+        self.assertIn("web_fetch", str(raised.exception))
+
+
+class WebToolsetTests(unittest.TestCase):
+    """A blank endpoint removes its tool instead of offering one that cannot work."""
+
+    def test_both_endpoints_declare_both_tools(self) -> None:
+        tools, handlers = web_tools.web_toolset(_SEARCH_URL, _FETCH_URL, timeout=7)
+
+        self.assertEqual([tool["function"]["name"] for tool in tools], ["web_search", "web_fetch"])
+        self.assertEqual(set(handlers), {"web_search", "web_fetch"})
+
+    def test_a_blank_endpoint_removes_only_that_tool(self) -> None:
+        tools, handlers = web_tools.web_toolset("", _FETCH_URL)
+
+        self.assertEqual([tool["function"]["name"] for tool in tools], ["web_fetch"])
+        self.assertEqual(set(handlers), {"web_fetch"})
+
+    def test_no_endpoints_declare_nothing(self) -> None:
+        self.assertEqual(web_tools.web_toolset("", ""), ([], {}))
+
+    def test_handlers_carry_the_endpoint_and_timeout(self) -> None:
+        response = _Response(_SEARXNG_PAYLOAD)
+        _, handlers = web_tools.web_toolset(_SEARCH_URL, _FETCH_URL, timeout=4)
+
+        with mock.patch.object(web_tools.requests, "get", return_value=response) as get:
+            handlers["web_search"]("x", num_results=1)
+
+        self.assertEqual(get.call_args.args[0], _SEARCH_URL)
+        self.assertEqual(get.call_args.kwargs["timeout"], 4)
+
+    def test_fetch_handler_keeps_the_bound_sink(self) -> None:
+        response = _Response({"content": "body"})
+        _, handlers = web_tools.web_toolset(_SEARCH_URL, _FETCH_URL, sink=lambda kind, text: "e1")
+
+        with mock.patch.object(web_tools.requests, "get", return_value=response):
+            result = handlers["web_fetch"]("https://example.com")
+
+        self.assertEqual(result["evidence_id"], "e1")
 
 
 class GetTimeTests(unittest.TestCase):

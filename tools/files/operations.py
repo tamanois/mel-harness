@@ -71,7 +71,12 @@ def list_files(sandbox: PathSandbox, path: str = ".", recursive: bool = False) -
 
 
 def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: int = 200) -> dict[str, Any]:
-    """Read a bounded UTF-8 line window from a file."""
+    """Read a bounded line window from a file of any type.
+
+    Text is decoded as UTF-8. Bytes that are not valid UTF-8 (and content holding a
+    NUL) are still returned, with replacement characters, and flagged with
+    ``binary=True`` so the caller knows the read was lossy.
+    """
     lexical, _ = sandbox.resolve(path)
     if (
         not isinstance(start_line, int)
@@ -102,10 +107,12 @@ def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: i
         )
     try:
         text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("file is not valid UTF-8 text; binary files are not supported") from exc
-    if "\x00" in text:
-        raise ValueError("binary files are not supported")
+        binary = "\x00" in text
+    except UnicodeDecodeError:
+        # Any file is readable: undecodable bytes become U+FFFD and the result
+        # says so, so the model sees the content instead of a dead end.
+        text = data.decode("utf-8", errors="replace")
+        binary = True
 
     size = len(data)
     lines = text.splitlines()
@@ -125,13 +132,35 @@ def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: i
         "total_lines": total_lines,
         "truncated": end_line < total_lines,
         "size_bytes": size,
+        "binary": binary,
     }
 
 
-def write_file(sandbox: PathSandbox, path: str, content: str, append: bool = False) -> dict[str, Any]:
-    """Create, overwrite or append a UTF-8 text file."""
+def _overwrite_refusal(relative: str) -> str:
+    """Explain the three ways forward instead of silently losing a file."""
+    return (
+        f"file already exists: {relative}. write_file does not replace an existing file "
+        "unless overwrite=true. Read it first and use edit_file for a targeted change, "
+        "pass overwrite=true if replacing the whole file is intended, or choose a "
+        "different path. Delete it first only when you know it is obsolete."
+    )
+
+
+def write_file(
+    sandbox: PathSandbox,
+    path: str,
+    content: str,
+    append: bool = False,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create, append to, or replace a UTF-8 text file.
+
+    An existing file is only replaced when ``overwrite`` is true, so a wrong path
+    cannot destroy user content; the replacement is atomic and keeps the file mode.
+    """
     sandbox.require_bool(append, "append")
-    lexical, _ = sandbox.resolve(path)
+    sandbox.require_bool(overwrite, "overwrite")
+    lexical, resolved = sandbox.resolve(path)
     sandbox.require_not_root(lexical, "write")
     if not isinstance(content, str):
         raise ValueError("content must be a string")
@@ -141,23 +170,39 @@ def write_file(sandbox: PathSandbox, path: str, content: str, append: bool = Fal
         raise ValueError(f"content is too large to write ({len(data)} bytes; limit {MAX_WRITE_BYTES})")
     if lexical.is_symlink() and not lexical.exists():
         raise ValueError(f"dangling symlink: {sandbox.relative(lexical)}")
-    if lexical.exists():
+    exists = lexical.exists()
+    if exists:
         if lexical.is_dir():
             raise IsADirectoryError(f"not a file: {sandbox.relative(lexical)}")
         if not lexical.is_file():
             raise ValueError(f"not a regular file: {sandbox.relative(lexical)}")
 
-    created = not lexical.exists() and not lexical.is_symlink()
+    relative = sandbox.relative(lexical)
+    created = not exists and not lexical.is_symlink()
     lexical.parent.mkdir(parents=True, exist_ok=True)
-    mode = "a" if append else "w"
-    with lexical.open(mode, encoding="utf-8", newline="") as handle:
-        handle.write(content)
+
+    if append:
+        with lexical.open("a", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+    elif not exists:
+        # Exclusive create: it fails instead of clobbering, with no check-then-write race.
+        try:
+            with lexical.open("x", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+        except FileExistsError as exc:
+            raise ValueError(_overwrite_refusal(relative)) from exc
+    elif not overwrite:
+        raise ValueError(_overwrite_refusal(relative))
+    else:
+        # Write through the resolved target so a symlink stays a symlink.
+        atomic_write_bytes(resolved, data, mode=resolved.stat().st_mode)
 
     return {
-        "path": sandbox.relative(lexical),
+        "path": relative,
         "bytes_written": len(data),
         "created": created,
         "append": bool(append),
+        "overwritten": exists and not append,
     }
 
 

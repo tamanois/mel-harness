@@ -48,27 +48,54 @@ from tools.investigate import INVESTIGATE_TOOL, investigate  # noqa: E402
 from tools.memory import MEMORY_TOOL, memory  # noqa: E402
 from tools.web import (
     GET_TIME_TOOL, get_time,
-    WEB_FETCH_TOOL, web_fetch,
-    WEB_SEARCH_TOOL, web_search,
+    WEB_FETCH_TOOL,
+    WEB_SEARCH_TOOL,
+    web_toolset,
 )  # noqa: E402
 
 DEFAULT_INSTRUCTIONS = (
     "You are an autonomous agent. Use the available tools to accomplish the task, "
     "adapt when a tool fails, and stop only when the task is done. "
-    "When asked for actual information or that you may not know, look on the web using the web_search and web_fetch tools. "
+    "When asked for actual information or that you may not know, look on the web with the web_search and web_fetch tools when they are available. "
     "When getting result from web search, never answer directly from the search results, fetch the content of the at least top two results before summarizing. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
     "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
     "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are unsure, call list_files('.task/evidence') first and copy the returned name. "
-    "Use search_names/search_content to locate files or information before opening files. "
+    "Use search_names/search_content to locate files or information before opening files; search_names accepts match='glob' (e.g. '*.md') and search_content accepts include='*.md' to narrow the scan. "
     "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
+    "write_file never replaces an existing file: read it and use edit_file for a targeted change, or pass overwrite=true when replacing the whole file is intended. "
+    "Never delete a file you did not create unless you have read it and are sure it is obsolete. "
     "Record durable findings, decisions and open questions with the memory tool as you learn them, "
     "and read the working memory back when you need context you may have lost. "
     "Finish with a concise report of the result."
 )
 
+#: Schema names the configuration can drop, because each one needs an endpoint.
+_WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
+
 TOOLS: list[dict[str, Any]] = [GET_TIME_TOOL, WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
-HANDLERS: dict[str, Any] = {"get_time": get_time, "web_search": web_search, "web_fetch": web_fetch}
+HANDLERS: dict[str, Any] = {"get_time": get_time}
+
+
+def _tool_name(schema: dict[str, Any]) -> str:
+    return str((schema.get("function") or {}).get("name"))
+
+
+def _warn_web_tools(settings: Settings) -> None:
+    """Name the web tools that are unavailable because their endpoint is unset.
+
+    Logged once at startup: the tools are absent from the schema, so the model
+    only finds out by trying, and the operator should be told outright.
+    """
+    if not settings.llm_agent_tools:
+        return
+    missing: list[str] = []
+    if not settings.web_search_url.strip():
+        missing.append("web_search (WEB_SEARCH_URL)")
+    if not settings.web_fetch_url.strip():
+        missing.append("web_fetch (WEB_FETCH_URL)")
+    if missing:
+        LOGGER.warning("web tools disabled: set %s", ", ".join(missing))
 
 #: Read-only file tools a delegated investigation may use.
 SUBAGENT_FILE_TOOLS: tuple[str, ...] = ("list_files", "search_names", "search_content", "read_file")
@@ -97,12 +124,17 @@ def _investigator(
     tools = [
         schema
         for schema in file_tools.tools
-        if str((schema.get("function") or {}).get("name")) in SUBAGENT_FILE_TOOLS
+        if _tool_name(schema) in SUBAGENT_FILE_TOOLS
     ]
-    tools.extend([WEB_SEARCH_TOOL, WEB_FETCH_TOOL])
+    web_tools, web_handlers = web_toolset(
+        settings.web_search_url,
+        settings.web_fetch_url,
+        timeout=settings.web_timeout,
+        sink=evidence.persist,
+    )
+    tools.extend(web_tools)
     handlers: dict[str, Any] = {name: file_tools.handlers[name] for name in SUBAGENT_FILE_TOOLS}
-    handlers["web_search"] = web_search
-    handlers["web_fetch"] = partial(web_fetch, _sink=evidence.persist)
+    handlers.update(web_handlers)
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.llm_agent_subagent_max_loop,
@@ -149,11 +181,19 @@ def build_agent(
             settings.llm_agent_evidence_dir,
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
-        all_tools = [*tools, *file_tools.tools]
-        handlers = {**HANDLERS, **file_tools.handlers}
         # Persist every fetched payload and return a bounded preview plus its path,
         # so a page survives context elision and can be re-read with read_file.
-        handlers["web_fetch"] = partial(web_fetch, _sink=evidence.persist)
+        web_tools, web_handlers = web_toolset(
+            settings.web_search_url,
+            settings.web_fetch_url,
+            timeout=settings.web_timeout,
+            sink=evidence.persist,
+        )
+        # A web tool stays only while its endpoint is configured; the requested
+        # schema list is filtered so a stale entry cannot reintroduce a dead tool.
+        requested = [tool for tool in tools if _tool_name(tool) not in _WEB_TOOL_NAMES]
+        all_tools = [*requested, *web_tools, *file_tools.tools]
+        handlers = {**HANDLERS, **web_handlers, **file_tools.handlers}
         if memory_store is not None:
             all_tools.append(MEMORY_TOOL)
             handlers["memory"] = partial(memory, memory_store)
@@ -516,9 +556,6 @@ def _journal_observer(
     return journal.append
 
 
-GOAL_FILE_MAX_BYTES = 10 * 1024 * 1024
-
-
 def _resolve_goal(settings: Settings) -> str | None:
     """Return the goal text from the inline value or a UTF-8 file.
 
@@ -539,10 +576,9 @@ def _resolve_goal(settings: Settings) -> str | None:
         data = path.read_bytes()
     except OSError as exc:
         raise ValueError(f"cannot read goal file {goal_file!r}: {exc}") from exc
-    if len(data) > GOAL_FILE_MAX_BYTES:
-        raise ValueError(
-            f"goal file is too large ({len(data)} bytes; limit {GOAL_FILE_MAX_BYTES})"
-        )
+    limit = settings.llm_agent_goal_file_max_bytes
+    if len(data) > limit:
+        raise ValueError(f"goal file is too large ({len(data)} bytes; limit {limit})")
     try:
         text = data.decode("utf-8").strip()
     except UnicodeDecodeError as exc:
@@ -730,6 +766,7 @@ def main() -> int:
     settings = Settings()
     configure_logging(settings)
     fields = _run_fields(settings)
+    _warn_web_tools(settings)
     if settings.llm_agent_goal_file.strip():
         LOGGER.info("goal file %s", settings.llm_agent_goal_file.strip())
 

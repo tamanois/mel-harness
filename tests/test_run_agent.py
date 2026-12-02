@@ -17,6 +17,7 @@ from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, TOOLS, build_agent, build_session
 from client.tool_loop import LoopProgress
 from core.config import Settings
+from tools import web as web_tools
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 
@@ -35,13 +36,47 @@ class BuildAgentTests(unittest.TestCase):
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
 
     def test_tools_are_enabled_by_default(self) -> None:
-        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                web_search_url="http://searx.test/search",
+                web_fetch_url="http://crawler.test/fetch",
+            ),
+            TOOLS,
+        )
         self.assertIsNotNone(agent.tools)
         names = [tool["function"]["name"] for tool in agent.tools]
         expected = [tool["function"]["name"] for tool in [*TOOLS, *TOOL_SCHEMAS]]
         self.assertEqual(names, expected)
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_unconfigured_web_tools_are_not_offered(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("web_search", names)
+        self.assertNotIn("web_fetch", names)
+        self.assertIn("get_time", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_web_handlers_use_the_configured_endpoint(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                web_search_url="http://searx.test/search",
+                web_timeout=7,
+            ),
+            TOOLS,
+        )
+        response = mock.Mock()
+        response.json.return_value = {"results": []}
+
+        with mock.patch.object(web_tools.requests, "get", return_value=response) as get:
+            (agent.handlers or {})["web_search"]("x")
+
+        self.assertEqual(get.call_args.args[0], "http://searx.test/search")
+        self.assertEqual(get.call_args.kwargs["timeout"], 7)
 
     def test_tools_can_be_disabled(self) -> None:
         agent = build_agent(_settings(llm_agent_tools=False), None)
@@ -768,6 +803,17 @@ class GoalResolutionTests(unittest.TestCase):
     def test_no_goal_returns_none(self) -> None:
         self.assertIsNone(run_agent._resolve_goal(_settings()))
 
+    def test_goal_file_limit_comes_from_settings(self) -> None:
+        path = self.root / "brief.md"
+        path.write_text("x" * 20, encoding="utf-8")
+
+        with self.assertRaises(ValueError) as raised:
+            run_agent._resolve_goal(
+                _settings(llm_agent_goal_file=str(path), llm_agent_goal_file_max_bytes=10)
+            )
+
+        self.assertIn("limit 10", str(raised.exception))
+
 
 class GoalFileRunTests(unittest.TestCase):
     """``_run_goal`` reads the goal from a file and rejects two sources."""
@@ -845,6 +891,46 @@ class InvestigatorBudgetTests(unittest.TestCase):
         agent = session_cls.call_args.args[1]
         self.assertEqual(agent.model_kwargs["max_agent_loop"], 11)
         self.assertEqual(agent.model_kwargs["max_tool_calls_per_loop"], 7)
+
+    def test_subagent_web_tools_follow_the_configuration(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, web_search_url="http://s/search")
+        files = FileTools(settings.llm_agent_dir, task_root=self.agent_dir / "task")
+        assert files.task_sandbox is not None
+        evidence = EvidenceSink(files.task_sandbox, "evidence")
+
+        with mock.patch.object(run_agent, "ChatSession") as session_cls:
+            session_cls.return_value.send.return_value = RunResult(
+                status=RunStatus.COMPLETED, text="ok"
+            )
+            run_agent._investigator(settings, files, evidence)("objective")
+
+        agent = session_cls.call_args.args[1]
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("web_search", names)
+        self.assertNotIn("web_fetch", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+
+class WebConfigWarningTests(unittest.TestCase):
+    """An endpoint that is not configured must be visible to the operator."""
+
+    def test_missing_endpoints_are_named(self) -> None:
+        with self.assertLogs(run_agent.LOGGER, level="WARNING") as logs:
+            run_agent._warn_web_tools(_settings())
+
+        text = "\n".join(logs.output)
+        self.assertIn("WEB_SEARCH_URL", text)
+        self.assertIn("WEB_FETCH_URL", text)
+
+    def test_configured_endpoints_warn_nothing(self) -> None:
+        with self.assertNoLogs(run_agent.LOGGER, level="WARNING"):
+            run_agent._warn_web_tools(
+                _settings(web_search_url="http://s", web_fetch_url="http://f")
+            )
+
+    def test_disabled_tools_are_not_reported(self) -> None:
+        with self.assertNoLogs(run_agent.LOGGER, level="WARNING"):
+            run_agent._warn_web_tools(_settings(llm_agent_tools=False))
 
 
 if __name__ == "__main__":

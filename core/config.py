@@ -71,6 +71,23 @@ class Settings(BaseSettings):
         description="User-Agent sent with image downloads; some CDNs reject unknown clients.",
     )
 
+    # --- Web tools (tools/web.py) ------------------------------------------
+    web_search_url: str = Field(
+        default="",
+        description="SearXNG-compatible search endpoint used by web_search. Empty removes the "
+        "tool from the agent, planner and sub-agent toolsets.",
+    )
+    web_fetch_url: str = Field(
+        default="",
+        description="Crawler endpoint used by web_fetch. Empty removes the tool from the agent, "
+        "planner and sub-agent toolsets.",
+    )
+    web_timeout: float = Field(
+        default=30.0,
+        gt=0,
+        description="Timeout in seconds applied to web_search and web_fetch requests.",
+    )
+
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
         default=200,
@@ -172,6 +189,12 @@ class Settings(BaseSettings):
         default="",
         description="Read the goal from this UTF-8 file at startup, mutually exclusive with "
         "llm_agent_goal; relative to the process working directory.",
+    )
+    llm_agent_goal_file_max_bytes: int = Field(
+        default=1024 * 1024,
+        ge=1,
+        description="Reject a goal file larger than this many bytes. The goal text becomes the "
+        "first user message, so it has to fit the model context.",
     )
     llm_agent_instructions: str | None = Field(
         default=None,

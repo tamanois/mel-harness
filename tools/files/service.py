@@ -59,21 +59,27 @@ class FileTools:
         """List entries under ``path`` without escaping symlinked directories."""
         return operations.list_files(self.sandbox, path, recursive)
 
-    def search_names(self, query: str, path: str = ".", max_results: int = 50) -> dict[str, Any]:
-        """Search file and directory names with a case-insensitive substring."""
-        return search_names(self.sandbox, query, path, max_results)
+    def search_names(
+        self, query: str, path: str = ".", max_results: int = 50, match: str = "substring"
+    ) -> dict[str, Any]:
+        """Search file and directory names by substring or shell-style glob."""
+        return search_names(self.sandbox, query, path, max_results, match)
 
-    def search_content(self, query: str, path: str = ".", max_results: int = 20) -> dict[str, Any]:
-        """Search inside UTF-8 text files with a case-insensitive substring."""
-        return search_content(self.sandbox, query, path, max_results)
+    def search_content(
+        self, query: str, path: str = ".", max_results: int = 20, include: str = ""
+    ) -> dict[str, Any]:
+        """Search inside text files with a case-insensitive substring."""
+        return search_content(self.sandbox, query, path, max_results, include)
 
     def read_file(self, path: str, start_line: int = 1, max_lines: int = 200) -> dict[str, Any]:
         """Read a bounded UTF-8 line window from a file."""
         return operations.read_file(self.sandbox, path, start_line, max_lines)
 
-    def write_file(self, path: str, content: str, append: bool = False) -> dict[str, Any]:
-        """Create, overwrite or append a UTF-8 text file."""
-        return operations.write_file(self.sandbox, path, content, append)
+    def write_file(
+        self, path: str, content: str, append: bool = False, overwrite: bool = False
+    ) -> dict[str, Any]:
+        """Create, append to, or (with ``overwrite``) replace a UTF-8 text file."""
+        return operations.write_file(self.sandbox, path, content, append, overwrite)
 
     def edit_file(self, path: str, start_line: int, end_line: int, content: str) -> dict[str, Any]:
         """Replace, insert or delete whole lines in an existing text file."""

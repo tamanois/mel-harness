@@ -8,6 +8,11 @@ metrics, structured logging, a typed error hierarchy, and a guarded multi-turn t
 Built against a local `llama.cpp` / `llama-server` endpoint, but nothing is provider-specific —
 it speaks whatever litellm speaks.
 
+On top of that layer sits a small agent: `agents/` adds conversation history, planning, task
+storage, memory and evidence, `tools/` adds sandboxed file and web tools, and `cli/run_agent.py`
+runs a goal or an interactive session from the terminal. The CLI is the worked example; the
+library underneath is what you import.
+
 ## Features
 
 - **One entry point** — `LLMClient.complete()` handles chat, images and the tool loop; `stream()`
@@ -28,6 +33,9 @@ tokens for a whole agent turn.
   `on_loop` callback reports each loop as it happens.
 - **Conversational agents** — `agents.ChatSession` persists history across turns and returns a
   per-turn `RunResult`, composing the guarded tool loop.
+- **Web tools** — `web_search` (SearXNG JSON) and `web_fetch` (a crawler endpoint) read their URLs
+  from `WEB_SEARCH_URL`/`WEB_FETCH_URL` and share `WEB_TIMEOUT`. An unset URL removes that tool from
+  the agent, planner and sub-agent toolsets instead of offering one that always fails.
 - **Sandboxed file tools** — `list_files`, `search_names`, `search_content`, `read_file`,
   `write_file`, `edit_file`, `create_directory`, `delete_path` and `move_path` browse a persistent
   shared workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); the reserved
@@ -44,24 +52,58 @@ tokens for a whole agent turn.
   written to the terminal and to `logs/agent-YYYY-MM-DD.log` (rotated at 5 MiB, 5 backups) with a
   header/footer banner per run.
 
+## Contents
+
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Usage](#usage)
+- [`LLMResult`](#llmresult)
+- [Errors](#errors)
+- [Logging](#logging)
+- [Project layout](#project-layout)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
+
 ## Requirements
 
-- Python 3.10+
-- An OpenAI-compatible endpoint (llama.cpp, vLLM, OpenAI, Anthropic, …)
+- Python 3.10 or newer (developed and tested on 3.10).
+- An OpenAI-compatible endpoint (llama.cpp, vLLM, OpenAI, Anthropic, …).
 
-## Install
+## Quick start
 
 ```bash
+git clone <repository-url> && cd <repository-folder>
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env   # then edit
+cp .env.example .env        # then set at least MODEL_NAME (and API_BASE / API_KEY)
 ```
+
+Check the wiring before pointing it at a model — the unit suite is fully mocked:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -q   # 461 tests, no network
+.venv/bin/python cli/smoke_agent.py --offline       # offline wiring check
+```
+
+Then talk to the configured endpoint:
+
+```bash
+.venv/bin/python main.py --llm-prompt "What time is it?"
+.venv/bin/python cli/run_agent.py --goal "Create notes.txt containing hello, then read it back."
+```
+
+The first command is the chat demo. The second runs one agent goal against the shared workspace
+(`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, created on demand). Every
+`Settings` field is also a CLI flag, so `--help` on any entry point lists the options.
 
 ## Configuration
 
 All settings are read by `Settings` (`core/config.py`) from, in priority order:
 **`Settings(...)` keyword → environment variable → `.env` → field default**.
 Names are case-insensitive; every value can also be passed as a CLI flag (`--model-name ...`).
+`.env.example` is the canonical documented list; the tables below mirror it, grouped by purpose.
+
+### Connection, model and sampling
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -74,16 +116,41 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `DEFAULT_TEMPERATURE` | unset | Default sampling temperature |
 | `DEFAULT_MAX_TOKENS` | unset | Default completion cap |
 | `ENABLE_THINKING` | unset | `true`/`false` sends llama.cpp `enable_thinking`; unset sends nothing |
+
+### Image settings
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `IMAGE_MAX_SIDE` | `1568` | Longest side (px) an input image is scaled down to |
 | `IMAGE_JPEG_QUALITY` | `85` | JPEG quality for opaque images (alpha images stay PNG) |
 | `IMAGE_MAX_DOWNLOAD_BYTES` | `20971520` | Abort larger remote image downloads |
 | `IMAGE_DOWNLOAD_TIMEOUT` | `20` | Image download timeout (seconds) |
 | `IMAGE_USER_AGENT` | Chrome UA | User-Agent for image downloads (override if a CDN blocks it) |
+
+### Web tools
+
+A blank endpoint removes its tool from the agent, planner and sub-agent toolsets.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WEB_SEARCH_URL` | empty | SearXNG-compatible JSON search endpoint; empty removes the `web_search` tool |
+| `WEB_FETCH_URL` | empty | Crawler endpoint for `web_fetch`; empty removes that tool |
+| `WEB_TIMEOUT` | `30` | Request timeout (seconds) for both web tools |
+
+### Tool loop guards
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `MAX_AGENT_LOOP` | `200` | Hard stop after this many assistant/model turns in one agent run |
 | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft cap per assistant turn: extra calls in that turn are rejected. No run-wide cap |
 | `MAX_CONSECUTIVE_TOOL_ERRORS` | `3` | Soft: inject a reminder after N failures within one assistant turn (resets each turn) |
 | `MAX_IDENTICAL_TOOL_CALLS` | `4` | Soft: block identical calls repeated within one assistant turn (resets each turn) |
 | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after the same tool-call/result cycle repeats this many times in a row |
+
+### Run logging
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `LOG_LEVEL` | `INFO` | Console logging level (`DEBUG` shows diagnostics) |
 | `LOG_FILE_LEVEL` | `INFO` | File logging level; independent, so a quiet console keeps the run record |
 | `LOG_DIR` | `logs` | Directory for run logs, created on demand; empty disables file logging |
@@ -92,6 +159,13 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LOG_ROTATE_BACKUPS` | `5` | Rotated files kept next to the active one |
 | `LOG_FILE` | empty | Exact log file path overriding `LOG_DIR`/`LOG_FILE_PREFIX` |
 | `LOG_PAYLOADS` | `false` | Add full request/response/tool payloads at DEBUG (key redacted) |
+
+### Demo flags
+
+`main.py` selects one demo per run; these keys are ignored by the agent entry point.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `LLM_SHOW_THINKING` | `false` | Demo only: print the reasoning block |
 | `LLM_DEMO_TOOLS` | `false` | Demo only: run the tool-calling demo |
 | `LLM_DEMO_STREAM` | `false` | Demo only: run the streaming demo |
@@ -99,8 +173,16 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_PROMPT` | unset | Chat demo only: prompt override (also `--llm-prompt`) |
 | `LLM_SYSTEM_PROMPT` | unset | Chat demo only: system prompt override (also `--llm-system-prompt`) |
 | `LLM_IMAGES` | `[]` | Chat demo only: JSON list of image sources (also `--llm-images`) |
+
+### Agent entry point
+
+See [Run the agent](#run-the-agent) for the flags you will actually type.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `LLM_AGENT_GOAL` | unset | Agent entry point: inline goal to run (also `--goal`); mutually exclusive with `LLM_AGENT_GOAL_FILE` |
 | `LLM_AGENT_GOAL_FILE` | empty | Agent entry point: read the goal from a UTF-8 file instead (also `--goal-file`); mutually exclusive with `LLM_AGENT_GOAL` |
+| `LLM_AGENT_GOAL_FILE_MAX_BYTES` | `1048576` | Largest goal file accepted; the goal text becomes the first user message |
 | `LLM_AGENT_INSTRUCTIONS` | unset | Agent entry point: system instructions (empty = built-in task prompt) |
 | `LLM_AGENT_DIR` | `agent_dir` | Container for the shared workspace and per-task `tasks/<id>/` storage/runtime; relative to the process CWD |
 | `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared, persistent workspace the agent browses and writes; relative to `LLM_AGENT_DIR`, or absolute (also `--workspace`) |
@@ -110,6 +192,13 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_AGENT_TASK_ID` | empty | Agent entry point: task id to resume; only with `LLM_AGENT_RESUME` (`--task-id`) |
 | `LLM_AGENT_MAX_SECONDS` | unset | Agent entry point: wall-clock budget for the loop |
 | `LLM_AGENT_VERBOSE_LOOP` | `false` | Agent entry point: print one metrics line plus the assistant message per loop |
+
+### Planning settings
+
+Planner budgets are separate from the executor's, so a runaway planner cannot starve the run.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `LLM_AGENT_PLAN_MODE` | `off` | Planning phase: `off`, `only`, `auto` or `existing` |
 | `LLM_AGENT_PLAN_DIR` | `plans` | Directory under this task's `.task/` storage holding plan files |
 | `LLM_AGENT_PLAN_FILE` | empty | Exact plan path (`.task/`-relative); pins which plan `existing` loads |
@@ -118,6 +207,11 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_AGENT_PLANNER_MODEL` | empty → `MODEL_NAME` | Model used by the planner |
 | `LLM_AGENT_PLANNER_API_BASE` | empty → `API_BASE` | Base URL used by the planner |
 | `LLM_AGENT_PLANNER_API_KEY` | empty → `API_KEY` | Key used by the planner |
+
+### Context and tool-result settings
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `LLM_CONTEXT_TOKENS` | `131072` | Model context window used by preflight and compaction |
 | `LLM_CONTEXT_RESERVE_TOKENS` | `4096` | Room kept for the answer (clamped to half the window) |
 | `LLM_CONTEXT_COMPACT_RATIO` | `0.75` | Compact once the estimated prompt reaches this fraction |
@@ -130,6 +224,11 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 | `LLM_TOOL_RESULT_KEEP_LAST` | `6` | Recent tool results always kept (recency floor) |
 | `LLM_TOOL_RESULT_KEEP_BYTES` | `24000` | Byte budget for kept tool results (`0` disables elision) |
 | `LLM_TOOL_RESULT_DEDUPE` | `true` | Reuse the earlier result for a repeated read |
+
+### Working memory and evidence
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
 | `LLM_AGENT_EVIDENCE_DIR` | `evidence` | Persisted `web_fetch` payloads (readable as `.task/evidence/`) |
 | `LLM_AGENT_MEMORY_DIR` | `memory` | Findings store and its `working_memory.md` view (under the task runtime) |
 | `LLM_AGENT_JOURNAL_DIR` | `journal` | Append-only JSONL execution journal (under the task runtime; empty disables) |
@@ -146,8 +245,8 @@ Names are case-insensitive; every value can also be passed as a CLI flag (`--mod
 `complete()` accepts either a prompt string or a full message list:
 
 ```python
-from config import Settings
-from models.llm_client import LLMClient
+from core.config import Settings
+from client.llm_client import LLMClient
 
 client = LLMClient(Settings())
 
@@ -267,8 +366,8 @@ user message, with history committed across turns. It reuses the guarded tool lo
 `handlers` drives tools to completion; a turn without `handlers` is plain chat.
 
 ```python
-from config import Settings
-from models.llm_client import LLMClient
+from core.config import Settings
+from client.llm_client import LLMClient
 from agents import Agent, ChatSession
 
 client = LLMClient(Settings())
@@ -325,6 +424,10 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--model-name` | `MODEL_NAME` | `gpt-4` | Model for this run |
 | `--log-level` | `LOG_LEVEL` | `INFO` | Logging level |
 
+> The table lists the flags you are most likely to type. Every `Settings` field is also a
+> `--kebab-case` flag (`--web-timeout 10`, `--llm-agent-goal-file-max-bytes 2097152`); see
+> [Configuration](#configuration).
+
 Booleans take an explicit value (`--llm-agent-tools false`): `Settings` does not enable implicit
 `--no-*` flags. The one exception is `--resume`, which the entry point expands to a `true` value so
 it can be written bare; add `--task-id <id>` to resume a specific task. `--workspace <path>` sets
@@ -380,6 +483,13 @@ After a `read_file` call reports line numbers, `edit_file` can replace line 2 wi
 `start_line=2, end_line=2, content="new second line"`, insert before line 3 with
 `start_line=3, end_line=2`, or delete lines 2–4 with `start_line=2, end_line=4, content=""`.
 
+`read_file` opens any file type. Text is decoded as UTF-8; binary content is returned with
+replacement characters and flagged with `binary=true`, so a mis-typed path shows the content
+instead of failing. `write_file` never replaces an existing file unless `overwrite=true`: the tool
+error names the three ways forward (read it and use `edit_file`, pass `overwrite=true`, or pick a
+new path), and an accepted replacement is written atomically with the original file mode kept. The
+agent instructions also tell the model not to delete a file it did not create without reading it.
+
 Security rules enforced by every handler:
 
 - Absolute paths and `..` components are rejected, on both the shared workspace and `.task/` sides.
@@ -390,12 +500,15 @@ Security rules enforced by every handler:
 - Symlinks are allowed only when their resolved target stays inside the root. `delete_path` and
   `move_path` operate on the link itself, and `move_path` recreates it with an absolute in-root target.
 - The root cannot be deleted or moved. Recursive directory deletion requires `recursive=true`.
-- Reads are UTF-8 text only, capped at 512 KiB; writes are capped at 1 MiB and listing is capped at
-  500 entries. Use `start_line`/`max_lines` to page through text files.
+- Reads are capped at 512 KiB; writes at 1 MiB and listing at 500 entries. Use
+  `start_line`/`max_lines` to page through text files.
 - `edit_file` uses inclusive 1-based line numbers. Use `end_line = start_line - 1` to insert before
   a line, and an empty `content` to delete a range. Edits are written atomically and the original
   file mode is preserved.
-- `search_names` and `search_content` use case-insensitive literal matching. Recursive search skips
+- `search_names` and `search_content` match case-insensitively. `search_names` takes
+  `match="glob"` to match the entry name by shell pattern (`*.md`), and `search_content` takes an
+  `include` path glob (`*.md`, `docs/*.md`) that filters files *before* they are read and reports the
+  skipped count as `files_filtered`. Regex is deliberately not supported. Recursive search skips
   symlinked entries; content search also skips binary, NUL, invalid UTF-8, and oversized files.
   Searches are capped at 200 results, 500 files, and 8 MiB of content per call.
 
@@ -518,21 +631,6 @@ context prompt~1657 limit=127976 sys=197 tools=1429 msgs=13 tool_results=18
 context compacted messages=42->13 est=61240->9110 summary=yes
 ```
 
-#### Smoke test
-
-The unit suite mocks the provider, so it cannot tell you whether a real model drives tools through a
-session. Run the end-to-end smoke test against the endpoint configured in `.env`:
-
-```bash
-.venv/bin/python cli/smoke_agent.py             # offline abort check + two live turns
-.venv/bin/python cli/smoke_agent.py --offline   # offline only, no network
-```
-
-It sends two turns that force `get_weather` and `get_time`, then verifies the tool counts, that
-history persists across turns, and that the system message stays first. Exit code `0` means the
-wiring and the live behaviour both look sane. It is deliberately **not** part of `unittest` — the
-suite stays network-free. In VS Code, run the **Run agent smoke test** task.
-
 ## `LLMResult`
 
 | Field | Type | Notes |
@@ -643,6 +741,8 @@ client/                     # the only package that imports litellm
   tool_loop.py              # guarded tool loop, per-loop progress and accounting
   images.py                 # download / EXIF / resize / data-URL pipeline
 agents/                     # Agent + ChatSession: conversational persistence over complete()
+  agent.py                  # Agent: instructions, tools, handlers, model_kwargs
+  session.py                # ChatSession, RunResult, RunStatus: per-turn status and history
   tasks.py                  # task identity: shared workspace + per-task storage/runtime layout
   planner.py                # planning phase: plan naming, plan file I/O, executor addendum
   evidence.py               # persist web_fetch payloads into task storage (survives elision)
@@ -667,31 +767,13 @@ cli/
   eval_agent.py             # manual evaluation harness (real endpoint, not a unit test)
   smoke_agent.py            # end-to-end agent smoke test (real model)
 demo/                       # demo runners (chat, tools, stream, image) + rendering/prompts
-tests/test_config.py        # Settings ↔ .env.example parity, demo flags
-tests/test_logging_setup.py # dated path, rotation, file-handler wiring
-tests/test_run_log.py       # run header/footer banners
-tests/test_llm_client.py    # defaults, thinking, metrics, streaming, tool loop, image wiring
-tests/test_images.py        # download headers, resize, re-encode, error paths
-tests/test_render.py        # thinking block vs answer separation
-tests/test_demo.py          # chat demo override forwarding
-tests/test_agent.py         # ChatSession history, abort/failure paths
-tests/test_run_agent.py     # CLI wiring, end-of-run report, per-loop printing, plan modes
-tests/test_planner.py       # plan naming, confinement, planner agent, checklist status
-tests/test_text.py          # stringify / shorten / canonical JSON / slug
-tests/test_tools.py         # web + demo tool handlers
-tests/test_tools_files.py   # sandbox confinement and file-handler behavior
-tests/test_journal.py       # append-only execution journal
-tests/test_evidence.py      # evidence persistence and sandbox confinement
-tests/test_memory.py        # working-memory store and memory tool
-tests/test_investigate.py   # delegated investigation parsing + persistence
-tests/test_tasks.py         # shared workspace and per-task storage layout
-tests/test_router.py        # .task/ routing, listing isolation, cross-namespace move guard
+tests/                      # unittest suite, fully mocked; one file per module above
 ```
 
 ## Development
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 410 tests, no network
+.venv/bin/python -m unittest discover -s tests -v   # 461 tests, no network
 .venv/bin/python main.py                            # chat demo
 LLM_DEMO_STREAM=true .venv/bin/python main.py       # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py        # tool-calling demo
@@ -713,6 +795,24 @@ The chat demo accepts script arguments (the other demos ignore them):
 VS Code tasks are provided: **Run unit tests**, **Run agent (goal)**, **Run agent smoke test**,
 **Run demo (chat)**, **Run demo (stream)**, **Run demo (thinking visible)**.
 
+### Smoke test
+
+The unit suite mocks the provider, so it cannot tell you whether a real model drives tools through a
+session. Run the end-to-end smoke test against the endpoint configured in `.env`:
+
+```bash
+.venv/bin/python cli/smoke_agent.py             # offline abort check + two live turns
+.venv/bin/python cli/smoke_agent.py --offline   # offline only, no network
+```
+
+It sends two turns that force `get_weather` and `get_time`, then verifies the tool counts, that
+history persists across turns, and that the system message stays first. Exit code `0` means the
+wiring and the live behaviour both look sane. It is deliberately **not** part of `unittest` — the
+suite stays network-free.
+
+Code agents working in this repository should read `AGENTS.md` first: it carries the golden rules,
+the placement table for new code, the invariants to preserve and the testing conventions.
+
 ## Troubleshooting
 
 - **`LLM Provider NOT provided`** — `MODEL_NAME` needs a prefix: `openai/gemma4-e4b`.
@@ -726,6 +826,11 @@ VS Code tasks are provided: **Run unit tests**, **Run agent (goal)**, **Run agen
   Prefer env vars over ad-hoc flags.
 - **File tool path rejected** — file tools accept only paths relative to the task workspace; absolute
   paths, `..`, and symlinks that resolve outside the root are refused.
+- **`web_search` / `web_fetch` missing** — a blank endpoint withdraws the tool; set `WEB_SEARCH_URL`
+  and/or `WEB_FETCH_URL`. The log warns once at startup naming the missing key.
+- **`write_file` refuses an existing file** — intended: pass `overwrite=true` to replace it, use
+  `edit_file` for a targeted change, or choose another path.
+- **`goal file is too large`** — raise `LLM_AGENT_GOAL_FILE_MAX_BYTES` (default 1 MiB).
 - **`UnidentifiedImageError` / `LLMImageError`** — the source is not a decodable image (SVG is not
   supported by Pillow); convert it first.
 - **Image download returns 403** — the host blocks the default User-Agent; set `IMAGE_USER_AGENT`.

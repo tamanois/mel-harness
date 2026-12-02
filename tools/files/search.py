@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,19 @@ def search_names(
     query: str,
     path: str = ".",
     max_results: int = 50,
+    match: str = "substring",
 ) -> dict[str, Any]:
-    """Search file and directory names with a case-insensitive substring."""
+    """Search file and directory names, by substring or by shell-style glob.
+
+    ``glob`` matching is case-insensitive and applies to the entry name, so
+    ``*.md`` finds ``Notes.md`` at any depth. A glob aims the search at a known
+    file type, which is both cheaper and easier to state than a substring.
+    """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
+    mode = match.strip().lower() if isinstance(match, str) else ""
+    if mode not in {"substring", "glob"}:
+        raise ValueError("match must be 'substring' or 'glob'")
     sandbox.require_int(max_results, "max_results", 1)
     result_limit = min(max_results, MAX_SEARCH_RESULTS)
 
@@ -35,6 +45,7 @@ def search_names(
         raise NotADirectoryError(f"not a directory: {sandbox.relative(lexical)}")
 
     needle = query.casefold()
+    use_glob = mode == "glob"
     results: list[dict[str, Any]] = []
     entries_scanned = 0
     truncated = False
@@ -54,7 +65,9 @@ def search_names(
                 truncated = True
                 return
             entries_scanned += 1
-            if needle in child.name.casefold():
+            folded = child.name.casefold()
+            matched = fnmatch.fnmatchcase(folded, needle) if use_glob else needle in folded
+            if matched:
                 results.append(sandbox.entry(child))
                 if len(results) >= result_limit:
                     truncated = True
@@ -66,6 +79,7 @@ def search_names(
     return {
         "query": query,
         "path": sandbox.relative(lexical),
+        "match": mode,
         "results": results,
         "truncated": truncated,
         "entries_scanned": entries_scanned,
@@ -77,10 +91,20 @@ def search_content(
     query: str,
     path: str = ".",
     max_results: int = 20,
+    include: str = "",
 ) -> dict[str, Any]:
-    """Search inside UTF-8 text files with a case-insensitive substring."""
+    """Search inside text files with a case-insensitive substring.
+
+    ``include`` is an optional shell-style glob matched against each file's path
+    relative to the searched root, so ``*.md`` or ``docs/*.md`` limits the scan
+    before a file is read. Matching is case-insensitive and ``*`` also matches
+    ``/``, so ``*.md`` covers every depth.
+    """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
+    if not isinstance(include, str):
+        raise ValueError("include must be a string")
+    pattern = include.strip().casefold()
     sandbox.require_int(max_results, "max_results", 1)
     result_limit = min(max_results, MAX_SEARCH_RESULTS)
 
@@ -94,8 +118,12 @@ def search_content(
     results: list[dict[str, Any]] = []
     files_scanned = 0
     files_skipped = 0
+    files_filtered = 0
     bytes_scanned = 0
     truncated = False
+
+    def included(relative: str) -> bool:
+        return not pattern or fnmatch.fnmatchcase(relative.casefold(), pattern)
 
     def scan_file(display_path: Path, target: Path) -> bool:
         nonlocal files_scanned, files_skipped, bytes_scanned, truncated
@@ -157,7 +185,7 @@ def search_content(
         return True
 
     def walk(directory: Path) -> None:
-        nonlocal files_skipped, truncated
+        nonlocal files_filtered, files_skipped, truncated
         if truncated:
             return
         try:
@@ -174,13 +202,19 @@ def search_content(
             if child.is_dir():
                 walk(child)
             elif child.is_file():
+                if not included(child.relative_to(lexical).as_posix()):
+                    files_filtered += 1
+                    continue
                 if not scan_file(child, child):
                     return
             else:
                 files_skipped += 1
 
     if lexical.is_file():
-        scan_file(lexical, resolved)
+        if included(lexical.name):
+            scan_file(lexical, resolved)
+        else:
+            files_filtered += 1
     elif lexical.is_dir():
         walk(lexical)
     else:
@@ -189,8 +223,10 @@ def search_content(
     return {
         "query": query,
         "path": sandbox.relative(lexical),
+        "include": include.strip(),
         "results": results,
         "truncated": truncated,
         "files_scanned": files_scanned,
         "files_skipped": files_skipped,
+        "files_filtered": files_filtered,
     }

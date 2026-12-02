@@ -23,11 +23,7 @@ from core.text import slug
 from tools.files import FileTools, operations
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
 from tools.files.router import TASK_PREFIX, RoutedSandbox
-from tools.web import (
-    GET_TIME_TOOL, get_time,
-    WEB_FETCH_TOOL, web_fetch,
-    WEB_SEARCH_TOOL, web_search,
-)
+from tools.web import GET_TIME_TOOL, get_time, web_toolset
 
 LOGGER = logging.getLogger(__name__)
 
@@ -43,14 +39,7 @@ PLANNER_FILE_TOOLS: tuple[str, ...] = (
     "write_file",
 )
 
-WEB_TOOLS: list[dict[str, Any]] = [GET_TIME_TOOL, WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
-WEB_HANDLERS: dict[str, Callable[..., Any]] = {
-    "get_time": get_time,
-    "web_search": web_search,
-    "web_fetch": web_fetch,
-}
-
-#: Every tool name the planner session declares.
+#: Every tool name the planner session declares when both endpoints are configured.
 PLANNER_TOOL_NAMES: tuple[str, ...] = ("get_time", "web_search", "web_fetch", *PLANNER_FILE_TOOLS)
 
 PLANNER_INSTRUCTIONS = """\
@@ -76,6 +65,7 @@ What can go wrong, and how to detect it.
 How to prove the task is done.
 
 Write the complete plan to {plan_path} with write_file, using that exact path and no other.
+If that file already exists, pass overwrite=true; never delete a file to make room for it.
 Then reply with the same plan as your final message: Markdown only, nothing before or after it.
 
 Rules:
@@ -239,7 +229,7 @@ def capture_plan(sandbox: PathSandbox, plan_target: str, answer: str | None) -> 
     if not text:
         raise ValueError("the planner returned no plan text")
     LOGGER.warning("planner did not write %s; saving its final answer there instead", plan_target)
-    written = operations.write_file(sandbox, plan_target, text)
+    written = operations.write_file(sandbox, plan_target, text, overwrite=True)
     return Plan(path=str(written["path"]), text=text)
 
 
@@ -313,7 +303,7 @@ def prepare_state(sandbox: PathSandbox, plan: Plan) -> str:
         "This file is a record: never rewrite it with write_file.\n\n"
         f"{body}\n"
     )
-    operations.write_file(sandbox, target, content)
+    operations.write_file(sandbox, target, content, overwrite=True)
     LOGGER.info("plan state seeded path=%s items=%d", target, len(steps))
     return target
 
@@ -345,8 +335,15 @@ def build_planner(
     """Read-only planning agent; ``write_file`` exists so it can save the plan itself."""
     file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
     file_handlers = file_tools.handlers
-    handlers = {**WEB_HANDLERS, **{name: file_handlers[name] for name in PLANNER_FILE_TOOLS}}
-    tools = [*WEB_TOOLS, *_file_schemas(file_tools.tools)]
+    web_tools, web_handlers = web_toolset(
+        settings.web_search_url, settings.web_fetch_url, timeout=settings.web_timeout
+    )
+    handlers = {
+        "get_time": get_time,
+        **web_handlers,
+        **{name: file_handlers[name] for name in PLANNER_FILE_TOOLS},
+    }
+    tools = [GET_TIME_TOOL, *web_tools, *_file_schemas(file_tools.tools)]
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.llm_agent_plan_max_loop,

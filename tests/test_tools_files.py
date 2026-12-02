@@ -174,12 +174,43 @@ class FileToolsTests(unittest.TestCase):
             self.files.search_names("")
         with self.assertRaises(ValueError):
             self.files.search_names("x", max_results=0)
+        with self.assertRaises(ValueError):
+            self.files.search_names("*", match="regex")
         with self.assertRaises(FileNotFoundError):
             self.files.search_names("x", path="missing")
         with self.assertRaises(NotADirectoryError):
             self.files.search_names("x", path="file.txt")
         with self.assertRaises(ValueError):
             self.files.search_names("x", path="../outside")
+
+    def test_search_names_matches_a_glob_by_name(self) -> None:
+        self._write("a.md", "x")
+        self._write("docs/b.MD", "x")
+        self._write("c.txt", "x")
+
+        result = self.files.search_names("*.md", match="glob")
+
+        self.assertEqual(
+            [entry["path"] for entry in result["results"]], ["a.md", "docs/b.MD"]
+        )
+        self.assertEqual(result["match"], "glob")
+
+    def test_search_names_glob_matches_directories_too(self) -> None:
+        self._write("package/src/x.txt", "x")
+        self._write("other/y.txt", "x")
+
+        result = self.files.search_names("pack*", match="glob")
+
+        self.assertEqual([entry["path"] for entry in result["results"]], ["package"])
+
+    def test_search_names_substring_mode_is_still_the_default(self) -> None:
+        self._write("a.md", "x")
+        self._write("b.txt", "x")
+
+        result = self.files.search_names("*.md")
+
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["match"], "substring")
 
     def test_search_content_finds_lines_case_insensitively(self) -> None:
         self._write("notes.txt", "Alpha\nbeta ALPHA\nnothing\n")
@@ -233,10 +264,44 @@ class FileToolsTests(unittest.TestCase):
             self.files.search_content("")
         with self.assertRaises(ValueError):
             self.files.search_content("x", max_results=0)
+        with self.assertRaises(ValueError):
+            self.files.search_content("x", include=None)  # type: ignore[arg-type]
         with self.assertRaises(FileNotFoundError):
             self.files.search_content("x", path="missing")
         with self.assertRaises(ValueError):
             self.files.search_content("x", path="../outside")
+
+    def test_search_content_limits_the_scan_with_an_include_glob(self) -> None:
+        self._write("notes.md", "needle\n")
+        self._write("notes.txt", "needle\n")
+        self._write("deep/docs/page.md", "needle\n")
+
+        result = self.files.search_content("needle", include="*.md")
+
+        self.assertEqual(
+            sorted(match["path"] for match in result["results"]),
+            ["deep/docs/page.md", "notes.md"],
+        )
+        self.assertEqual(result["files_filtered"], 1)
+        self.assertEqual(result["files_scanned"], 2)
+
+    def test_search_content_include_can_target_a_subdirectory(self) -> None:
+        self._write("docs/a.md", "needle\n")
+        self._write("other/b.md", "needle\n")
+
+        result = self.files.search_content("needle", include="docs/*.md")
+
+        self.assertEqual([match["path"] for match in result["results"]], ["docs/a.md"])
+
+    def test_search_content_include_filters_a_single_file_path(self) -> None:
+        self._write("notes.txt", "needle\n")
+
+        matched = self.files.search_content("needle", path="notes.txt", include="*.txt")
+        skipped = self.files.search_content("needle", path="notes.txt", include="*.md")
+
+        self.assertEqual(len(matched["results"]), 1)
+        self.assertEqual(skipped["results"], [])
+        self.assertEqual(skipped["files_filtered"], 1)
 
     def test_read_file_returns_line_window(self) -> None:
         self._write("notes.txt", "one\ntwo\nthree\n")
@@ -246,6 +311,33 @@ class FileToolsTests(unittest.TestCase):
         self.assertEqual(result["end_line"], 2)
         self.assertEqual(result["total_lines"], 3)
         self.assertTrue(result["truncated"])
+        self.assertFalse(result["binary"])
+
+    def test_read_file_decodes_binary_content_with_replacement_characters(self) -> None:
+        payload = b"\x89PNG\r\n\x1a\n\x00\x00\xff\xfe"
+        (self.files.root / "image.png").write_bytes(payload)
+
+        result = self.files.read_file("image.png")
+
+        self.assertTrue(result["binary"])
+        self.assertEqual(result["size_bytes"], len(payload))
+        self.assertIn("\ufffd", result["content"])
+
+    def test_read_file_flags_nul_bytes_in_valid_utf8(self) -> None:
+        (self.files.root / "blob.bin").write_bytes(b"abc\x00def")
+
+        result = self.files.read_file("blob.bin")
+
+        self.assertTrue(result["binary"])
+        self.assertEqual(result["content"], "abc\x00def")
+
+    def test_read_file_only_flags_real_binary_content(self) -> None:
+        self._write("utf8.txt", "caf\u00e9 \u2713\n")
+
+        result = self.files.read_file("utf8.txt")
+
+        self.assertFalse(result["binary"])
+        self.assertEqual(result["content"], "caf\u00e9 \u2713")
 
     def test_read_file_out_of_range_start(self) -> None:
         self._write("notes.txt", "one\ntwo\n")
@@ -253,14 +345,6 @@ class FileToolsTests(unittest.TestCase):
         self.assertEqual(result["content"], "")
         self.assertEqual(result["end_line"], 9)
         self.assertFalse(result["truncated"])
-
-    def test_read_file_rejects_binary_and_nul(self) -> None:
-        (self.files.root / "invalid.bin").write_bytes(b"\xff\xfe")
-        (self.files.root / "nul.bin").write_bytes(b"a\x00b")
-        with self.assertRaises(ValueError):
-            self.files.read_file("invalid.bin")
-        with self.assertRaises(ValueError):
-            self.files.read_file("nul.bin")
 
     def test_read_file_rejects_oversize_file(self) -> None:
         self._write("large.txt", "abcd")
@@ -290,13 +374,48 @@ class FileToolsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.files.write_file("pipe", "x")
 
-    def test_write_file_creates_and_overwrites(self) -> None:
-        first = self.files.write_file("notes.txt", "hello")
-        self.assertTrue(first["created"])
-        self.assertEqual(first["bytes_written"], 5)
-        second = self.files.write_file("notes.txt", "bye")
-        self.assertFalse(second["created"])
+    def test_write_file_creates_a_missing_file(self) -> None:
+        result = self.files.write_file("notes.txt", "hello")
+        self.assertTrue(result["created"])
+        self.assertFalse(result["overwritten"])
+        self.assertEqual(result["bytes_written"], 5)
+
+    def test_write_file_refuses_to_replace_without_overwrite(self) -> None:
+        self.files.write_file("notes.txt", "hello")
+
+        with self.assertRaises(ValueError) as raised:
+            self.files.write_file("notes.txt", "bye")
+
+        message = str(raised.exception)
+        self.assertIn("notes.txt", message)
+        self.assertIn("overwrite=true", message)
+        self.assertIn("edit_file", message)
+        self.assertIn("different path", message)
+        # The refused write leaves the original file intact.
+        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "hello")
+
+    def test_write_file_replaces_when_overwrite_is_true(self) -> None:
+        self.files.write_file("notes.txt", "hello")
+
+        result = self.files.write_file("notes.txt", "bye", overwrite=True)
+
+        self.assertFalse(result["created"])
+        self.assertTrue(result["overwritten"])
         self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "bye")
+
+    def test_overwrite_preserves_the_file_mode(self) -> None:
+        target = self._write("notes.txt", "hello")
+        os.chmod(target, 0o640)
+
+        self.files.write_file("notes.txt", "bye", overwrite=True)
+
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+    def test_write_file_requires_boolean_flags(self) -> None:
+        self.files.write_file("notes.txt", "hello")
+
+        with self.assertRaises(ValueError):
+            self.files.write_file("notes.txt", "x", overwrite="yes")  # type: ignore[arg-type]
 
     def test_write_file_appends_and_creates_parents(self) -> None:
         self.files.write_file("a/b/notes.txt", "one")
@@ -324,9 +443,18 @@ class FileToolsTests(unittest.TestCase):
     def test_write_file_follows_safe_symlink(self) -> None:
         target = self._write("target.txt", "old")
         self._link("target.txt", "link.txt")
-        self.files.write_file("link.txt", "new")
+        self.files.write_file("link.txt", "new", overwrite=True)
         self.assertEqual(target.read_text(encoding="utf-8"), "new")
         self.assertTrue((self.files.root / "link.txt").is_symlink())
+
+    def test_write_file_refuses_to_replace_through_a_symlink(self) -> None:
+        self._write("target.txt", "old")
+        self._link("target.txt", "link.txt")
+
+        with self.assertRaises(ValueError):
+            self.files.write_file("link.txt", "new")
+
+        self.assertEqual((self.files.root / "target.txt").read_text(encoding="utf-8"), "old")
 
     def test_edit_file_replaces_one_line(self) -> None:
         self._write("notes.txt", "one\ntwo\nthree\n")

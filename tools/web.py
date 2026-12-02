@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 import requests
@@ -46,12 +47,30 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 }
 
 
-def web_search(query: str, num_results: int = 9) -> dict[str, Any]:
+def _endpoint(url: str | None, env_key: str, tool: str) -> str:
+    """The configured endpoint, or a message naming the setting that is missing.
+
+    The endpoint is injected by the wiring rather than read from ``Settings`` here,
+    so this module stays independent of the configuration layer.
+    """
+    endpoint = (url or "").strip()
+    if not endpoint:
+        raise ValueError(f"{tool} is not configured: set {env_key} to its endpoint URL")
+    return endpoint
+
+
+def web_search(
+    query: str,
+    num_results: int = 9,
+    *,
+    _url: str | None = None,
+    _timeout: float | None = None,
+) -> dict[str, Any]:
     """Perform a web search and return the top results."""
-    web_api_url = "http://10.0.0.78:8080/search"
+    endpoint = _endpoint(_url, "WEB_SEARCH_URL", "web_search")
     # SearXNG serves HTML unless format=json is requested explicitly.
     params = {"q": query, "format": "json"}
-    response = requests.get(web_api_url, params=params)
+    response = requests.get(endpoint, params=params, timeout=_timeout)
     response.raise_for_status()
 
     # SearXNG returns {"query": ..., "results": [...]}, not a bare list.
@@ -113,19 +132,22 @@ def web_fetch(
     max_characters: int = 20000,
     output_format: str = "markdown",
     *,
+    _url: str | None = None,
     _sink: Callable[[str, str], str] | None = None,
     _preview_chars: int = 2000,
+    _timeout: float | None = None,
 ) -> dict[str, Any]:
     """Fetch the content of a web page.
 
     When ``_sink`` is bound by the agent wiring, the full payload is persisted
     through it and only a bounded preview is returned, so a page survives context
-    elision and compaction. The sink is not part of the tool schema: the model
-    only supplies the declared arguments.
+    elision and compaction. ``_url`` and ``_timeout`` come from the configuration;
+    the sink and endpoint are not part of the tool schema, so the model only
+    supplies the declared arguments.
     """
-    crawler_api_url = "http://10.0.0.78:8000/fetch"
+    endpoint = _endpoint(_url, "WEB_FETCH_URL", "web_fetch")
     response = requests.get(
-        crawler_api_url,
+        endpoint,
         params={
             "url": url,
             "include_images": include_images,
@@ -133,6 +155,7 @@ def web_fetch(
             "max_chars": max_characters,
             "output_type": output_format,
         },
+        timeout=_timeout,
     )
     response.raise_for_status()
     payload = response.json()
@@ -166,3 +189,31 @@ def _payload_text(payload: Any) -> str:
             if isinstance(value, str):
                 return value
     return stringify(payload)
+
+
+def web_toolset(
+    search_url: str,
+    fetch_url: str,
+    *,
+    timeout: float | None = None,
+    sink: Callable[[str, str], str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
+    """The web schemas and handlers usable with these endpoints.
+
+    A blank URL drops that tool from the set instead of offering one that can only
+    fail: the model cannot tell an unconfigured tool from a broken one, but it can
+    tell that a tool is absent. ``get_time`` is not included; it needs no endpoint.
+    """
+    tools: list[dict[str, Any]] = []
+    handlers: dict[str, Callable[..., Any]] = {}
+    if search_url.strip():
+        tools.append(WEB_SEARCH_TOOL)
+        handlers["web_search"] = partial(
+            web_search, _url=search_url.strip(), _timeout=timeout
+        )
+    if fetch_url.strip():
+        tools.append(WEB_FETCH_TOOL)
+        handlers["web_fetch"] = partial(
+            web_fetch, _url=fetch_url.strip(), _timeout=timeout, _sink=sink
+        )
+    return tools, handlers

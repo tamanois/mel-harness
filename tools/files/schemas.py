@@ -32,11 +32,19 @@ SEARCH_NAMES_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "search_names",
-        "description": "Search file and directory names inside the agent workspace using a case-insensitive literal substring.",
+        "description": "Search file and directory names inside the agent workspace. Use match='glob' with a shell-style pattern such as '*.md' to target a file type, or the default substring for a loose lookup.",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Case-insensitive name substring."},
+                "query": {
+                    "type": "string",
+                    "description": "Case-insensitive name substring, or a shell-style pattern when match='glob'.",
+                },
+                "match": {
+                    "type": "string",
+                    "description": "How to compare names: 'substring' or 'glob'.",
+                    "default": "substring",
+                },
                 "path": {
                     "type": "string",
                     "description": "Directory to start from, relative to the workspace root.",
@@ -57,7 +65,7 @@ SEARCH_CONTENT_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "search_content",
-        "description": "Search inside UTF-8 text files under a workspace path using a case-insensitive literal substring. Returns file, line number and snippet.",
+        "description": "Search inside text files under a workspace path using a case-insensitive literal substring. Returns file, line number and snippet.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -66,6 +74,11 @@ SEARCH_CONTENT_TOOL: dict[str, Any] = {
                     "type": "string",
                     "description": "File or directory to search, relative to the workspace root.",
                     "default": ".",
+                },
+                "include": {
+                    "type": "string",
+                    "description": "Only search files whose relative path matches this shell-style pattern, e.g. '*.md' or 'docs/*.md'. Empty searches every file.",
+                    "default": "",
                 },
                 "max_results": {
                     "type": "integer",
@@ -82,7 +95,7 @@ READ_FILE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "read_file",
-        "description": "Read a UTF-8 text file inside the agent workspace. Returns a bounded line window.",
+        "description": "Read a bounded line window from a file inside the agent workspace. Any file type can be read; text is decoded as UTF-8 and binary content is returned with replacement characters and flagged with binary=true.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -107,7 +120,7 @@ WRITE_FILE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "write_file",
-        "description": "Create or overwrite a UTF-8 text file inside the agent workspace. Parent directories are created automatically.",
+        "description": "Create a new UTF-8 text file inside the agent workspace; parent directories are created automatically. An existing file is never replaced unless overwrite=true: use edit_file for a targeted change instead.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -115,7 +128,12 @@ WRITE_FILE_TOOL: dict[str, Any] = {
                 "content": {"type": "string", "description": "Text to write."},
                 "append": {
                     "type": "boolean",
-                    "description": "Append instead of overwriting.",
+                    "description": "Append instead of creating the file.",
+                    "default": False,
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Replace the file when it already exists. Only set this when replacing the whole file is intended.",
                     "default": False,
                 },
             },

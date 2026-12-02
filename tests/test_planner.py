@@ -183,6 +183,17 @@ class CapturePlanTests(unittest.TestCase):
 
         self.assertEqual(plan.text, "# Plan")
 
+    def test_fallback_replaces_an_empty_plan_file(self) -> None:
+        target = self.sandbox.root / "plans" / "p.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("", encoding="utf-8")
+
+        with self.assertLogs("agents.planner", level="WARNING"):
+            plan = planner.capture_plan(self.sandbox, "plans/p.md", "## Goal\n\nship it")
+
+        self.assertEqual(plan.text, "## Goal\n\nship it")
+        self.assertEqual(target.read_text(encoding="utf-8"), "## Goal\n\nship it")
+
     def test_empty_answer_is_an_error(self) -> None:
         with self.assertRaises(ValueError):
             planner.capture_plan(self.sandbox, "plans/p.md", "   ")
@@ -201,7 +212,12 @@ class PlannerAgentTests(unittest.TestCase):
 
     def test_toolset_is_read_only_plus_write_file(self) -> None:
         agent = planner.build_planner(
-            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                web_search_url="http://s/search",
+                web_fetch_url="http://f/fetch",
+            ),
+            plan_target="plans/p.md",
         )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
@@ -210,6 +226,16 @@ class PlannerAgentTests(unittest.TestCase):
         # Nothing destructive reaches the planner.
         for forbidden in ("edit_file", "delete_path", "move_path", "create_directory"):
             self.assertNotIn(forbidden, agent.handlers or {})
+
+    def test_web_tools_are_omitted_without_endpoints(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("web_search", names)
+        self.assertNotIn("web_fetch", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
 
     def test_instructions_name_the_exact_plan_file(self) -> None:
         agent = planner.build_planner(

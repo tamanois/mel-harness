@@ -116,6 +116,45 @@ class DemoFlagTests(unittest.TestCase):
 
         self.assertEqual(settings.llm_agent_goal_file, "brief.md")
 
+    def test_goal_file_limit_defaults_to_one_mebibyte(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_goal_file_max_bytes, 1024 * 1024)
+
+    def test_goal_file_limit_must_be_positive(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError):
+                Settings(
+                    _cli_parse_args=[],
+                    _env_file=None,
+                    api_key="none",
+                    llm_agent_goal_file_max_bytes=0,
+                )
+
+    def test_web_settings_default_to_unset_endpoints(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.web_search_url, "")
+        self.assertEqual(settings.web_fetch_url, "")
+        self.assertEqual(settings.web_timeout, 30.0)
+
+    def test_web_settings_parse_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "API_KEY=none\nWEB_SEARCH_URL=http://s/search\n"
+                "WEB_FETCH_URL=http://f/fetch\nWEB_TIMEOUT=7\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.web_search_url, "http://s/search")
+        self.assertEqual(settings.web_fetch_url, "http://f/fetch")
+        self.assertEqual(settings.web_timeout, 7.0)
+
     def test_resume_defaults_to_a_new_task(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")

@@ -74,7 +74,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
 | `agents/tasks.py` | Task identity: shared workspace + per-task `storage/` + `runtime/`, id resolution, `bind_workspace` |
-| `tools/web.py` | `get_time`, `web_search`, `web_fetch` schemas + handlers |
+| `tools/web.py` | `get_time`, `web_search`, `web_fetch` schemas + handlers; `web_toolset` drops a tool whose endpoint is unset |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`) |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
@@ -133,8 +133,14 @@ for ordinary paths, and `LLM_AGENT_DIR/tasks/<id>/storage` for the reserved `.ta
 `.task/runtime`, journal and checkpoints are unreachable because they live in a sibling directory.
 Absolute paths and `..` are rejected; symlinks are allowed only when they resolve inside the selected
 root. Neither root can be deleted or moved, recursive directory deletion is explicit, reads are
-UTF-8-only and capped at 512 KiB, writes at 1 MiB, and listings at 500 entries. `search_names` and
-`search_content` use case-insensitive literal matching; recursive search skips symlinked entries,
+capped at 512 KiB, writes at 1 MiB, and listings at 500 entries. `read_file` opens any file type:
+text is decoded as UTF-8, and invalid bytes or NUL content are returned with replacement characters
+together with `binary=true`. `write_file` never replaces an existing file unless `overwrite=true`
+(in that case it writes atomically through `atomic_write_bytes` and keeps the mode); a missing file
+is created exclusively. `search_names` matches case-insensitively by substring or, with
+`match="glob"`, by shell-style name pattern; `search_content` keeps substring content matching and
+accepts an `include` path glob that filters files before they are read (reported as
+`files_filtered`). Recursive search skips symlinked entries,
 content search skips binary/oversized files, and searches cap at 200 results, 500 files and 8 MiB per
 call. Listing and searching default to the shared workspace, so task evidence never pollutes an
 ordinary search. `edit_file` uses inclusive 1-based line ranges, writes atomically via a
@@ -144,6 +150,13 @@ indentation, line endings and file mode, and writes atomically the same way; it 
 executor that is following a plan. Moves use `os.rename` so cross-filesystem copies cannot follow
 symlinks; symlink moves are recreated with absolute in-root targets, and `move_path` refuses to move
 an entry between the shared workspace and `.task/`.
+
+**Web endpoints** — `web_search` and `web_fetch` receive their URL and timeout as keyword arguments
+(`_url`, `_timeout`) bound by the wiring; `tools/web.py` never imports `Settings`. `web_toolset()`
+builds the pair from `web_search_url`/`web_fetch_url` and drops a tool whose URL is blank, so an
+unconfigured endpoint never reaches the model as an always-failing tool. Every caller (agent,
+planner, sub-agent) goes through it, and `cli/run_agent.py` logs one warning naming the missing
+setting. Both requests now carry `web_timeout`.
 
 **Logging contract** — levels are deliberate: `ERROR` only when the caller receives an exception;
 `WARNING` for recovered or deliberately aborted paths (tool errors fed back to the model, soft
