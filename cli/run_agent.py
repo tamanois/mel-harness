@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
+from agents import reviewer as reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.journal import Journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
@@ -37,9 +38,10 @@ from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa:
 from client.llm_client import LLMClient  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
 from core import run_log  # noqa: E402
-from core.config import Settings, planner_settings  # noqa: E402
+from core.config import Settings, planner_settings, reviewer_settings  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
+from tools.execution import exec_toolset  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import CHECKLIST_TOOL, checklist_status, tick_checklist_item  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
@@ -65,6 +67,9 @@ DEFAULT_INSTRUCTIONS = (
     "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
     "write_file never replaces an existing file: read it and use edit_file for a targeted change, or pass overwrite=true when replacing the whole file is intended. "
     "Never delete a file you did not create unless you have read it and are sure it is obsolete. "
+    "When exec_command is available, use it only when a shell command is genuinely needed, and always state a short purpose. "
+    "A rejected command is a decision, not an error: respect it and do not retry it or try to "
+    "accomplish the same effect another way. "
     "Record durable findings, decisions and open questions with the memory tool as you learn them, "
     "and read the working memory back when you need context you may have lost. "
     "Finish with a concise report of the result."
@@ -79,6 +84,41 @@ HANDLERS: dict[str, Any] = {"get_time": get_time}
 
 def _tool_name(schema: dict[str, Any]) -> str:
     return str((schema.get("function") or {}).get("name"))
+
+
+def _warn_exec_mode(settings: Settings) -> None:
+    """Tell the operator how exec commands will be authorized before the run starts."""
+    mode = settings.llm_agent_exec_mode
+    if mode == "disabled" or not settings.llm_agent_tools:
+        return
+    if mode == "dangerous":
+        message = (
+            "exec mode='dangerous': commands run without approval, with this process's permissions"
+        )
+        LOGGER.warning(message)
+        print(f"warning: {message}", file=sys.stderr)
+        return
+    LOGGER.info(
+        "exec mode=%s timeout=%ss approval=%ss",
+        mode,
+        settings.llm_agent_exec_timeout,
+        settings.llm_agent_exec_approval_timeout,
+    )
+
+
+def _reviewer(
+    settings: Settings, goal: str
+) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
+    """A reviewer callable backed by the security-reviewer Agent and its own client."""
+    client = LLMClient(
+        reviewer_settings(settings),
+        logger=logging.getLogger("agent.reviewer"),
+    )
+
+    def run(request: dict[str, Any]) -> dict[str, Any] | None:
+        return reviewer_agent.review(client, goal, request)
+
+    return run
 
 
 def _warn_web_tools(settings: Settings) -> None:
@@ -165,6 +205,7 @@ def build_agent(
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
     task_root: str | Path | None = None,
+    goal: str = "",
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings` and the enabled tool schemas.
 
@@ -194,6 +235,23 @@ def build_agent(
         requested = [tool for tool in tools if _tool_name(tool) not in _WEB_TOOL_NAMES]
         all_tools = [*requested, *web_tools, *file_tools.tools]
         handlers = {**HANDLERS, **web_handlers, **file_tools.handlers}
+        # Commands run at the shared workspace root; cwd is confined to it, but the
+        # subprocess still keeps the host user's filesystem permissions.
+        if settings.llm_agent_exec_mode != "disabled":
+            exec_tools, exec_handlers = exec_toolset(
+                settings.llm_agent_exec_mode,
+                sandbox=PathSandbox(file_tools.root),
+                default_timeout=settings.llm_agent_exec_timeout,
+                approval_timeout=settings.llm_agent_exec_approval_timeout,
+                max_output_chars=settings.llm_agent_exec_max_output_chars,
+                reviewer=(
+                    _reviewer(settings, goal)
+                    if settings.llm_agent_exec_mode == "review"
+                    else None
+                ),
+            )
+            all_tools.extend(exec_tools)
+            handlers.update(exec_handlers)
         if memory_store is not None:
             all_tools.append(MEMORY_TOOL)
             handlers["memory"] = partial(memory, memory_store)
@@ -240,6 +298,7 @@ def build_session(
     memory_store: MemoryStore | None = None,
     on_compaction: Callable[[str], None] | None = None,
     task_root: str | Path | None = None,
+    goal: str = "",
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -254,6 +313,7 @@ def build_session(
             context_notes=context_notes,
             memory_store=memory_store,
             task_root=task_root,
+            goal=goal,
         ),
         on_loop=_print_loop if show_loop else None,
         journal=journal,
@@ -365,6 +425,7 @@ def _run_fields(
         "model": model or settings.model_name,
         "api_base": api_base or settings.api_base or settings.llm_host,
         "tools": settings.llm_agent_tools,
+        "exec_mode": settings.llm_agent_exec_mode,
         "max_agent_loop": settings.max_agent_loop,
         "max_tool_calls_per_loop": settings.max_tool_calls_per_loop,
     }
@@ -632,6 +693,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
                 on_compaction=compaction,
                 context_notes=tuple(notes),
                 task_root=layout.storage,
+                goal=goal,
             ),
             goal,
             label="goal",
@@ -680,6 +742,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
             memory_store=memory_store,
             on_compaction=compaction,
             task_root=layout.storage,
+            goal=goal,
         ),
         goal,
         label="goal",
@@ -767,6 +830,7 @@ def main() -> int:
     configure_logging(settings)
     fields = _run_fields(settings)
     _warn_web_tools(settings)
+    _warn_exec_mode(settings)
     if settings.llm_agent_goal_file.strip():
         LOGGER.info("goal file %s", settings.llm_agent_goal_file.strip())
 
@@ -810,6 +874,7 @@ def main() -> int:
                 memory_store=memory_store,
                 on_compaction=memory_store.record_checkpoint if memory_store else None,
                 task_root=layout.storage,
+                goal=goal,
             ),
             fields=fields,
             initial=goal_text,

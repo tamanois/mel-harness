@@ -15,7 +15,7 @@ from unittest import mock
 
 from pydantic import SecretStr, ValidationError
 
-from core.config import Settings, planner_settings
+from core.config import Settings, planner_settings, reviewer_settings
 
 EXAMPLE = Path(__file__).resolve().parent.parent / ".env.example"
 
@@ -235,6 +235,7 @@ class PlanningSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_planner_model, "")
         self.assertEqual(settings.llm_agent_planner_api_base, "")
         self.assertEqual(settings.llm_agent_planner_api_key.get_secret_value(), "")
+        self.assertIsNone(settings.llm_agent_planner_thinking)
 
     def test_plan_mode_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -298,6 +299,151 @@ class PlanningSettingsTests(unittest.TestCase):
         planner_config = planner_settings(settings)
 
         self.assertEqual(planner_config.api_key.get_secret_value(), "base-key")
+
+    def test_planner_context_override_is_layered(self) -> None:
+        settings = self._settings(llm_agent_planner_context_tokens=32_000)
+
+        planner_config = planner_settings(settings)
+
+        self.assertEqual(planner_config.llm_context_tokens, 32_000)
+
+    def test_planner_context_zero_keeps_the_base_window(self) -> None:
+        settings = self._settings(llm_context_tokens=65_536)
+
+        planner_config = planner_settings(settings)
+
+        self.assertEqual(planner_config.llm_context_tokens, 65_536)
+
+    def test_planner_thinking_override_is_layered(self) -> None:
+        settings = self._settings(enable_thinking=True, llm_agent_planner_thinking=False)
+
+        planner_config = planner_settings(settings)
+
+        self.assertFalse(planner_config.enable_thinking)
+
+    def test_planner_thinking_unset_falls_back_to_the_executor(self) -> None:
+        settings = self._settings(enable_thinking=True)
+
+        planner_config = planner_settings(settings)
+
+        self.assertTrue(planner_config.enable_thinking)
+
+
+class ReviewerSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_reviewer_overrides_default_to_empty(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_reviewer_model, "")
+        self.assertEqual(settings.llm_agent_reviewer_api_base, "")
+        self.assertEqual(settings.llm_agent_reviewer_api_key.get_secret_value(), "")
+        self.assertEqual(settings.llm_agent_reviewer_context_tokens, 0)
+        self.assertIsNone(settings.llm_agent_reviewer_thinking)
+
+    def test_reviewer_settings_fall_back_to_the_base_config(self) -> None:
+        settings = self._settings(
+            api_base="http://base/v1",
+            api_key=SecretStr("base-key"),
+            llm_context_tokens=65_536,
+        )
+
+        config = reviewer_settings(settings)
+
+        self.assertEqual(config.model_name, "test-model")
+        self.assertEqual(config.api_base, "http://base/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+        self.assertEqual(config.llm_context_tokens, 65_536)
+
+    def test_reviewer_settings_apply_every_override(self) -> None:
+        settings = self._settings(
+            llm_agent_reviewer_model="openai/reviewer",
+            llm_agent_reviewer_api_base="http://reviewer/v1",
+            llm_agent_reviewer_api_key="reviewer-key",
+            llm_agent_reviewer_context_tokens=16_000,
+        )
+
+        config = reviewer_settings(settings)
+
+        self.assertEqual(config.model_name, "openai/reviewer")
+        self.assertEqual(config.api_base, "http://reviewer/v1")
+        self.assertIsInstance(config.api_key, SecretStr)
+        self.assertEqual(config.api_key.get_secret_value(), "reviewer-key")
+        self.assertEqual(config.llm_context_tokens, 16_000)
+
+    def test_reviewer_blank_overrides_keep_the_base_key(self) -> None:
+        settings = self._settings(
+            api_key=SecretStr("base-key"),
+            llm_agent_reviewer_api_key="   ",
+        )
+
+        config = reviewer_settings(settings)
+
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+
+    def test_reviewer_thinking_override_is_layered(self) -> None:
+        settings = self._settings(enable_thinking=True, llm_agent_reviewer_thinking=False)
+
+        config = reviewer_settings(settings)
+
+        self.assertFalse(config.enable_thinking)
+
+    def test_reviewer_thinking_unset_falls_back_to_the_executor(self) -> None:
+        settings = self._settings(enable_thinking=False)
+
+        config = reviewer_settings(settings)
+
+        self.assertFalse(config.enable_thinking)
+
+    def test_reviewer_overrides_do_not_mutate_the_base_settings(self) -> None:
+        settings = self._settings(
+            llm_agent_reviewer_model="openai/reviewer",
+            llm_agent_reviewer_context_tokens=8_000,
+        )
+
+        reviewer_settings(settings)
+
+        self.assertEqual(settings.model_name, "test-model")
+        self.assertEqual(settings.llm_context_tokens, 131_072)
+
+
+class ExecSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_exec_defaults_to_manual_approval(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_exec_mode, "manual")
+        self.assertEqual(settings.llm_agent_exec_timeout, 60)
+        self.assertEqual(settings.llm_agent_exec_approval_timeout, 300)
+        self.assertEqual(settings.llm_agent_exec_max_output_chars, 8_000)
+
+    def test_exec_mode_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-exec-mode", "review"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertEqual(settings.llm_agent_exec_mode, "review")
+
+    def test_unknown_exec_mode_is_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError):
+                Settings(
+                    _cli_parse_args=["--llm-agent-exec-mode", "sometimes"],
+                    _env_file=None,
+                    api_key="none",
+                )
 
 
 class ContextSettingsTests(unittest.TestCase):

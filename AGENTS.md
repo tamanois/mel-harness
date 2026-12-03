@@ -70,6 +70,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
 | `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
+| `agents/reviewer.py` | Security-review Agent (instructions only, no tools) and verdict parsing; one fresh turn per proposed command |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
@@ -79,6 +80,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py`, `service.py` (`FileTools`) |
+| `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
@@ -94,6 +96,8 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | Adding… | Goes in |
 | --- | --- |
 | A tool the model can call | `tools/` (`web.py` for network/clock, `tools/files/` for workspace I/O; schema in `schemas.py`, handler next to it) |
+| Command execution (policy, subprocess bounds) | `tools/execution/`; the reviewer Agent lives in `agents/reviewer.py` and the exec wiring stays in `cli/run_agent.py` |
+| A sub-agent (planner, reviewer, investigator) | `agents/` for the `Agent` definition and instructions; the model-facing tool and runtime wiring stay in `tools/` and `cli/` |
 | Provider behaviour (kwargs, normalization, a new client method) | `client/llm_client.py`; guard policy goes in `client/tool_loop.py` |
 | A setting | a field in `core/config.py` **and** a documented key in `.env.example` |
 | A CLI entry point | `cli/`, with `sys.path` bootstrapping like the existing scripts |
@@ -150,6 +154,23 @@ indentation, line endings and file mode, and writes atomically the same way; it 
 executor that is following a plan. Moves use `os.rename` so cross-filesystem copies cannot follow
 symlinks; symlink moves are recreated with absolute in-root targets, and `move_path` refuses to move
 an entry between the shared workspace and `.task/`.
+
+**Command execution** (`LLM_AGENT_EXEC_MODE`, implemented in `tools/execution/`, wired by
+`cli/run_agent.py`) — `disabled` omits the tool; `manual` asks the user for every command; `review`
+runs the `agents/reviewer.py` Agent (instructions only, no tools, no history) that auto-approves SAFE, asks for MEDIUM
+and rejects RISKY; `dangerous` skips approval and logs a startup warning. The handler validates
+`command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
+still keeps host permissions, so this is authorization, not isolation. Approval is synchronous on
+stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s), and a non-TTY stdin
+fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
+with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
+A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
+The reviewer logs `security review request` / `security review verdict` at INFO, and its own
+`LLMClient` request/response lines under the `agent.reviewer` logger. The reviewer and planner have
+their own model/api_base/api_key/context overrides
+(`llm_agent_reviewer_*`, `llm_agent_planner_context_tokens`, `llm_agent_*_thinking`) layered by
+`reviewer_settings()` / `planner_settings()`; empty values, a zero context size and an unset
+thinking toggle fall back to the base config.
 
 **Web endpoints** — `web_search` and `web_fetch` receive their URL and timeout as keyword arguments
 (`_url`, `_timeout`) bound by the wiring; `tools/web.py` never imports `Settings`. `web_toolset()`
@@ -306,6 +327,12 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   no config file. `LLM_AGENT_DIR` follows the same rule.
 - `MAX_TOOL_ITERATIONS` was renamed to `MAX_AGENT_LOOP`; update existing `.env` files. The old name
   is not a Settings field.
+- `manual`/`review` exec approval needs a TTY (`sys.stdin.isatty()`); VS Code tasks, CI and piped
+  runs reject with `approval_unavailable` by design. Use `review` or `dangerous` for unattended runs.
+- `exec_command` runs with the host user's permissions; confining `cwd` to the workspace is not a
+  sandbox. Treat the security reviewer as advisory and biased to MEDIUM when effects are unclear.
+- `LLMClient.complete()` accepts `system=` only with a string prompt; with a message list, prepend a
+  `{"role": "system", "content": ...}` message instead, or it raises before the request is sent.
 - `cli_parse_args=True` uses a strict parser: any unknown CLI flag terminates the process.
 - File tools reject absolute paths, `..`, and symlinks that resolve outside the selected root
   (shared workspace or `.task/` storage); they also refuse to delete/move either root, and

@@ -1,0 +1,146 @@
+"""Authorization policy for the exec tool.
+
+Four modes map one proposed command to a decision:
+
+* ``disabled``  - reject (the tool should not even be offered).
+* ``manual``    - ask the user, every time.
+* ``review``    - a security reviewer auto-approves SAFE, asks for MEDIUM and
+                  rejects RISKY; a reviewer failure falls back to asking the user.
+* ``dangerous`` - allow without asking.
+
+The user prompt is synchronous and bounded by an approval timeout. On POSIX it
+waits on stdin with :func:`select.select`; when stdin is not a terminal the
+decision is ``unavailable`` and the command is rejected, so an unattended run
+fails closed instead of hanging.
+"""
+
+from __future__ import annotations
+
+import select
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+Reviewer = Callable[[dict[str, Any]], dict[str, Any] | None]
+Prompter = Callable[[dict[str, Any], int], str]
+
+_APPROVED = "approved"
+_DENIED = "denied"
+_TIMEOUT = "timeout"
+_UNAVAILABLE = "unavailable"
+
+
+@dataclass(slots=True)
+class Decision:
+    """Outcome of an authorization check."""
+
+    approved: bool
+    reason: str
+    risk: str | None = None
+    justification: str | None = None
+    timeout_seconds: int | None = None
+
+
+def authorize(
+    request: dict[str, Any],
+    mode: str,
+    *,
+    reviewer: Reviewer | None = None,
+    prompt: Prompter | None = None,
+    approval_timeout: int = 300,
+) -> Decision:
+    """Map one execution ``request`` to a :class:`Decision`."""
+    if mode == "dangerous":
+        return Decision(True, "dangerous_mode")
+    if mode == "disabled":
+        return Decision(False, "execution_disabled")
+
+    if mode == "review":
+        assessment = reviewer(request) if reviewer is not None else None
+        if assessment is None:
+            # A broken reviewer must never approve: fall back to asking the user,
+            # and report the reviewer failure when nobody is available to ask.
+            decision = _ask(request, prompt, approval_timeout)
+            if not decision.approved and decision.reason == "approval_unavailable":
+                return Decision(False, "review_unavailable")
+            return decision
+        risk = assessment.get("risk")
+        justification = assessment.get("justification")
+        if risk == "SAFE":
+            return Decision(True, "security_review", risk, justification)
+        if risk == "RISKY":
+            return Decision(False, "security_review", risk, justification)
+        # MEDIUM (and any unexpected value) needs a human decision.
+        return _ask(request, prompt, approval_timeout, risk=risk, justification=justification)
+
+    return _ask(request, prompt, approval_timeout)
+
+
+def _ask(
+    request: dict[str, Any],
+    prompt: Prompter | None,
+    timeout: int,
+    *,
+    risk: str | None = None,
+    justification: str | None = None,
+) -> Decision:
+    ask = prompt or prompt_approval
+    display = {**request, "risk": risk, "justification": justification}
+    outcome = ask(display, timeout)
+    if outcome == _APPROVED:
+        return Decision(True, "user_approved", risk, justification)
+    if outcome == _TIMEOUT:
+        return Decision(False, "approval_timeout", risk, justification, timeout)
+    if outcome == _UNAVAILABLE:
+        return Decision(False, "approval_unavailable", risk, justification)
+    return Decision(False, "user_denied", risk, justification)
+
+
+def prompt_approval(request: dict[str, Any], timeout: int) -> str:
+    """Ask on the terminal, returning ``approved``/``denied``/``timeout``/``unavailable``."""
+    try:
+        interactive = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        return _UNAVAILABLE
+
+    _print_request(request, timeout)
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    except (OSError, ValueError):
+        return _UNAVAILABLE
+    if not ready:
+        print()
+        return _TIMEOUT
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, ValueError):
+        return _UNAVAILABLE
+    if not answer:
+        return _DENIED
+    return _APPROVED if answer.strip().lower() in {"y", "yes"} else _DENIED
+
+
+def _print_request(request: dict[str, Any], timeout: int) -> None:
+    print()
+    print("── Command execution approval ─────────────────────────")
+    print(f"Command: {_escape(str(request.get('command', '')))}")
+    print(f"Directory: {_escape(str(request.get('cwd', '.')))}")
+    print(f"Purpose: {_escape(str(request.get('purpose', '')))}")
+    risk = request.get("risk")
+    if risk:
+        print(f"Risk: {_escape(str(risk))}")
+        justification = request.get("justification")
+        if justification:
+            print(f"Reason: {_escape(str(justification))}")
+    print(f"Approve execution? [y/N] (expires in {timeout}s)")
+    sys.stdout.flush()
+
+
+def _escape(text: str) -> str:
+    """Make untrusted text safe to print in the approval box."""
+    return "".join(
+        ch if ch.isprintable() or ch == " " else f"\\x{ord(ch):02x}" for ch in text
+    )

@@ -1,0 +1,389 @@
+"""Tests for the authorized exec tool. No network, no real subprocesses."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from client import llm_client as llm_client_module
+from client.llm_client import LLMClient
+from core.config import Settings
+from tools.execution import EXEC_TOOL, exec_command, exec_toolset
+from tools.execution import executor
+from tools.files.paths import PathSandbox
+
+
+def _completed(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock:
+    return mock.Mock(returncode=code, stdout=stdout, stderr=stderr)
+
+
+class ExecHandlerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.sandbox = PathSandbox(self.root)
+
+    def _call(
+        self,
+        command: str = "echo hi",
+        *,
+        purpose: str = "print a greeting",
+        cwd: str = ".",
+        timeout: int | None = None,
+        mode: str = "manual",
+        prompt: Any = None,
+        reviewer: Any = None,
+        default_timeout: int = 10,
+        approval_timeout: int = 300,
+        max_output_chars: int = 1000,
+    ) -> dict[str, Any]:
+        return exec_command(
+            command,
+            purpose,
+            cwd,
+            timeout,
+            _mode=mode,
+            _sandbox=self.sandbox,
+            _default_timeout=default_timeout,
+            _approval_timeout=approval_timeout,
+            _max_output_chars=max_output_chars,
+            _reviewer=reviewer,
+            _prompt=prompt,
+        )
+
+    # --- manual mode ---------------------------------------------------
+
+    def test_manual_approved_runs_the_command(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "run", return_value=_completed(b"hi\n")
+        ) as run:
+            result = self._call(prompt=lambda request, timeout: "approved")
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["stdout"], "hi\n")
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["command"], "echo hi")
+        self.assertEqual(run.call_args.args[0], ["/bin/bash", "-c", "echo hi"])
+        self.assertEqual(run.call_args.kwargs["cwd"], str(self.root))
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_manual_denied_does_not_execute(self) -> None:
+        with mock.patch.object(executor.subprocess, "run") as run:
+            result = self._call(prompt=lambda request, timeout: "denied")
+
+        run.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "user_denied")
+        self.assertFalse(result["executed"])
+
+    def test_manual_timeout_reports_the_limit(self) -> None:
+        result = self._call(
+            prompt=lambda request, timeout: "timeout", approval_timeout=42
+        )
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "approval_timeout")
+        self.assertEqual(result["timeout_seconds"], 42)
+
+    def test_manual_unavailable_fails_closed(self) -> None:
+        result = self._call(prompt=lambda request, timeout: "unavailable")
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "approval_unavailable")
+
+    # --- review mode ---------------------------------------------------
+
+    def test_review_safe_is_auto_approved(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("SAFE commands must not ask the user")
+
+        with mock.patch.object(
+            executor.subprocess, "run", return_value=_completed(b"ok")
+        ):
+            result = self._call(
+                mode="review",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "SAFE", "justification": "read only"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_review_medium_asks_the_user(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "run", return_value=_completed(b"ok")
+        ):
+            result = self._call(
+                mode="review",
+                prompt=lambda request, timeout: "approved",
+                reviewer=lambda request: {"risk": "MEDIUM", "justification": "installs code"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_review_risky_is_rejected_with_justification(self) -> None:
+        with mock.patch.object(executor.subprocess, "run") as run:
+            result = self._call(
+                mode="review",
+                reviewer=lambda request: {
+                    "risk": "RISKY",
+                    "justification": "deletes system files",
+                },
+            )
+
+        run.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "security_review")
+        self.assertEqual(result["risk"], "RISKY")
+        self.assertEqual(result["justification"], "deletes system files")
+
+    def test_review_failure_falls_back_to_the_user(self) -> None:
+        result = self._call(
+            mode="review",
+            reviewer=lambda request: None,
+            prompt=lambda request, timeout: "denied",
+        )
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "user_denied")
+
+    def test_review_failure_without_a_user_is_rejected(self) -> None:
+        result = self._call(
+            mode="review",
+            reviewer=lambda request: None,
+            prompt=lambda request, timeout: "unavailable",
+        )
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "review_unavailable")
+
+    # --- dangerous / disabled ------------------------------------------
+
+    def test_dangerous_mode_skips_approval(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("dangerous mode must not ask the user")
+
+        with mock.patch.object(
+            executor.subprocess, "run", return_value=_completed(b"ok")
+        ):
+            result = self._call(mode="dangerous", prompt=prompt)
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_disabled_mode_rejects(self) -> None:
+        with mock.patch.object(executor.subprocess, "run") as run:
+            result = self._call(mode="disabled")
+
+        run.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "execution_disabled")
+
+    # --- validation and execution outcomes -----------------------------
+
+    def test_cwd_escape_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self._call(cwd="../outside", prompt=lambda request, timeout: "approved")
+        with self.assertRaises(ValueError):
+            self._call(cwd="/tmp", prompt=lambda request, timeout: "approved")
+
+    def test_missing_cwd_directory_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self._call(cwd="missing", prompt=lambda request, timeout: "approved")
+
+    def test_invalid_timeout_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self._call(timeout=0, prompt=lambda request, timeout: "approved")
+        with self.assertRaises(ValueError):
+            self._call(timeout=True, prompt=lambda request, timeout: "approved")
+
+    def test_empty_command_and_purpose_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self._call(command="   ", prompt=lambda request, timeout: "approved")
+        with self.assertRaises(ValueError):
+            self._call(purpose="  ", prompt=lambda request, timeout: "approved")
+        with self.assertRaises(ValueError):
+            self._call(command="echo \x00", prompt=lambda request, timeout: "approved")
+
+    def test_execution_timeout_is_reported(self) -> None:
+        expired = subprocess.TimeoutExpired(
+            cmd=["/bin/bash", "-c", "sleep"], timeout=5, output=b"partial"
+        )
+        with mock.patch.object(executor.subprocess, "run", side_effect=expired):
+            result = self._call(timeout=5, prompt=lambda request, timeout: "approved")
+
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["timeout_seconds"], 5)
+        self.assertEqual(result["stdout"], "partial")
+
+    def test_output_is_truncated(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "run", return_value=_completed(b"abcdefghij")
+        ):
+            result = self._call(
+                prompt=lambda request, timeout: "approved", max_output_chars=5
+            )
+
+        self.assertEqual(result["stdout"], "abcde")
+        self.assertTrue(result["truncated"])
+
+    def test_os_error_is_reported(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "run", side_effect=OSError("missing shell")
+        ):
+            result = self._call(prompt=lambda request, timeout: "approved")
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("missing shell", result["error"])
+
+
+class ToolsetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.sandbox = PathSandbox(Path(self._tmp.name))
+
+    def test_disabled_mode_returns_no_tools(self) -> None:
+        tools, handlers = exec_toolset(
+            "disabled",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+        )
+
+        self.assertEqual(tools, [])
+        self.assertEqual(handlers, {})
+
+    def test_enabled_mode_binds_the_policy(self) -> None:
+        tools, handlers = exec_toolset(
+            "manual",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            prompt=lambda request, timeout: "denied",
+        )
+
+        self.assertEqual(tools, [EXEC_TOOL])
+        result = handlers["exec_command"](command="echo hi", purpose="test")
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "user_denied")
+
+    def test_schema_declares_the_model_arguments(self) -> None:
+        parameters = EXEC_TOOL["function"]["parameters"]
+        self.assertEqual(parameters["required"], ["command", "purpose"])
+        self.assertEqual(
+            set(parameters["properties"]), {"command", "purpose", "cwd", "timeout"}
+        )
+
+
+class _Function:
+    def __init__(self, name: str, arguments: Any) -> None:
+        self.name = name
+        self.arguments = arguments if isinstance(arguments, str) else json.dumps(arguments)
+
+
+class _ToolCall:
+    def __init__(self, call_id: str, name: str, arguments: Any) -> None:
+        self.id = call_id
+        self.type = "function"
+        self.function = _Function(name, arguments)
+
+
+class _Message:
+    def __init__(self, content: Any = None, tool_calls: Any = None) -> None:
+        self.content = content
+        self.tool_calls = tool_calls
+        self.model_extra: dict[str, Any] = {}
+
+
+class _Choice:
+    def __init__(self, message: _Message, finish_reason: str) -> None:
+        self.message = message
+        self.finish_reason = finish_reason
+
+
+class _Response:
+    def __init__(self, message: _Message, finish_reason: str = "stop") -> None:
+        self.choices = [_Choice(message, finish_reason)]
+        self.usage = None
+        self.model = "test-model"
+        self.model_extra: dict[str, Any] = {}
+
+
+def _client(**overrides: Any) -> LLMClient:
+    values: dict[str, Any] = {
+        "api_key": "none",
+        "api_base": "http://localhost:9/v1",
+        "model_name": "test-model",
+        "default_temperature": None,
+        "default_max_tokens": None,
+        "enable_thinking": None,
+        "num_retries": 0,
+        "log_payloads": False,
+        "max_agent_loop": 10,
+        "max_tool_calls_per_loop": 5,
+        "max_consecutive_tool_errors": 3,
+        "max_identical_tool_calls": 4,
+        "max_stagnant_rounds": 3,
+    }
+    values.update(overrides)
+    with mock.patch.dict(os.environ, {}, clear=True):
+        settings = Settings(_cli_parse_args=[], _env_file=None, **values)
+    return LLMClient(settings)
+
+
+class ExecToolLoopTests(unittest.TestCase):
+    def test_rejection_is_fed_back_to_the_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = PathSandbox(Path(tmp))
+            tools, handlers = exec_toolset(
+                "manual",
+                sandbox=sandbox,
+                default_timeout=10,
+                approval_timeout=300,
+                max_output_chars=1000,
+                prompt=lambda request, timeout: "denied",
+            )
+            responses = [
+                _Response(
+                    _Message(
+                        tool_calls=[
+                            _ToolCall(
+                                "call_1",
+                                "exec_command",
+                                {"command": "echo hi", "purpose": "test"},
+                            )
+                        ]
+                    ),
+                    "tool_calls",
+                ),
+                _Response(_Message(content="Understood, I will not run it.")),
+            ]
+            with mock.patch.object(
+                llm_client_module, "completion", side_effect=responses
+            ):
+                result = _client().complete(
+                    [{"role": "user", "content": "go"}],
+                    tools=tools,
+                    handlers=handlers,
+                )
+
+        tool_messages = [m for m in result.messages if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        payload = json.loads(tool_messages[0]["content"])
+        self.assertEqual(payload["status"], "rejected")
+        self.assertEqual(payload["reason"], "user_denied")
+        self.assertFalse(payload["executed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

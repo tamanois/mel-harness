@@ -40,6 +40,10 @@ tokens for a whole agent turn.
   `write_file`, `edit_file`, `create_directory`, `delete_path` and `move_path` browse a persistent
   shared workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); the reserved
   `.task/` prefix reaches only this task's plans and evidence.
+- **Authorized command execution** — `exec_command` runs one shell command under a pluggable
+  policy: `manual` asks the user, `review` lets an independent reviewer auto-approve SAFE commands
+  and ask for MEDIUM ones (RISKY is rejected), `dangerous` runs everything, and `disabled` hides
+  the tool. Rejections and timeouts come back to the model as normal tool results.
 - **Shared workspace, per-task state** — every run reuses the same workspace for user input and
   output, while plans, evidence, working memory, journal and checkpoints stay per-task. New runs
   start a fresh task; `--resume` continues the latest one, `--task-id <id>` narrows that to a task,
@@ -207,6 +211,25 @@ Planner budgets are separate from the executor's, so a runaway planner cannot st
 | `LLM_AGENT_PLANNER_MODEL` | empty → `MODEL_NAME` | Model used by the planner |
 | `LLM_AGENT_PLANNER_API_BASE` | empty → `API_BASE` | Base URL used by the planner |
 | `LLM_AGENT_PLANNER_API_KEY` | empty → `API_KEY` | Key used by the planner |
+| `LLM_AGENT_PLANNER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the planner |
+| `LLM_AGENT_PLANNER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the planner |
+
+### Command execution
+
+`exec_command` runs with this process's permissions: this is an authorization policy, not an OS
+sandbox. `disabled` hides the tool entirely.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_AGENT_EXEC_MODE` | `manual` | `disabled`, `manual` (ask every time), `review` (reviewer auto-approves SAFE, asks for MEDIUM, rejects RISKY) or `dangerous` (no approval) |
+| `LLM_AGENT_EXEC_TIMEOUT` | `60` | Maximum seconds one command may run |
+| `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` | `300` | Seconds to wait for user approval before rejecting |
+| `LLM_AGENT_EXEC_MAX_OUTPUT_CHARS` | `8000` | Cap on captured stdout/stderr (`0` disables) |
+| `LLM_AGENT_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the security reviewer |
+| `LLM_AGENT_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the security reviewer |
+| `LLM_AGENT_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the security reviewer |
+| `LLM_AGENT_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the security reviewer |
+| `LLM_AGENT_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the security reviewer |
 
 ### Context and tool-result settings
 
@@ -569,6 +592,42 @@ plan state .task/plans/plan-2026-12-01-0715-create-notes-md-containing.state.md
 plan status: 4/4 steps ticked (.task/plans/plan-2026-12-01-0715-create-notes-md-containing.state.md)
 ```
 
+### Command execution
+
+The executor gets one more tool, `exec_command`, when `LLM_AGENT_EXEC_MODE` is not `disabled`. It
+takes a shell command (interpreted by `bash -c`), a short `purpose`, an optional `cwd` relative to
+the shared workspace, and an optional `timeout`; stdout, stderr and the exit code come back as a
+normal tool result. The process keeps the host user's permissions — command authorization is not an
+OS sandbox.
+
+| Mode | Behavior |
+| --- | --- |
+| `disabled` | The tool is not offered to the model |
+| `manual` (default) | Every command asks the user; `y`/`yes` runs it, anything else, EOF or the approval timeout rejects it |
+| `review` | A security reviewer classifies each command SAFE/MEDIUM/RISKY with a short justification; SAFE runs, MEDIUM asks the user, RISKY is rejected. A reviewer failure falls back to asking the user |
+| `dangerous` | Every command runs immediately; startup prints a warning |
+
+Approval waits on the terminal for `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` seconds (default 300). When
+stdin is not a terminal (a VS Code task, CI, a piped run) there is nobody to ask, so `manual`
+rejects with `approval_unavailable` instead of hanging; use `review` or `dangerous` for unattended
+runs. Commands time out after `LLM_AGENT_EXEC_TIMEOUT` seconds (default 60), captured output is
+capped by `LLM_AGENT_EXEC_MAX_OUTPUT_CHARS`, and standard input is closed so a command cannot block
+on a prompt.
+
+A rejection is a normal tool result, not an exception, so the model can adapt:
+
+```json
+{"status": "rejected", "reason": "security_review", "risk": "RISKY",
+ "justification": "deletes files outside the workspace", "executed": false}
+```
+
+The reviewer logs `security review request` and `security review verdict` (risk, justification,
+latency, tokens) at INFO; its model request/response lines use the `agent.reviewer` logger. It is a
+fresh single-turn `Agent` with no tools or history; it can be pointed at its own
+model, endpoint, key and context window (`LLM_AGENT_REVIEWER_*`), falling back to the executor's
+configuration. Because a reviewer is advisory, it is biased to MEDIUM when it cannot establish the
+effect of a command (for example a script whose contents it cannot see).
+
 ### Working memory, evidence and investigation
 
 Context is only a working set; the workspace is the record. Three mechanisms keep knowledge that
@@ -745,6 +804,7 @@ agents/                     # Agent + ChatSession: conversational persistence ov
   session.py                # ChatSession, RunResult, RunStatus: per-turn status and history
   tasks.py                  # task identity: shared workspace + per-task storage/runtime layout
   planner.py                # planning phase: plan naming, plan file I/O, executor addendum
+  reviewer.py               # security-review Agent: instructions + verdict parsing
   evidence.py               # persist web_fetch payloads into task storage (survives elision)
   journal.py                # append-only JSONL execution journal
   memory.py                 # append-only findings store + materialized working-memory view
@@ -753,6 +813,10 @@ tools/
   memory.py                 # one memory tool: record / supersede / read
   investigate.py            # delegated read-only sub-agent; auto-persists findings
   demo_weather.py           # get_weather (offline demo tool)
+  execution/                # authorized shell-command tool
+    tool.py                 # exec_command schema + handler (validation + wiring)
+    executor.py             # run_command: subprocess, timeout, bounded output
+    authorization.py        # mode dispatch and the timed user-approval prompt
   files/                    # sandboxed file tools
     schemas.py              # the nine tool schemas
     paths.py                # PathSandbox: confinement and resource limits
@@ -773,7 +837,7 @@ tests/                      # unittest suite, fully mocked; one file per module 
 ## Development
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v   # 461 tests, no network
+.venv/bin/python -m unittest discover -s tests -v   # 501 tests, no network
 .venv/bin/python main.py                            # chat demo
 LLM_DEMO_STREAM=true .venv/bin/python main.py       # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py        # tool-calling demo
@@ -826,6 +890,11 @@ the placement table for new code, the invariants to preserve and the testing con
   Prefer env vars over ad-hoc flags.
 - **File tool path rejected** — file tools accept only paths relative to the task workspace; absolute
   paths, `..`, and symlinks that resolve outside the root are refused.
+- **`exec_command` missing** — `LLM_AGENT_EXEC_MODE=disabled` withdraws it; set `manual`, `review`
+  or `dangerous` to offer it.
+- **A command is rejected with `approval_unavailable`** — `manual`/`review` need a terminal to ask
+  on; a VS Code task, CI or piped run has no TTY, so the command fails closed. Use `review` or
+  `dangerous` for unattended runs, or run in an interactive terminal.
 - **`web_search` / `web_fetch` missing** — a blank endpoint withdraws the tool; set `WEB_SEARCH_URL`
   and/or `WEB_FETCH_URL`. The log warns once at startup naming the missing key.
 - **`write_file` refuses an existing file** — intended: pass `overwrite=true` to replace it, use

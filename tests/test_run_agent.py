@@ -18,6 +18,7 @@ from cli.run_agent import DEFAULT_INSTRUCTIONS, TOOLS, build_agent, build_sessio
 from client.tool_loop import LoopProgress
 from core.config import Settings
 from tools import web as web_tools
+from tools.execution import EXEC_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 
@@ -46,10 +47,23 @@ class BuildAgentTests(unittest.TestCase):
         )
         self.assertIsNotNone(agent.tools)
         names = [tool["function"]["name"] for tool in agent.tools]
-        expected = [tool["function"]["name"] for tool in [*TOOLS, *TOOL_SCHEMAS]]
+        expected = [
+            tool["function"]["name"] for tool in [*TOOLS, *TOOL_SCHEMAS, EXEC_TOOL]
+        ]
         self.assertEqual(names, expected)
+        self.assertIn("exec_command", names)
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_disabled_exec_mode_is_not_offered(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled"),
+            TOOLS,
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("exec_command", names)
+        self.assertNotIn("exec_command", agent.handlers or {})
 
     def test_unconfigured_web_tools_are_not_offered(self) -> None:
         agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)

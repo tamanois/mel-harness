@@ -9,6 +9,9 @@ from client.images import DEFAULT_USER_AGENT
 # Planning-phase modes accepted by ``llm_agent_plan_mode``.
 PlanMode = Literal["off", "only", "auto", "existing"]
 
+# Command-execution authorization modes accepted by ``llm_agent_exec_mode``.
+ExecMode = Literal["disabled", "manual", "review", "dangerous"]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -265,6 +268,63 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         description="API key for the planner; empty reuses api_key.",
     )
+    llm_agent_planner_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the planner; 0 reuses llm_context_tokens.",
+    )
+    llm_agent_planner_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the planner; None reuses enable_thinking.",
+    )
+
+    # --- Command execution (tools/execution) ------------------------------
+    llm_agent_exec_mode: ExecMode = Field(
+        default="manual",
+        description="Authorization policy for exec_command: 'disabled' hides the tool, "
+        "'manual' asks the user for every command, 'review' lets a security reviewer "
+        "auto-approve SAFE commands and asks for MEDIUM ones, 'dangerous' runs everything.",
+    )
+    llm_agent_exec_timeout: int = Field(
+        default=60,
+        ge=1,
+        description="Maximum seconds one exec_command may run before it is killed.",
+    )
+    llm_agent_exec_approval_timeout: int = Field(
+        default=300,
+        ge=1,
+        description="Seconds to wait for the user's approval before rejecting a command.",
+    )
+    llm_agent_exec_max_output_chars: int = Field(
+        default=8_000,
+        ge=0,
+        description="Cap on captured stdout and stderr per command; 0 disables the cap.",
+    )
+
+    # --- Security reviewer (tools/execution/reviewer.py) ------------------
+    llm_agent_reviewer_model: str = Field(
+        default="",
+        description="Model for the exec security reviewer; empty reuses model_name.",
+    )
+    llm_agent_reviewer_api_base: str = Field(
+        default="",
+        description="Base URL for the exec security reviewer; empty reuses api_base/llm_host.",
+    )
+    llm_agent_reviewer_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the exec security reviewer; empty reuses api_key.",
+    )
+    llm_agent_reviewer_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the exec security reviewer; "
+        "0 reuses llm_context_tokens.",
+    )
+    llm_agent_reviewer_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the exec security reviewer; "
+        "None reuses enable_thinking.",
+    )
 
     # --- Context handling ------------------------------------------------
     llm_context_tokens: int = Field(
@@ -375,23 +435,59 @@ class Settings(BaseSettings):
     )
 
 
-def planner_settings(settings: Settings) -> Settings:
-    """Copy of ``settings`` with the planner overrides layered over the base config.
+def _layer_model_overrides(
+    settings: Settings,
+    *,
+    model: str,
+    api_base: str,
+    api_key: SecretStr,
+    context_tokens: int,
+    thinking: bool | None = None,
+) -> Settings:
+    """Copy of ``settings`` with non-empty per-agent overrides layered on top.
 
-    Only non-empty values replace their base counterpart, so an unset planner model
-    or key transparently falls back to the executor's configuration. ``model_copy``
-    is used rather than a second ``Settings()`` so ``cli_parse_args`` does not consume
-    ``sys.argv`` twice.
+    Empty strings, a zero context size and an unset thinking toggle mean "reuse the
+    base configuration", so an unset planner or reviewer model transparently falls
+    back to the executor's configuration. ``model_copy`` is used rather than a
+    second ``Settings()`` so ``cli_parse_args`` does not consume ``sys.argv`` twice.
     """
     updates: dict[str, Any] = {}
-    model = settings.llm_agent_planner_model.strip()
+    model = model.strip()
     if model:
         updates["model_name"] = model
-    api_base = settings.llm_agent_planner_api_base.strip()
+    api_base = api_base.strip()
     if api_base:
         updates["api_base"] = api_base
-    api_key = settings.llm_agent_planner_api_key.get_secret_value().strip()
-    if api_key:
-        updates["api_key"] = SecretStr(api_key)
+    key = api_key.get_secret_value().strip()
+    if key:
+        updates["api_key"] = SecretStr(key)
+    if context_tokens > 0:
+        updates["llm_context_tokens"] = context_tokens
+    if thinking is not None:
+        updates["enable_thinking"] = thinking
     return settings.model_copy(update=updates) if updates else settings
+
+
+def planner_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the planner overrides layered over the base config."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_agent_planner_model,
+        api_base=settings.llm_agent_planner_api_base,
+        api_key=settings.llm_agent_planner_api_key,
+        context_tokens=settings.llm_agent_planner_context_tokens,
+        thinking=settings.llm_agent_planner_thinking,
+    )
+
+
+def reviewer_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the security-reviewer overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_agent_reviewer_model,
+        api_base=settings.llm_agent_reviewer_api_base,
+        api_key=settings.llm_agent_reviewer_api_key,
+        context_tokens=settings.llm_agent_reviewer_context_tokens,
+        thinking=settings.llm_agent_reviewer_thinking,
+    )
 
