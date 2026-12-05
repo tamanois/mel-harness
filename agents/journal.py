@@ -41,3 +41,53 @@ class Journal:
                 handle.write(line + "\n")
         except OSError as exc:  # noqa: BLE001 - an observer must never break the run
             LOGGER.warning("journal write failed (%s): %s", self.path, exc)
+
+
+def read_journal(
+    sandbox: PathSandbox, directory: str, *, limit: int = 5000
+) -> list[dict[str, Any]]:
+    """Load every journal in ``directory`` as message dicts, oldest first.
+
+    A task can span several runs (each writes its own ``journal-*.jsonl``), and a resumed
+    audit needs all of them, not just the latest: the last run alone would look like the
+    whole task. Files are read in name order (the timestamp sorts chronologically) and,
+    when the total exceeds ``limit`` messages, the most recent ones are kept so the tail
+    of the task — the actions that finished it — survives.
+
+    An absent directory, an unreadable file or a torn line is skipped rather than
+    raised: the reviewer can still verify the workspace on its own.
+    """
+    directory = directory.strip()
+    if not directory:
+        return []
+    try:
+        lexical, _ = sandbox.resolve(directory)
+    except (OSError, ValueError) as exc:
+        LOGGER.warning("cannot resolve journal directory %s: %s", directory, exc)
+        return []
+    if not lexical.is_dir():
+        return []
+    candidates = sorted(
+        (entry for entry in lexical.glob("journal-*.jsonl") if entry.is_file()),
+        key=lambda entry: entry.name,
+    )
+
+    messages: list[dict[str, Any]] = []
+    for journal in candidates:
+        try:
+            with journal.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(entry, dict):
+                        messages.append(entry)
+        except OSError as exc:  # noqa: BLE001 - a read failure must not break the review
+            LOGGER.warning("journal read failed (%s): %s", sandbox.relative(journal), exc)
+    if limit > 0 and len(messages) > limit:
+        messages = messages[-limit:]
+    return messages

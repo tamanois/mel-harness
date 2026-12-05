@@ -46,8 +46,9 @@ tokens for a whole agent turn.
   the tool. Rejections and timeouts come back to the model as normal tool results.
 - **Shared workspace, per-task state** — every run reuses the same workspace for user input and
   output, while plans, evidence, working memory, journal and checkpoints stay per-task. New runs
-  start a fresh task; `--resume` continues the latest one, `--task-id <id>` narrows that to a task,
-  and `--workspace <path>` (or `LLM_AGENT_WORKSPACE`) points the workspace at another directory,
+  start a fresh task; `--resume` continues the latest one and `--task-id <id>` continues a specific
+  one (it implies resume), and both reuse that task's plan and state. `--workspace <path>` (or
+  `LLM_AGENT_WORKSPACE`) points the workspace at another directory,
   including one outside `agent_dir`. Every directory is created on demand, so a fresh checkout
   (where `agent_dir/` is gitignored and absent) needs no setup step.
 - **Typed errors** — litellm exceptions (and image preparation failures) are translated once, at
@@ -192,8 +193,8 @@ See [Run the agent](#run-the-agent) for the flags you will actually type.
 | `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared, persistent workspace the agent browses and writes; relative to `LLM_AGENT_DIR`, or absolute (also `--workspace`) |
 | `LLM_AGENT_TOOLS` | `true` | Agent entry point: enable the web/time/file tools |
 | `LLM_AGENT_INTERACTIVE` | `false` | Agent entry point: multi-turn session instead of one goal |
-| `LLM_AGENT_RESUME` | `false` | Agent entry point: continue the most recent task (`--resume`) |
-| `LLM_AGENT_TASK_ID` | empty | Agent entry point: task id to resume; only with `LLM_AGENT_RESUME` (`--task-id`) |
+| `LLM_AGENT_RESUME` | `false` | Agent entry point: continue the most recent task (`--resume`); it reuses that task's plan and state |
+| `LLM_AGENT_TASK_ID` | empty | Agent entry point: continue that specific task (`--task-id`); implies resume |
 | `LLM_AGENT_MAX_SECONDS` | unset | Agent entry point: wall-clock budget for the loop |
 | `LLM_AGENT_VERBOSE_LOOP` | `false` | Agent entry point: print the assistant message before each tool turn and its metrics line after |
 
@@ -203,7 +204,8 @@ Planner budgets are separate from the executor's, so a runaway planner cannot st
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LLM_AGENT_PLAN_MODE` | `off` | Planning phase: `off`, `only`, `auto` or `existing` |
+| `LLM_AGENT_PLAN_MODE` | `off` | Planning phase: `off`, `only`, `auto` or `existing` (ignored on resume) |
+| `LLM_AGENT_REPLAN` | `false` | On resume: regenerate the plan from the existing plan, state, workspace and goal instead of reusing it |
 | `LLM_AGENT_PLAN_DIR` | `plans` | Directory under this task's `.task/` storage holding plan files |
 | `LLM_AGENT_PLAN_FILE` | empty | Exact plan path (`.task/`-relative); pins which plan `existing` loads |
 | `LLM_AGENT_PLAN_MAX_LOOP` | `8` | Assistant turns the planner may take (separate budget) |
@@ -222,10 +224,17 @@ built-in closing reconciliation turn. It treats the tick marks as claims: it che
 (ticked or not), ticks the ones the evidence proves, unticks the ones it does not, and answers in
 plain prose. `review` audits once and leaves an incomplete state as-is; `fix` feeds that prose back to
 the executor and re-verifies, up to `LLM_AGENT_TASK_REVIEWER_MAX_ROUNDS`. Its model, base URL, key and
-context window fall back to the base config, like the planner and security reviewer.
+context window fall back to the base config, like the planner and security reviewer. A review-only
+run (`--review-only`, `LLM_AGENT_REVIEW_ONLY`) audits an already-executed task without running the
+goal, using `--task-id` (or the latest task) and the task's journals — every run it spans, not just
+the last — as evidence; in `fix` mode it
+can still remediate, by driving a fresh executor session built without the goal turn. When the
+reviewer spends its turn budget, it is told so and asked for a final assessment from what it already
+investigated instead of failing.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `LLM_AGENT_REVIEW_ONLY` | `false` | Run only the task reviewer against an existing task and skip the goal turn |
 | `LLM_AGENT_TASK_REVIEWER_MODE` | `off` | `off` (built-in reconciliation), `review` (audit only) or `fix` (audit, then feed unfinished work back to the executor) |
 | `LLM_AGENT_TASK_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the task reviewer |
 | `LLM_AGENT_TASK_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the task reviewer |
@@ -233,7 +242,7 @@ context window fall back to the base config, like the planner and security revie
 | `LLM_AGENT_TASK_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the task reviewer |
 | `LLM_AGENT_TASK_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the task reviewer |
 | `LLM_AGENT_TASK_REVIEWER_MAX_TOKENS` | `0` | Completion token cap for one review turn; `0` leaves the provider default (unlimited) and sends no `max_tokens` |
-| `LLM_AGENT_TASK_REVIEWER_MAX_LOOP` | `10` | Assistant turns one review may take |
+| `LLM_AGENT_TASK_REVIEWER_MAX_LOOP` | `10` | Assistant turns one review may take; one extra no-tools turn then asks for the final assessment |
 | `LLM_AGENT_TASK_REVIEWER_MAX_CALLS` | `20` | Tool executions per assistant turn (resets each turn) |
 | `LLM_AGENT_TASK_REVIEWER_MAX_ROUNDS` | `1` | Fix rounds `fix` mode may run |
 
@@ -455,10 +464,10 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `--llm-agent-goal` | `LLM_AGENT_GOAL` | unset | Goal to accomplish (needed unless interactive) |
+| `--llm-agent-goal` | `LLM_AGENT_GOAL` | unset | Goal to accomplish (needed unless interactive or resuming) |
 | `--goal` | `LLM_AGENT_GOAL` | unset | Shortcut for `--llm-agent-goal` |
 | `--goal-file` | `LLM_AGENT_GOAL_FILE` | empty | Read the goal from a UTF-8 file (shortcut for `--llm-agent-goal-file`); do not combine with `--goal` |
-| `--plan-mode` | `LLM_AGENT_PLAN_MODE` | `off` | Shortcut for `--llm-agent-plan-mode` (`off`/`only`/`auto`/`existing`) |
+| `--plan-mode` | `LLM_AGENT_PLAN_MODE` | `off` | Shortcut for `--llm-agent-plan-mode` (`off`/`only`/`auto`/`existing`; ignored on resume) |
 | `--llm-agent-instructions` | `LLM_AGENT_INSTRUCTIONS` | built-in task prompt | System instructions |
 | `--llm-agent-dir` | `LLM_AGENT_DIR` | `agent_dir` | Container for the shared workspace and per-task state |
 | `--workspace` | `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared workspace root (relative to `LLM_AGENT_DIR`, or absolute) |
@@ -466,8 +475,9 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--llm-agent-tool-only` | `LLM_AGENT_TOOL_ONLY` | empty | Comma-separated tools kept for this run; narrows each agent's own policy, never widens it |
 | `--llm-agent-tool-deny` | `LLM_AGENT_TOOL_DENY` | empty | Comma-separated tools removed for this run (executor, planner and sub-agent); deny wins |
 | `--llm-agent-interactive` | `LLM_AGENT_INTERACTIVE` | `false` | Multi-turn chat session |
-| `--resume` | `LLM_AGENT_RESUME` | `false` | Continue the most recent task |
-| `--task-id` | `LLM_AGENT_TASK_ID` | empty | Continue that specific task (only with `--resume`) |
+| `--resume` | `LLM_AGENT_RESUME` | `false` | Continue the most recent task, reusing its plan and state |
+| `--task-id` | `LLM_AGENT_TASK_ID` | empty | Continue that specific task (implies `--resume`) |
+| `--replan` | `LLM_AGENT_REPLAN` | `false` | On resume, regenerate the plan from the existing one |
 | `--max-agent-loop` | `MAX_AGENT_LOOP` | `200` | Hard maximum assistant/model turns |
 | `--max-tool-calls-per-loop` | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft per-turn cap on tool calls |
 | `--max-stagnant-rounds` | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool/result cycle |
@@ -598,12 +608,23 @@ be revised by the executor when the approach must change.
 ```bash
 # 1. write a plan only
 .venv/bin/python cli/run_agent.py --llm-agent-goal "Create a product CRUD API" --llm-agent-plan-mode only
-# 2. later, resume that task and execute its plan
-.venv/bin/python cli/run_agent.py --llm-agent-goal "Create a product CRUD API" \
-    --resume --llm-agent-plan-mode existing
+# 2. later, resume that task: it reuses its plan and state (the goal is optional)
+.venv/bin/python cli/run_agent.py --resume
+# (or target a specific task; --task-id implies --resume)
+.venv/bin/python cli/run_agent.py --task-id 2026-12-01-0715-create-a-product
 # 3. or do both in one shot
 .venv/bin/python cli/run_agent.py --llm-agent-goal "Create a product CRUD API" --llm-agent-plan-mode auto
 ```
+
+Resume continues the task it points at instead of starting over: it reuses the task's existing
+plan and state file, keeps the progress already ticked, and runs the executor from the first open
+step (`--plan-mode` is ignored while resuming; a plain `--resume` never invents a second plan). The
+goal is optional on resume — without one the executor is told to continue the plan; when one is
+given it is the instruction for this run and the plan stays authoritative. Set `--replan` to
+regenerate the plan explicitly: the planner is handed the existing plan, the current progress, the
+workspace and the goal as its base, rewrites the same plan file, and the state file is reseeded
+(ticks of steps still in the plan are kept). `--replan` is ignored on a fresh task and in
+review-only mode.
 
 Plans are named `plan-YYYY-MM-DD-HHMM-<goal-slug>.md` inside `LLM_AGENT_PLAN_DIR` (`plans/` by
 default) in this task's `.task/` storage, so the date, the time and a few words of the goal identify

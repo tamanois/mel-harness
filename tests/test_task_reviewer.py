@@ -10,6 +10,7 @@ from typing import Any
 from unittest import mock
 
 from agents.task_reviewer import (
+    TASK_REVIEWER_FINAL_TURN_MESSAGE,
     TASK_REVIEWER_INSTRUCTIONS,
     TASK_REVIEWER_POLICY,
     TASK_REVIEWER_TOOL_NAMES,
@@ -143,11 +144,15 @@ class TaskReviewerBuildTests(_SettingsCase):
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
 
-    def test_there_is_no_json_verdict_machinery(self) -> None:
+    def test_no_verdict_machinery_but_a_forced_final_turn(self) -> None:
         agent = self._build()
 
-        for absent in ("validate_turn", "final_turn", "response_format"):
+        for absent in ("validate_turn", "response_format"):
             self.assertNotIn(absent, agent.model_kwargs)
+        final_turn = agent.model_kwargs["final_turn"]
+        self.assertTrue(final_turn.drop_tools)
+        self.assertEqual(final_turn.message, TASK_REVIEWER_FINAL_TURN_MESSAGE)
+        self.assertIn("budget", final_turn.message.lower())
 
     def test_a_denied_toolset_leaves_a_plain_chat_agent(self) -> None:
         denied = ",".join(TASK_REVIEWER_TOOL_NAMES)
@@ -155,6 +160,8 @@ class TaskReviewerBuildTests(_SettingsCase):
 
         self.assertFalse(agent.tools)
         self.assertIsNone(agent.handlers)
+        # Loop hooks require handlers, so a tool-less reviewer gets no final turn.
+        self.assertNotIn("final_turn", agent.model_kwargs)
 
     def test_only_cannot_widen_the_policy(self) -> None:
         agent = self._build(llm_agent_tool_only="exec_command,read_file")

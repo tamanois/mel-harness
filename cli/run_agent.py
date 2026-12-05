@@ -13,6 +13,7 @@ Usage:
     .venv/bin/python cli/run_agent.py --llm-agent-goal "..." --llm-agent-plan-mode only
     .venv/bin/python cli/run_agent.py --llm-agent-goal "..." --llm-agent-plan-mode auto
     .venv/bin/python cli/run_agent.py --llm-agent-goal "..." --llm-agent-plan-mode existing
+    .venv/bin/python cli/run_agent.py --review-only --task-id <id>  # audit an executed task
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from agents import planner  # noqa: E402
 from agents import reviewer as reviewer_agent  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
-from agents.journal import Journal  # noqa: E402
+from agents.journal import Journal, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
@@ -79,6 +80,13 @@ DEFAULT_INSTRUCTIONS = (
 
 #: The executor may use every tool this run built.
 EXECUTOR_POLICY = ToolPolicy()
+
+#: First user turn when a resume continues a plan without a new goal. The plan addendum
+#: already carries the progress and next step, so this only points the executor back at it.
+CONTINUE_PROMPT = (
+    "Continue the plan from where the previous run stopped. Re-read the plan and the plan "
+    "state, then pick up from the first unticked step."
+)
 
 #: A delegated investigation is read-only: no writes, no shell, no recursion.
 SUBAGENT_POLICY = ToolPolicy(
@@ -630,24 +638,39 @@ def _plan_phase(
     *,
     report_text: bool,
     task_root: str | Path | None = None,
+    target: str | None = None,
+    base: planner.Plan | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
+
+    ``target`` pins the plan path (a replan rewrites the plan already on disk); when
+    it is omitted a new, goal-named path is generated. ``base`` is the plan a replan
+    revises: its text and progress frame the prompt, and a file the planner did not
+    rewrite is treated as stale rather than accepted as the answer.
 
     The plan is ``None`` when planning failed or produced nothing usable: a broken
     plan phase must not fail an otherwise viable run, so the caller continues
     without one and logs the degradation.
     """
-    try:
-        target = planner.plan_path(settings, goal, task_root=task_root)
-    except ValueError as exc:
-        print(f"error: invalid plan path: {exc}", file=sys.stderr)
-        return None, None
+    if target is None:
+        try:
+            target = planner.plan_path(settings, goal, task_root=task_root)
+        except ValueError as exc:
+            print(f"error: invalid plan path: {exc}", file=sys.stderr)
+            return None, None
 
     sandbox = _plan_sandbox(settings, task_root)
+    if base is not None:
+        done, total, next_step = planner.plan_progress(sandbox, base.state)
+        prompt = planner.replan_prompt(
+            goal, base.text, done=done, total=total, next_step=next_step
+        )
+    else:
+        # The goal is framed so its own instructions read as work to plan, not orders to
+        # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
+        prompt = planner.planner_prompt(goal)
     session = build_planner_session(settings, target, task_root=task_root)
-    # The goal is framed so its own instructions read as work to plan, not orders to execute.
-    # ``target`` above still comes from the raw goal, which keeps the plan slug clean.
-    run = _turn(session, planner.planner_prompt(goal), label="plan", fields=_plan_fields(settings))
+    run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
 
     if run.status is not RunStatus.COMPLETED:
@@ -656,7 +679,9 @@ def _plan_phase(
         return run, None
 
     try:
-        plan = planner.capture_plan(sandbox, target, run.text)
+        plan = planner.capture_plan(
+            sandbox, target, run.text, stale_text=base.text if base is not None else None
+        )
     except (OSError, ValueError) as exc:
         LOGGER.warning("plan phase produced no usable plan: %s", exc)
         print(f"warning: no usable plan ({exc}); continuing without one")
@@ -778,13 +803,14 @@ def _task_review_fields(settings: Settings) -> dict[str, Any]:
 
 
 def _task_review(
-    session: ChatSession,
+    session: ChatSession | None,
     settings: Settings,
     plan: planner.Plan,
     *,
     task_root: str | Path | None,
     fields: dict[str, Any],
     memory_store: MemoryStore | None = None,
+    evidence_messages: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[tuple[str, RunResult]]:
     """Verify the finished plan with the task reviewer, optionally fixing and re-verifying.
 
@@ -820,6 +846,8 @@ def _task_review(
         )
     except Exception as exc:  # noqa: BLE001 - a broken reviewer must not fail the run
         LOGGER.warning("task reviewer could not be built (%s); using reconciliation", exc)
+        if session is None:
+            return []
         reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
         return [("reconcile", reconciled)] if reconciled is not None else []
 
@@ -828,19 +856,28 @@ def _task_review(
         logger=logging.getLogger("agent.task_reviewer"),
     )
     show_loop = settings.llm_agent_verbose_loop
-    fix_mode = settings.llm_agent_task_reviewer_mode == "fix"
+    # Without an executor session (an audit-only review) it can neither fix nor reconcile.
+    fix_mode = settings.llm_agent_task_reviewer_mode == "fix" and session is not None
     rounds_left = settings.llm_agent_task_reviewer_max_rounds if fix_mode else 0
     phases: list[tuple[str, RunResult]] = []
     needs_reconcile = False
 
     def review(label: str) -> tuple[bool, RunResult]:
         current, current_total, _ = planner.plan_progress(sandbox, plan.state)
+        if evidence_messages is None:
+            # Normal run: the executor transcript, which grows with each fix turn.
+            messages = session.history if session is not None else []
+        else:
+            # Review-only run: the recorded journal, plus any fix turns this run made.
+            messages = list(evidence_messages)
+            if session is not None:
+                messages = [*messages, *session.history]
         prompt = task_reviewer_agent.task_review_prompt(
             plan.path,
             plan.state,
             done=current,
             total=current_total or total,
-            evidence=_run_evidence(session.history),
+            evidence=_run_evidence(messages),
         )
         reviewer = ChatSession(
             client,
@@ -872,7 +909,8 @@ def _task_review(
     complete, review_run = review("review")
     round_number = 0
     while (
-        review_run.status is RunStatus.COMPLETED
+        session is not None
+        and review_run.status is RunStatus.COMPLETED
         and fix_mode
         and not complete
         and round_number < rounds_left
@@ -898,7 +936,9 @@ def _task_review(
             break
         complete, review_run = review(f"review-{round_number + 1}")
 
-    if review_run.status is not RunStatus.COMPLETED or needs_reconcile:
+    if session is not None and (
+        review_run.status is not RunStatus.COMPLETED or needs_reconcile
+    ):
         # The audit failed (or a fix turn aborted): recover whatever ticks are provable.
         reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
         if reconciled is not None:
@@ -935,6 +975,15 @@ def _journal_observer(
     journal = Journal(sandbox, directory)
     LOGGER.info("journal %s", journal.path)
     return journal.append
+
+
+def _resume_requested(settings: Settings) -> bool:
+    """Whether this run continues an existing task.
+
+    ``--task-id`` implies resume: naming a task clearly means "continue that one",
+    so it is no longer silently ignored without ``--resume``.
+    """
+    return settings.llm_agent_resume or bool(settings.llm_agent_task_id.strip())
 
 
 def _resolve_goal(settings: Settings) -> str | None:
@@ -979,7 +1028,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     mode = settings.llm_agent_plan_mode
     try:
         layout = resolve_task(
-            settings, goal, resume=settings.llm_agent_resume, task_id=settings.llm_agent_task_id
+            settings, goal, resume=_resume_requested(settings), task_id=settings.llm_agent_task_id
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1004,42 +1053,102 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     if memory_store is not None:
         notes.append(f"Evidence: .task/{settings.llm_agent_evidence_dir}/")
 
-    if mode == "off":
-        run = _turn(
-            build_session(
-                workspace_settings,
-                journal=journal,
-                memory_store=memory_store,
-                on_compaction=compaction,
-                context_notes=tuple(notes),
-                task_root=layout.storage,
-                goal=goal,
-            ),
-            goal,
-            label="goal",
-            fields=fields,
-        )
-        _report(run)
-        return 0 if run.status is RunStatus.COMPLETED else 1
-
-    plan: planner.Plan | None
+    resume = _resume_requested(settings)
+    replan = settings.llm_agent_replan
+    plan: planner.Plan | None = None
     plan_run: RunResult | None = None
-    if mode == "existing":
+    # Prior runs' journals are a resumed review's evidence. Reading them here (before
+    # this run's journal file exists) makes the resume review cumulative, not blind.
+    evidence_messages: list[dict[str, Any]] | None = None
+
+    # Resume continues the task it points at: reuse the plan it already has, or
+    # regenerate it only when --replan is set. A plain --resume never invents a
+    # second plan, whatever the plan mode says.
+    if resume:
+        plan = _load_existing_plan(workspace_settings, task_root=layout.storage)
+        if plan is not None:
+            plan.state = planner.plan_state_path(plan.path)
+            evidence_messages = read_journal(container_sandbox, journal_directory)
+            if replan:
+                base = plan
+                plan_run, plan = _plan_phase(
+                    workspace_settings,
+                    goal,
+                    report_text=mode == "only",
+                    task_root=layout.storage,
+                    target=base.path,
+                    base=base,
+                )
+                if plan is None:
+                    # Planning failed: the existing plan is still valid, so keep it.
+                    LOGGER.warning("replan failed; continuing with the existing plan")
+                    plan = base
+                if mode == "only":
+                    print(
+                        f"task {layout.task_id}; resume it later with: "
+                        f"--resume --task-id {layout.task_id}"
+                    )
+                    return 0
+            elif mode in ("only", "auto"):
+                LOGGER.warning(
+                    "plan mode %s ignored while resuming: reusing the existing plan", mode
+                )
+        else:
+            # No plan to resume: an explicit --replan has nothing to regenerate.
+            if replan:
+                LOGGER.warning("--replan ignored: this task has no plan to regenerate")
+            if mode == "existing":
+                return 2  # _load_existing_plan already reported why
+    elif replan:
+        LOGGER.warning("--replan ignored: it only applies when resuming with --resume/--task-id")
+
+    # A fresh --existing run loads the plan now (a resume already tried above).
+    if plan is None and mode == "existing":
         plan = _load_existing_plan(workspace_settings, task_root=layout.storage)
         if plan is None:
             return 2
-    else:
-        plan_run, plan = _plan_phase(
-            workspace_settings, goal, report_text=mode == "only", task_root=layout.storage
-        )
-        if mode == "only":
-            if plan is None:
-                return 1
-            print(
-                f"task {layout.task_id}; reuse it with: --llm-agent-resume "
-                "--llm-agent-plan-mode existing"
+
+    # No plan resolved yet: run the goal directly, or plan it first, following the mode.
+    if plan is None:
+        if mode == "off":
+            if not goal:
+                print(
+                    "error: this task has no plan; provide --goal to run one, or plan it first "
+                    "with --goal ... --llm-agent-plan-mode only",
+                    file=sys.stderr,
+                )
+                return 2
+            run = _turn(
+                build_session(
+                    workspace_settings,
+                    journal=journal,
+                    memory_store=memory_store,
+                    on_compaction=compaction,
+                    context_notes=tuple(notes),
+                    task_root=layout.storage,
+                    goal=goal,
+                ),
+                goal,
+                label="goal",
+                fields=fields,
             )
-            return 0
+            _report(run)
+            return 0 if run.status is RunStatus.COMPLETED else 1
+        if mode in ("only", "auto"):
+            if not goal:
+                print("error: planning needs a --goal", file=sys.stderr)
+                return 2
+            plan_run, plan = _plan_phase(
+                workspace_settings, goal, report_text=mode == "only", task_root=layout.storage
+            )
+            if mode == "only":
+                if plan is None:
+                    return 1
+                print(
+                    f"task {layout.task_id}; resume it later with: "
+                    f"--resume --task-id {layout.task_id}"
+                )
+                return 0
 
     protected: tuple[str, ...] = ()
     extra = ""
@@ -1071,7 +1180,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
         task_root=layout.storage,
         goal=goal,
     )
-    run = _turn(session, goal, label="goal", fields=fields)
+    run = _turn(session, goal or CONTINUE_PROMPT, label="goal", fields=fields)
     _report(run)
 
     plan_phases: list[tuple[str, RunResult]] = []
@@ -1090,6 +1199,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
                 task_root=layout.storage,
                 fields=fields,
                 memory_store=memory_store,
+                evidence_messages=evidence_messages,
             )
 
     if plan is not None:
@@ -1104,6 +1214,92 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
         _report_total(phases)
 
     return 0 if run.status is RunStatus.COMPLETED else 1
+
+
+def _review_only(settings: Settings, fields: dict[str, Any]) -> int:
+    """Verify an already-executed task with the task reviewer alone.
+
+    No goal turn runs and no new task is created: the task is ``--task-id`` or the
+    latest one, its plan and state are read from disk, and the executor's journal
+    supplies the run evidence. ``review`` mode audits only; ``fix`` mode builds an
+    executor session (without the goal turn) so unfinished work can be remediated
+    and re-verified. The exit code follows the review turn itself; an incomplete
+    verdict is reported in the prose and the plan status, not raised.
+    """
+    try:
+        layout = resolve_task(settings, "", resume=True, task_id=settings.llm_agent_task_id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    LOGGER.info("task %s workspace=%s (review only)", layout.task_id, layout.workspace)
+    fields = {**fields, "task_id": layout.task_id}
+    workspace_settings = bind_workspace(settings, layout)
+
+    plan = _load_existing_plan(workspace_settings, task_root=layout.storage)
+    if plan is None:
+        return 2
+    plan.state = planner.plan_state_path(plan.path)
+
+    sandbox = _plan_sandbox(workspace_settings, layout.storage)
+    _done, total, _ = planner.plan_progress(sandbox, plan.state)
+    if not total:
+        print(
+            f"error: no plan state with steps for task {layout.task_id!r} ({plan.state!r})",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(f"plan state {plan.state}")
+    _report_plan_status(workspace_settings, plan, task_root=layout.storage)
+
+    container_sandbox = PathSandbox(settings.llm_agent_dir)
+    journal_directory = (
+        runtime_relative(layout, settings.llm_agent_journal_dir)
+        if settings.llm_agent_journal_dir.strip()
+        else ""
+    )
+    evidence_messages = read_journal(container_sandbox, journal_directory)
+    memory_store = (
+        MemoryStore(container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir))
+        if settings.llm_agent_tools
+        else None
+    )
+
+    session: ChatSession | None = None
+    if settings.llm_agent_task_reviewer_mode == "fix":
+        # Fix mode needs an executor to continue the work: build one without the goal
+        # turn, so the reviewer's feedback lands on a session that has the plan in view.
+        done, total, next_step = planner.plan_progress(sandbox, plan.state)
+        session = build_session(
+            workspace_settings,
+            extra_instructions=planner.plan_instructions(
+                plan.path, plan.state, done=done, total=total, next_step=next_step
+            ),
+            protected_paths=(plan.state,),
+            state_target=plan.state,
+            context_notes=(
+                f"Authoritative plan: {plan.path}",
+                f"Live progress: {plan.state}",
+            ),
+            memory_store=memory_store,
+            task_root=layout.storage,
+            goal="",
+        )
+
+    phases = _task_review(
+        session,
+        workspace_settings,
+        plan,
+        task_root=layout.storage,
+        fields=fields,
+        memory_store=memory_store,
+        evidence_messages=evidence_messages,
+    )
+
+    _report_plan_status(workspace_settings, plan, task_root=layout.storage)
+    if not phases:
+        return 1
+    return 0 if phases[-1][1].status is RunStatus.COMPLETED else 1
 
 
 def _interactive(
@@ -1142,6 +1338,14 @@ def _normalize_cli_flags(argv: list[str]) -> list[str]:
                 out.append("--llm-agent-resume")
             else:
                 out.append("--llm-agent-resume=true")
+        elif token.startswith("--replan="):
+            out.append("--llm-agent-replan=" + token.split("=", 1)[1])
+        elif token == "--replan":
+            out.append("--llm-agent-replan=true")
+        elif token.startswith("--review-only="):
+            out.append("--llm-agent-review-only=" + token.split("=", 1)[1])
+        elif token == "--review-only":
+            out.append("--llm-agent-review-only=true")
         elif token.startswith("--task-id="):
             out.append("--llm-agent-task-id=" + token.split("=", 1)[1])
         elif token == "--task-id":
@@ -1191,7 +1395,7 @@ def main() -> int:
         goal = goal_text or "interactive"
         try:
             layout = resolve_task(
-                settings, goal, resume=settings.llm_agent_resume, task_id=settings.llm_agent_task_id
+                settings, goal, resume=_resume_requested(settings), task_id=settings.llm_agent_task_id
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -1223,9 +1427,17 @@ def main() -> int:
             initial=goal_text,
         )
 
-    if not settings.llm_agent_goal and not settings.llm_agent_goal_file.strip():
+    if settings.llm_agent_review_only:
+        return _review_only(settings, fields)
+
+    if not (
+        settings.llm_agent_goal
+        or settings.llm_agent_goal_file.strip()
+        or _resume_requested(settings)
+    ):
         print(
-            "error: set --goal, --goal-file, or --llm-agent-interactive true",
+            "error: set --goal, --goal-file, --resume, --task-id, --review-only, "
+            "or --llm-agent-interactive true",
             file=sys.stderr,
         )
         return 2

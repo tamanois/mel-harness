@@ -446,9 +446,10 @@ class LLMClient:
 
         ``validate_turn`` and ``final_turn`` shape a tool loop only: the first
         ends it as soon as it returns true, the second adds one tools-free turn
-        at the ceiling. ``on_loop`` reports each finished turn; ``on_message``
-        reports a tool turn's text before its handlers run. All of these are
-        client-side policy and never enter the payload.
+        at the ceiling, optionally appending ``final_turn.message`` as a user turn.
+        ``on_loop`` reports each finished turn; ``on_message`` reports a tool
+        turn's text before its handlers run. All of these are client-side policy
+        and never enter the payload.
         """
         payload: dict[str, Any] = {}
         for key, value in (

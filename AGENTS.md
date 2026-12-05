@@ -274,13 +274,22 @@ The library must stay silent when embedded — never call `configure_logging` fr
   stop conditions. `validate_turn` sees each assistant turn's text and, when true, ends the loop with
   that turn's result even if the model also requested tools (those calls are not executed). With a
   `final_turn`, an answer that does not validate is not terminal: the loop sends exactly one extra
-  request with `tools`/`tool_choice` dropped and `final_turn.payload` merged over it, then returns the
-  answer it got; the same forced turn is sent when `max_agent_loop` is spent. `LLMToolLoopError` is
-  raised only when no `final_turn` is configured or it was already used. Both hooks are policy like
-  `on_loop`: they never enter the payload, and a raising validator is logged at `WARNING` and ignored.
+  request with `tools`/`tool_choice` dropped, `final_turn.message` appended as a user turn when set,
+  and `final_turn.payload` merged over it, then returns the answer it got; the same forced turn is
+  sent when `max_agent_loop` is spent. `LLMToolLoopError` is raised only when no `final_turn` is
+  configured or it was already used. Both hooks are policy like `on_loop`: they never enter the
+  payload, and a raising validator is logged at `WARNING` and ignored.
 
 **Planning phase** (`LLM_AGENT_PLAN_MODE`, implemented in `agents/planner.py`, dispatched by
-`cli/run_agent.py`) — `off | only | auto | existing`. The planner is a plain `Agent` with
+`cli/run_agent.py`) — `off | only | auto | existing`. **Resume reuses the task's plan and state**:
+`--resume`/`--task-id` load the existing plan, reseed the same state (ticks kept) and ignore
+`llm_agent_plan_mode` (a warning is logged for `only`/`auto`); the goal is optional, and without one
+the executor gets `CONTINUE_PROMPT` while the plan addendum stays authoritative. A new boolean
+`llm_agent_replan` (`--replan`) regenerates the plan instead: `_plan_phase` is called with the
+existing plan as `base` (its text and progress frame `planner.replan_prompt`) and the same path as
+`target`, so `update_plan` rewrites that plan in place and `capture_plan(stale_text=…)` refuses to
+accept a file the planner did not rewrite; a failed replan falls back to the existing plan. `--replan`
+is ignored on a fresh task and in review-only mode. The planner is a plain `Agent` with
 purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `web_fetch`,
 `list_files`, `search_names`, `search_content`, `read_file`, `update_plan`. The user message is
 `planner_prompt(goal)`: a fixed preamble stating that the request is *input to plan*, so an
@@ -317,7 +326,10 @@ replaced by a fresh, read-only **task reviewer** (`agents/task_reviewer.py`, run
 layered by `task_reviewer_settings()`) and a restricted toolset: `list_files`/`search_names`/
 `search_content`/`read_file` over the shared workspace plus `.task/` storage, the bound
 `tick_checklist_item`/`checklist_status`, and the read-only `investigate` sub-agent. It is a **plain
-agent**, not a verdict oracle: no `validate_turn`/`final_turn`/`parse_*` and no `response_format`.
+agent**, not a verdict oracle: no `validate_turn`/`parse_*` and no `response_format`. It does install
+a `final_turn` whose `message` tells it, when its turn budget is spent, to answer from what it has
+already investigated; the loop then sends that one tools-withheld turn, so a long review still ends
+with a prose assessment instead of `max_agent_loop`.
 It reads the plan, the state file and a capped summary of the executor's transcript
 (`_run_evidence`), treats the ticks as claims, verifies every step (ticked or unticked), and
 untick unproven work (`tick_checklist_item(..., checked=false)`). Its final answer is free
@@ -334,6 +346,15 @@ reviewer runs whenever a plan has steps (including an already-complete state, wh
 and the goal turn completed. `agents/task_reviewer.py::build_task_reviewer` accepts
 `extra_toolsets` and gates them through `TASK_REVIEWER_POLICY`, so adding a capability (e.g. exec
 later) is one policy name plus the caller-supplied toolset.
+
+A **review-only run** (`llm_agent_review_only`, `--review-only`) skips the goal turn entirely: it
+resumes the `--task-id` (or latest) task, loads its plan and state from disk, reads the task's
+journals through `agents/journal.py::read_journal` (every run it spans, oldest first, capped) for
+evidence, and runs the reviewer. `review` mode
+is a single audit pass with no executor session; `fix` mode builds an executor session (without the
+goal turn) and feeds the reviewer's findings back, re-verifying as usual. Its exit code follows the
+review turn rather than the task's completeness. Passing `--review-only` forces
+`resolve_task(resume=True)`, so a typo can never create an empty task.
 
 **Context handling** — `client/context.py` owns estimation (chars/4), the `Composition` breakdown,
 `cap_tool_result`, `elide_old_tool_results` and `compact_history`; it never imports litellm and never
@@ -359,8 +380,9 @@ shrink the estimate is skipped. `LLMResult.compactions` / `RunResult.compactions
 `LLM_AGENT_DIR/tasks/<task-id>/`, split into a `storage/` (the `.task/` root: `plans/` and
 `evidence/`, reachable only through the router) and a `runtime/` (journal, memory records,
 checkpoints) that file tools cannot reach. `task-id` is `<YYYY-MM-DD-HHMMSS>-<slug>`; a run starts a
-new task unless `--resume` is passed, `--task-id` narrows a resume to one task (ignored without
-`--resume`), and `--workspace <path>` (or an absolute `LLM_AGENT_WORKSPACE`) points the shared
+new task unless `--resume` is passed, `--task-id` selects one task and implies resume (`--resume`
+alone takes the latest), and `--workspace <path>` (or an absolute `LLM_AGENT_WORKSPACE`) points the
+shared
 workspace elsewhere. `bind_workspace` returns a settings copy with `llm_agent_dir` pointed at the
 shared workspace; task storage is reached via the router, not the binding.
 
@@ -447,6 +469,10 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `--llm-agent-tool-only` intersects the agent's own allow-list, so it can never grant a tool the
   agent was not allowed; `--llm-agent-tool-deny` wins over both. Denying every tool leaves a plain
   chat agent, not a broken one.
+- Resume never creates a second plan: `--resume`/`--task-id` reuse the existing plan and reseed the
+  same state (ticks kept), and `--replan` rewrites that same plan file from the existing base. On
+  resume without a goal, `CONTINUE_PROMPT` is the first user turn. `read_journal` aggregates every
+  `journal-*.jsonl` in a task, so a resumed or review-only audit sees all runs, not just the last.
 - `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
 - The context estimate is chars/4 and deliberately under-counts code and JSON. Preflight is a
   safety rail, not a measurement: the provider-error path compacts once and retries a single time

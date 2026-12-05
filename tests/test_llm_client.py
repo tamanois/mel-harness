@@ -1408,6 +1408,50 @@ class LoopHookTests(unittest.TestCase):
         self.assertEqual(final["response_format"], {"type": "json_object"})
         self.assertTrue(any(message["role"] == "tool" for message in final["messages"]))
 
+    def test_final_turn_appends_its_message_as_a_user_turn(self) -> None:
+        always_tool = _tool_response(_ToolCall("a", "get_weather", {"city": "X"}))
+        with mock.patch.object(
+            llm_client_module,
+            "completion",
+            side_effect=[always_tool, _response("assessment")],
+        ) as call:
+            result = _client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                max_agent_loop=1,
+                final_turn=FinalTurn(message="Budget spent; answer now."),
+            )
+
+        final = call.call_args_list[-1].kwargs
+        self.assertNotIn("tools", final)
+        self.assertEqual(
+            final["messages"][-1],
+            {"role": "user", "content": "Budget spent; answer now."},
+        )
+        self.assertEqual(result.text, "assessment")
+
+    def test_final_turn_message_is_journaled(self) -> None:
+        always_tool = _tool_response(_ToolCall("a", "get_weather", {"city": "X"}))
+        journal: list[dict[str, object]] = []
+        with mock.patch.object(
+            llm_client_module,
+            "completion",
+            side_effect=[always_tool, _response("assessment")],
+        ):
+            _client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                max_agent_loop=1,
+                final_turn=FinalTurn(message="Budget spent; answer now."),
+                journal=journal.append,
+            )
+
+        self.assertIn(
+            {"role": "user", "content": "Budget spent; answer now."}, journal
+        )
+
     def test_final_turn_tool_calls_are_not_executed(self) -> None:
         always_tool = _tool_response(_ToolCall("a", "get_weather", {"city": "X"}))
         executed: list[str] = []

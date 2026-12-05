@@ -14,6 +14,7 @@ from unittest import mock
 from agents import RunResult, RunStatus, planner
 from agents.evidence import EvidenceSink
 from agents.memory import MemoryStore
+from agents.tasks import TaskLayout
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
 from client.tool_loop import LoopProgress
@@ -809,8 +810,7 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         build.assert_not_called()
         self.assertEqual(self.turns, [])
-        self.assertIn("--llm-agent-resume", out.getvalue())
-        self.assertIn("--llm-agent-plan-mode existing", out.getvalue())
+        self.assertIn("--resume --task-id", out.getvalue())
         self.assertNotIn("--llm-agent-plan-file", out.getvalue())
 
     def test_only_mode_fails_when_no_plan_is_produced(self) -> None:
@@ -961,6 +961,122 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         reconcile.assert_not_called()
         self.assertIn("review=200ms fix-1=300ms", out.getvalue())
+
+
+class ResumeDispatchTests(unittest.TestCase):
+    """``_run_goal`` reuses a resumed task's plan unless ``--replan`` is explicit."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.task_id = "2026-01-01-000000-build-it"
+        (self.agent_dir / "tasks" / self.task_id).mkdir(parents=True)
+        self.turns: list[dict[str, Any]] = []
+
+    def _settings(self, **overrides: Any) -> Settings:
+        values: dict[str, Any] = {
+            "llm_agent_dir": self.agent_dir,
+            "llm_agent_resume": True,
+            "llm_agent_task_id": self.task_id,
+            "llm_agent_goal": None,
+        }
+        values.update(overrides)
+        return _settings(**values)
+
+    def _turn(self, session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+        self.turns.append({"session": session, "text": text, "label": label})
+        return RunResult(
+            status=RunStatus.COMPLETED, text=f"{label} answer", iterations=1, elapsed_ms=1000.0
+        )
+
+    def _plan(self) -> planner.Plan:
+        return planner.Plan(path=".task/plans/plan-x.md", text="# plan\n\n## Steps\n1. one")
+
+    def test_resume_reuses_the_existing_plan_and_ignores_auto_mode(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase") as plan_phase, \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=self._plan()), \
+                mock.patch.object(run_agent, "_reconcile", return_value=None), \
+                mock.patch.object(run_agent, "read_journal", return_value=[]), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings(llm_agent_plan_mode="auto"), {})
+
+        self.assertEqual(code, 0)
+        plan_phase.assert_not_called()
+        self.assertIn("## Plan to implement", build.call_args.kwargs["extra_instructions"])
+        # No goal given: the executor is told to continue the plan from the state file.
+        self.assertEqual(self.turns[0]["text"], run_agent.CONTINUE_PROMPT)
+
+    def test_resume_with_no_plan_and_no_goal_refuses_to_run(self) -> None:
+        with mock.patch.object(run_agent, "build_session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=None), \
+                redirect_stderr(io.StringIO()):
+            code = run_agent._run_goal(self._settings(llm_agent_plan_mode="off"), {})
+
+        self.assertEqual(code, 2)
+        build.assert_not_called()
+        self.assertEqual(self.turns, [])
+
+    def test_resume_with_goal_and_no_plan_runs_the_goal_directly(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings(llm_agent_plan_mode="off", llm_agent_goal="finish it"), {}
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+        self.assertEqual(self.turns[0]["text"], "finish it")
+
+    def test_replan_rewrites_the_same_plan_file_from_the_existing_base(self) -> None:
+        plan = self._plan()
+        revised = planner.Plan(path=plan.path, text="# revised plan")
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# revised plan", elapsed_ms=200.0)
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, revised)
+                ) as plan_phase, \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=plan), \
+                mock.patch.object(run_agent, "_reconcile", return_value=None), \
+                mock.patch.object(run_agent, "read_journal", return_value=[]), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings(llm_agent_plan_mode="off", llm_agent_replan=True), {}
+            )
+
+        self.assertEqual(code, 0)
+        plan_phase.assert_called_once()
+        self.assertEqual(plan_phase.call_args.kwargs["target"], plan.path)
+        self.assertIs(plan_phase.call_args.kwargs["base"], plan)
+
+    def test_resume_passes_prior_journals_to_the_task_review(self) -> None:
+        journal = [{"role": "user", "content": "previous run"}]
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=self._plan()), \
+                mock.patch.object(run_agent, "read_journal", return_value=journal), \
+                mock.patch.object(run_agent, "_task_review", return_value=[]) as review, \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings(
+                    llm_agent_plan_mode="off", llm_agent_task_reviewer_mode="review"
+                ),
+                {},
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(review.call_args.kwargs["evidence_messages"], journal)
+
+    def test_task_id_alone_implies_resume(self) -> None:
+        self.assertTrue(run_agent._resume_requested(_settings(llm_agent_task_id="abc")))
+        self.assertTrue(run_agent._resume_requested(_settings(llm_agent_resume=True)))
+        self.assertFalse(run_agent._resume_requested(_settings()))
 
 
 class TaskReviewDispatchTests(unittest.TestCase):
@@ -1140,9 +1256,136 @@ class TaskReviewDispatchTests(unittest.TestCase):
 
 
 
+class ReviewOnlyTests(unittest.TestCase):
+    """``_review_only`` audits an existing task without running a goal."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.agent_dir = root / "agent_dir"
+        self.workspace = root / "workspace"
+        self.storage = self.agent_dir / "tasks" / "2026-01-02-030405-goal" / "storage"
+        self.runtime = self.agent_dir / "tasks" / "2026-01-02-030405-goal" / "runtime"
+        for path in (self.agent_dir, self.workspace, self.storage, self.runtime):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def _layout(self) -> TaskLayout:
+        return TaskLayout(
+            task_id="2026-01-02-030405-goal",
+            container=self.agent_dir,
+            workspace=self.workspace,
+            storage=self.storage,
+            runtime=self.runtime,
+        )
+
+    def _settings(self, **overrides: Any) -> Settings:
+        return _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_workspace=self.workspace,
+            llm_agent_review_only=True,
+            **overrides,
+        )
+
+    def _run(
+        self, *, total: int = 2, phases: list[tuple[str, RunResult]] | None = None
+    ) -> tuple[int, mock.Mock, mock.Mock, mock.Mock, str]:
+        plan = planner.Plan(path=".task/plans/p.md", text="## Steps\n1. one\n", state="")
+        review_run = RunResult(status=RunStatus.COMPLETED, text="assessment", elapsed_ms=1.0)
+        result = phases if phases is not None else [("review", review_run)]
+        review = mock.Mock(return_value=result)
+        with mock.patch.object(
+            run_agent, "resolve_task", return_value=self._layout()
+        ) as resolve, mock.patch.object(
+            run_agent, "_load_existing_plan", return_value=plan
+        ), mock.patch.object(
+            run_agent.planner, "plan_progress", return_value=(0, total, None)
+        ), mock.patch.object(
+            run_agent, "read_journal", return_value=[{"role": "user", "content": "go"}]
+        ) as journal, mock.patch.object(
+            run_agent, "_report_plan_status"
+        ), mock.patch.object(
+            run_agent, "_task_review", review
+        ), redirect_stdout(io.StringIO()) as out:
+            code = run_agent._review_only(self._settings(), {})
+        return code, review, resolve, journal, out.getvalue()
+
+    def test_it_audits_the_selected_task_without_a_goal(self) -> None:
+        code, review, resolve, journal, _ = self._run()
+
+        self.assertEqual(code, 0)
+        self.assertTrue(resolve.call_args.kwargs["resume"])
+        self.assertIsNone(review.call_args.args[0])
+        self.assertEqual(
+            review.call_args.kwargs["evidence_messages"],
+            [{"role": "user", "content": "go"}],
+        )
+        journal.assert_called_once()
+
+    def test_fix_mode_builds_an_executor_session(self) -> None:
+        plan = planner.Plan(path=".task/plans/p.md", text="## Steps\n1. one\n", state="")
+        session = mock.Mock()
+        review = mock.Mock(return_value=[])
+        with mock.patch.object(
+            run_agent, "resolve_task", return_value=self._layout()
+        ), mock.patch.object(
+            run_agent, "_load_existing_plan", return_value=plan
+        ), mock.patch.object(
+            run_agent.planner, "plan_progress", return_value=(0, 2, None)
+        ), mock.patch.object(
+            run_agent, "read_journal", return_value=[]
+        ), mock.patch.object(
+            run_agent, "_report_plan_status"
+        ), mock.patch.object(
+            run_agent, "build_session", return_value=session
+        ) as build, mock.patch.object(
+            run_agent, "_task_review", review
+        ), redirect_stdout(io.StringIO()):
+            run_agent._review_only(
+                self._settings(llm_agent_task_reviewer_mode="fix"), {}
+            )
+
+        build.assert_called_once()
+        self.assertIs(review.call_args.args[0], session)
+
+    def test_a_missing_plan_exits_two(self) -> None:
+        with mock.patch.object(
+            run_agent, "resolve_task", return_value=self._layout()
+        ), mock.patch.object(
+            run_agent, "_load_existing_plan", return_value=None
+        ), redirect_stderr(io.StringIO()):
+            code = run_agent._review_only(self._settings(), {})
+
+        self.assertEqual(code, 2)
+
+    def test_no_plan_steps_exits_two(self) -> None:
+        plan = planner.Plan(path=".task/plans/p.md", text="", state="")
+        with mock.patch.object(
+            run_agent, "resolve_task", return_value=self._layout()
+        ), mock.patch.object(
+            run_agent, "_load_existing_plan", return_value=plan
+        ), mock.patch.object(
+            run_agent.planner, "plan_progress", return_value=(0, 0, None)
+        ), redirect_stderr(io.StringIO()) as err:
+            code = run_agent._review_only(self._settings(), {})
+
+        self.assertEqual(code, 2)
+        self.assertIn("no plan state", err.getvalue())
+
+    def test_a_failed_review_exits_one(self) -> None:
+        failed = RunResult(status=RunStatus.FAILED, text=None, elapsed_ms=1.0)
+        code, _, _, _, _ = self._run(phases=[("review", failed)])
+
+        self.assertEqual(code, 1)
+
+    def test_a_review_that_could_not_run_exits_one(self) -> None:
+        code, _, _, _, _ = self._run(phases=[])
+
+        self.assertEqual(code, 1)
+
+
 class ReconcileTests(unittest.TestCase):
     """The closing turn runs only while the state file still has open steps."""
-
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -1206,6 +1449,18 @@ class TaskFlagTests(unittest.TestCase):
         self.assertEqual(
             run_agent._normalize_cli_flags(["x", "--resume=false"]),
             ["x", "--llm-agent-resume=false"],
+        )
+
+    def test_bare_replan_expands_to_a_true_value(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--replan"]),
+            ["x", "--llm-agent-replan=true"],
+        )
+
+    def test_replan_equals_form_is_kept(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--replan=false"]),
+            ["x", "--llm-agent-replan=false"],
         )
 
     def test_task_id_maps_to_the_settings_flag(self) -> None:
@@ -1280,6 +1535,26 @@ class TaskFlagTests(unittest.TestCase):
             settings = Settings(_cli_parse_args=argv[1:], _env_file=None, api_key="none")
 
         self.assertTrue(settings.llm_agent_resume)
+        self.assertEqual(settings.llm_agent_task_id, "abc")
+
+    def test_review_only_maps_to_the_settings_flag(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--review-only"]),
+            ["x", "--llm-agent-review-only=true"],
+        )
+
+    def test_review_only_equals_form_is_kept(self) -> None:
+        self.assertEqual(
+            run_agent._normalize_cli_flags(["x", "--review-only=false"]),
+            ["x", "--llm-agent-review-only=false"],
+        )
+
+    def test_review_only_parses_through_settings(self) -> None:
+        argv = run_agent._normalize_cli_flags(["x", "--review-only", "--task-id", "abc"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=argv[1:], _env_file=None, api_key="none")
+
+        self.assertTrue(settings.llm_agent_review_only)
         self.assertEqual(settings.llm_agent_task_id, "abc")
 
 

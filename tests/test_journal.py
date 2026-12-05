@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agents.journal import Journal  # noqa: E402
+from agents.journal import Journal, read_journal  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 
 
@@ -46,6 +46,39 @@ class JournalTests(unittest.TestCase):
 
         with mock.patch.object(Path, "open", side_effect=OSError("disk full")):
             journal.append({"role": "user", "content": "still fine"})
+
+    def test_read_journal_returns_the_messages(self) -> None:
+        journal = Journal(self.sandbox, "journal", stamp="2026-01-02-030405")
+        journal.append({"role": "user", "content": "go"})
+        journal.append({"role": "assistant", "content": "done"})
+
+        messages = read_journal(self.sandbox, "journal")
+
+        self.assertEqual([message["role"] for message in messages], ["user", "assistant"])
+        self.assertEqual(messages[0]["content"], "go")
+
+    def test_read_journal_aggregates_files_in_chronological_order(self) -> None:
+        old = Journal(self.sandbox, "journal", stamp="2026-01-02-030405")
+        old.append({"role": "user", "content": "old"})
+        new = Journal(self.sandbox, "journal", stamp="2026-01-02-030506")
+        new.append({"role": "user", "content": "new"})
+
+        messages = read_journal(self.sandbox, "journal")
+
+        self.assertEqual([message["content"] for message in messages], ["old", "new"])
+
+    def test_read_journal_keeps_the_most_recent_messages_under_a_limit(self) -> None:
+        journal = Journal(self.sandbox, "journal", stamp="2026-01-02-030405")
+        for index in range(5):
+            journal.append({"role": "user", "content": f"m{index}"})
+
+        messages = read_journal(self.sandbox, "journal", limit=2)
+
+        self.assertEqual([message["content"] for message in messages], ["m3", "m4"])
+
+    def test_read_journal_is_empty_without_a_directory(self) -> None:
+        self.assertEqual(read_journal(self.sandbox, "missing"), [])
+        self.assertEqual(read_journal(self.sandbox, ""), [])
 
 
 if __name__ == "__main__":

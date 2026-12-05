@@ -224,6 +224,7 @@ class PlanningSettingsTests(unittest.TestCase):
         settings = self._settings()
 
         self.assertEqual(settings.llm_agent_plan_mode, "off")
+        self.assertFalse(settings.llm_agent_replan)
         self.assertEqual(settings.llm_agent_plan_dir, "plans")
         self.assertEqual(settings.llm_agent_plan_file, "")
         self.assertEqual(settings.llm_agent_plan_max_loop, 8)
@@ -421,6 +422,7 @@ class TaskReviewerSettingsTests(unittest.TestCase):
     def test_task_reviewer_defaults(self) -> None:
         settings = self._settings()
 
+        self.assertFalse(settings.llm_agent_review_only)
         self.assertEqual(settings.llm_agent_task_reviewer_mode, "off")
         self.assertEqual(settings.llm_agent_task_reviewer_model, "")
         self.assertEqual(settings.llm_agent_task_reviewer_api_base, "")

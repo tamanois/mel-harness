@@ -32,6 +32,9 @@ LOGGER = logging.getLogger(__name__)
 
 PLAN_PREFIX = "plan"
 PLAN_TIMESTAMP_FORMAT = "%Y-%m-%d-%H%M"
+#: Suffix that turns a plan path into its progress record
+#: (``plans/plan-x.md`` -> ``plans/plan-x.state.md``).
+_STATE_SUFFIX = ".state.md"
 
 #: Every tool the planner may use, in the order they are offered: clock, web, files, plan.
 PLANNER_TOOL_NAMES: tuple[str, ...] = (
@@ -99,6 +102,46 @@ def planner_prompt(goal: str) -> str:
     if not body:
         return PLANNER_PROMPT_PREAMBLE
     return f"{PLANNER_PROMPT_PREAMBLE}\n---\n\n{body}\n"
+
+
+def replan_prompt(
+    goal: str,
+    plan_text: str,
+    *,
+    done: int = 0,
+    total: int = 0,
+    next_step: str | None = None,
+) -> str:
+    """Frame an existing plan and its progress as the base a replan revises.
+
+    The goal is optional on a resume: an empty goal means "keep the plan's original
+    goal". The existing plan is included so the planner edits it instead of inventing
+    a new one, and the executed steps are named so finished work is kept.
+    """
+    progress = f"{done}/{total} steps are already ticked" if total else "no steps are ticked yet"
+    if next_step:
+        progress += f'; the next open step is "{next_step}"'
+    goal_line = (
+        "The current goal is below; fold it into the revised plan.\n---\n\n"
+        f"{goal.strip()}\n"
+        if goal.strip()
+        else "The goal is unchanged: keep the existing plan's `## Goal` section.\n"
+    )
+    body = (plan_text or "").strip() or "(the plan file is empty)"
+    return (
+        "This task was already planned and partly executed. Revise the EXISTING plan below "
+        "instead of writing a new one from scratch: keep what is done, adjust the remaining "
+        "steps, and drop steps that no longer apply. Do not restart finished work.\n\n"
+        f"{goal_line}\n"
+        f"Progress: {progress}. The plan state file records exactly which steps are ticked; read "
+        "it if you need the detail.\n\n"
+        "Keep the same section format (## Goal, ## Understanding & constraints, ## Steps, "
+        "## Risks, ## Verification). Persist the revised plan with the update_plan tool "
+        "(mode=\"replace\"), replacing the existing file, then reply with the same plan as your "
+        "final message: Markdown only.\n\n"
+        "## Existing plan\n"
+        f"{body}\n"
+    )
 
 
 @dataclass(slots=True)
@@ -174,7 +217,12 @@ def latest_plan(
     if not lexical.is_dir():
         return None
 
-    candidates = [entry for entry in lexical.glob(f"{PLAN_PREFIX}-*.md") if entry.is_file()]
+    candidates = [
+        entry
+        for entry in lexical.glob(f"{PLAN_PREFIX}-*.md")
+        # State records match ``plan-*.md`` too; they are progress, never a plan.
+        if entry.is_file() and not entry.name.endswith(_STATE_SUFFIX)
+    ]
     if not candidates:
         return None
     newest = max(candidates, key=lambda entry: (entry.stat().st_mtime, entry.name))
@@ -209,18 +257,26 @@ def strip_fences(text: str) -> str:
 
 
 def capture_plan(
-    sandbox: PathSandbox | RoutedSandbox, plan_target: str, answer: str | None
+    sandbox: PathSandbox | RoutedSandbox,
+    plan_target: str,
+    answer: str | None,
+    *,
+    stale_text: str | None = None,
 ) -> Plan:
     """Return the plan the planner wrote, or persist its answer as a fallback.
 
     A small model sometimes forgets the requested path or never calls ``write_file``,
     so the final answer is written to the expected location when the file is missing.
-    An empty answer is an error: silently planning nothing is worse than running
-    without a plan.
+    ``stale_text`` is the plan a replan was asked to revise: a file still holding it
+    was never rewritten, so it is treated as missing instead of as the answer. An
+    empty answer is an error: silently planning nothing is worse than running without
+    a plan.
     """
     lexical, _ = sandbox.resolve(plan_target)
     if lexical.is_file() and lexical.stat().st_size > 0:
-        return Plan(path=sandbox.relative(lexical), text=read_plan(sandbox, plan_target))
+        existing = read_plan(sandbox, plan_target)
+        if stale_text is None or existing != stale_text:
+            return Plan(path=sandbox.relative(lexical), text=existing)
 
     text = strip_fences(answer or "")
     if not text:
@@ -236,9 +292,12 @@ def planner_instructions(plan_target: str) -> str:
 
 
 _STEP = re.compile(r"^\s*\d+[.)]\s+(?P<text>.+?)\s*$")
+#: ``### Step 3: Build the timer`` — a heading-style step some plans use instead of
+#: a numbered list. Matching only three hashes keeps deeper sub-headings out.
+_STEP_HEADING = re.compile(r"^###\s+(?P<text>.+?)\s*$")
+_STEP_PREFIX = re.compile(r"^step\s*\d+\s*[:.)-]\s*", re.IGNORECASE)
 _BULLET = re.compile(r"^\s*[-*]\s+(?:\[[ xX]\]\s*)?(?P<text>.+?)\s*$")
 _STARTED = re.compile(r"^Started:\s*(?P<stamp>.+?)\s*$", re.MULTILINE)
-_STATE_SUFFIX = ".state.md"
 _STEP_LIMIT = 140
 
 
@@ -253,8 +312,9 @@ def plan_state_path(plan_target: str) -> str:
 def extract_steps(plan_text: str) -> list[str]:
     """The plan's ``## Steps`` items, falling back to that section's bullets.
 
-    Only the section itself is read, so sub-bullets under a step (tools, URLs,
-    expected output) never become checklist items of their own.
+    A numbered list wins; otherwise ``### Step N: ...`` headings are used; only then
+    are bullets read. This keeps the nested sub-bullets under a step (tools, URLs,
+    expected output) from becoming checklist items of their own.
     """
     section: list[str] = []
     inside = False
@@ -266,6 +326,12 @@ def extract_steps(plan_text: str) -> list[str]:
             section.append(line)
 
     steps = [match.group("text") for match in map(_STEP.match, section) if match]
+    if not steps:
+        steps = [
+            _STEP_PREFIX.sub("", match.group("text"))
+            for match in map(_STEP_HEADING.match, section)
+            if match
+        ]
     if not steps:
         steps = [match.group("text") for match in map(_BULLET.match, section) if match]
     return [_clean_step(step) for step in steps]

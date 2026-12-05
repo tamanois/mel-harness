@@ -149,6 +149,21 @@ class LatestPlanTests(unittest.TestCase):
         (self.plan_dir / "notes.md").write_text("x", encoding="utf-8")
         self.assertIsNone(planner.latest_plan(self.settings))
 
+    def test_ignores_state_records_even_when_they_are_newer(self) -> None:
+        plan = self.plan_dir / "plan-2026-11-01-0900-old.md"
+        state = self.plan_dir / "plan-2026-11-01-0900-old.state.md"
+        nested = self.plan_dir / "plan-2026-11-01-0900-old.state.state.md"
+        plan.write_text("# plan", encoding="utf-8")
+        state.write_text("- [ ] one\n", encoding="utf-8")
+        nested.write_text("- [ ] one\n", encoding="utf-8")
+        os.utime(plan, (1_700_000_000, 1_700_000_000))
+        os.utime(state, (1_700_000_100, 1_700_000_100))
+        os.utime(nested, (1_700_000_200, 1_700_000_200))
+
+        self.assertEqual(
+            planner.latest_plan(self.settings), "plans/plan-2026-11-01-0900-old.md"
+        )
+
 
 class CapturePlanTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -199,9 +214,52 @@ class CapturePlanTests(unittest.TestCase):
             planner.capture_plan(self.sandbox, "plans/p.md", "   ")
         self.assertFalse((self.agent_dir / "plans" / "p.md").exists())
 
+    def test_stale_text_is_not_accepted_as_the_replans_answer(self) -> None:
+        target = self.sandbox.root / "plans" / "p.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("# old plan", encoding="utf-8")
+
+        with self.assertLogs("agents.planner", level="WARNING"):
+            plan = planner.capture_plan(
+                self.sandbox, "plans/p.md", "# revised plan", stale_text="# old plan"
+            )
+
+        self.assertEqual(plan.text, "# revised plan")
+        self.assertEqual(target.read_text(encoding="utf-8"), "# revised plan")
+
+    def test_a_rewritten_file_wins_over_the_stale_text(self) -> None:
+        target = self.sandbox.root / "plans" / "p.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("# revised plan", encoding="utf-8")
+
+        plan = planner.capture_plan(
+            self.sandbox, "plans/p.md", "ignored answer", stale_text="# old plan"
+        )
+
+        self.assertEqual(plan.text, "# revised plan")
+
     def test_reading_a_missing_plan_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):
             planner.read_plan(self.sandbox, "plans/missing.md")
+
+
+class ReplanPromptTests(unittest.TestCase):
+    def test_frames_the_existing_plan_and_progress(self) -> None:
+        prompt = planner.replan_prompt(
+            "ship it", "# plan\n\n## Steps\n1. a", done=1, total=3, next_step="b"
+        )
+
+        self.assertIn("revise", prompt.lower())
+        self.assertIn("# plan", prompt)
+        self.assertIn("1/3 steps are already ticked", prompt)
+        self.assertIn('next open step is "b"', prompt)
+        self.assertIn("ship it", prompt)
+
+    def test_empty_goal_keeps_the_existing_goal(self) -> None:
+        prompt = planner.replan_prompt("", "# plan", done=0, total=0)
+
+        self.assertIn("goal is unchanged", prompt)
+        self.assertIn("# plan", prompt)
 
 
 class PlannerAgentTests(unittest.TestCase):
@@ -374,6 +432,21 @@ class ExtractStepsTests(unittest.TestCase):
 
     def test_headings_without_steps_yield_nothing(self) -> None:
         self.assertEqual(planner.extract_steps("# Plan\n\nno steps here\n"), [])
+
+    def test_subsection_headings_are_steps_without_their_bullets(self) -> None:
+        text = (
+            "## Steps\n\n"
+            "### Step 1: Scaffold the project\n"
+            "- Run the generator\n"
+            "  - nested detail\n"
+            "### Step 2: Write the types\n"
+            "- Create the types file\n"
+        )
+
+        self.assertEqual(
+            planner.extract_steps(text),
+            ["Scaffold the project", "Write the types"],
+        )
 
     def test_long_steps_are_truncated_at_a_word_boundary(self) -> None:
         text = "## Steps\n1. " + "word " * 60 + "\n"

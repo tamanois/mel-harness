@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from agents.agent import Agent
+from client.tool_loop import FinalTurn
 from core.config import Settings
 from tools.files import FileTools
 from tools.files.checklist import checklist_tool
@@ -58,6 +59,14 @@ TASK_REVIEWER_INSTRUCTIONS = (
     "found in them. "
     "Finish with a short plain-text assessment: what is done, what is missing or wrong, and which "
     "checklist items you changed. Do not use a JSON envelope."
+)
+
+#: Appended as a user turn when the reviewer's turn budget is spent: the loop then
+#: sends one tools-withheld request, so a review still ends with an assessment.
+TASK_REVIEWER_FINAL_TURN_MESSAGE = (
+    "Your turn budget is exhausted. Give your final assessment now, using what you have "
+    "already investigated: what is done, what is missing or wrong, and which checklist items "
+    "you changed. Do not call any more tools."
 )
 
 
@@ -103,6 +112,11 @@ def build_task_reviewer(
     model_kwargs["max_tokens"] = max_tokens if max_tokens > 0 else None
     if settings.default_temperature is not None:
         model_kwargs["temperature"] = settings.default_temperature
+    if toolset:
+        # One tools-free turn at the ceiling turns an exhausted budget into a prose
+        # assessment instead of a max_agent_loop failure. The plain-chat fallback has
+        # no handlers, and the loop hooks require them, so it gets no final turn.
+        model_kwargs["final_turn"] = FinalTurn(message=TASK_REVIEWER_FINAL_TURN_MESSAGE)
     return Agent(
         instructions=TASK_REVIEWER_INSTRUCTIONS,
         toolsets=(toolset,) if toolset else (),

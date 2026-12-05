@@ -248,6 +248,12 @@ class Settings(BaseSettings):
         description="Planning phase: 'off' runs the goal directly, 'only' writes a plan and stops, "
         "'auto' plans then executes, 'existing' executes the plan already on disk.",
     )
+    llm_agent_replan: bool = Field(
+        default=False,
+        description="When resuming a task that already has a plan, regenerate it from the existing "
+        "plan, state, workspace and goal instead of reusing it. Ignored on a fresh task and in "
+        "review-only mode.",
+    )
     llm_agent_plan_dir: str = Field(
         default="plans",
         description="Directory (relative to this task's .task/ storage) the planner writes plan "
@@ -293,6 +299,11 @@ class Settings(BaseSettings):
     )
 
     # --- Task reviewer (agents/task_reviewer.py) --------------------------
+    llm_agent_review_only: bool = Field(
+        default=False,
+        description="Run only the task reviewer against an already-executed task "
+        "(--task-id, else the latest) and skip the goal turn.",
+    )
     llm_agent_task_reviewer_mode: TaskReviewerMode = Field(
         default="off",
         description="Post-run audit of the plan and its state: 'off' keeps the built-in "
@@ -333,7 +344,7 @@ class Settings(BaseSettings):
         default=10,
         ge=1,
         description="Tool-using assistant turns one task review may take when it reads "
-        "files; one extra no-tools turn then forces the JSON verdict.",
+        "files; one extra no-tools turn then asks it for its final assessment.",
     )
     llm_agent_task_reviewer_max_calls: int = Field(
         default=20,

@@ -94,13 +94,15 @@ class FinalTurn:
     """Overrides for the one extra turn sent after the tool budget is spent.
 
     The loop sends that turn once, drops ``tools``/``tool_choice`` unless
-    ``drop_tools`` is false, and merges ``payload`` over the request. It lets a
-    caller force a shaped final answer (for example a ``response_format`` JSON
-    object) without the loop knowing anything about that caller.
+    ``drop_tools`` is false, appends ``message`` as a user turn when it is set, and
+    merges ``payload`` over the request. It lets a caller force a shaped final answer
+    (for example a ``response_format`` JSON object) without the loop knowing anything
+    about that caller.
     """
 
     payload: Mapping[str, Any] = field(default_factory=dict)
     drop_tools: bool = True
+    message: str | None = None
 
 
 def run_tool_loop(
@@ -156,10 +158,11 @@ def run_tool_loop(
     turn's text and, when it returns true, the loop ends with that turn's result
     even if the model also requested tools. With a ``final_turn`` configured, an
     answer without a verdict is not terminal: the loop sends exactly one extra
-    request with the tool schemas withheld and ``final_turn.payload`` merged over
-    it, so a caller can force a shaped final answer instead of prose. The same
-    forced turn is sent when ``agent_loop`` is spent. Both are policy: like
-    ``on_loop`` they never enter the provider payload.
+    request with the tool schemas withheld, ``final_turn.message`` appended as a
+    user turn (when set) and ``final_turn.payload`` merged over it, so a caller can
+    force a shaped final answer instead of prose. The same forced turn is sent when
+    ``agent_loop`` is spent. Both are policy: like ``on_loop`` they never enter the
+    provider payload.
     """
     seconds = limits.max_seconds
     deadline = None if seconds is None else time.monotonic() + float(seconds)
@@ -263,6 +266,10 @@ def run_tool_loop(
             )
         withheld = forced and final_turn is not None and final_turn.drop_tools
         _append_guard_notice(logger, conversation, top_notices, journal)
+        if forced and final_turn is not None and final_turn.message:
+            # Tell the model its budget is spent before the tools-withheld request, so a
+            # forced answer is based on what it already investigated rather than silence.
+            append({"role": "user", "content": final_turn.message})
 
         # Keep the context bounded before asking again. Elide only once the prompt
         # is near the budget: below it the conversation stays append-only so the
