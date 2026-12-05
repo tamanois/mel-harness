@@ -230,8 +230,9 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the security reviewer |
 | `LLM_AGENT_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the security reviewer |
 | `LLM_AGENT_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the security reviewer |
-| `LLM_AGENT_REVIEWER_READ_FILES` | `true` | Let the reviewer read files a command references (`list_files`, `search_names`, `read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
-| `LLM_AGENT_REVIEWER_MAX_LOOP` | `4` | Assistant turns one review may take when it reads files |
+| `LLM_AGENT_REVIEWER_READ_FILES` | `true` | Let the reviewer read files a command references (`read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
+| `LLM_AGENT_REVIEWER_JSON_FORMAT` | `true` | Send `response_format={"type": "json_object"}` on the reviewer's verdict turn; disable only for a provider that rejects `response_format` |
+| `LLM_AGENT_REVIEWER_MAX_LOOP` | `6` | Tool-using assistant turns one review may take; one extra no-tools turn then forces the JSON verdict |
 | `LLM_AGENT_REVIEWER_MAX_CALLS` | `3` | Tool calls one review may make per assistant turn |
 
 ### Context and tool-result settings
@@ -639,15 +640,19 @@ A rejection is a normal tool result, not an exception, so the model can adapt:
 ```
 
 The reviewer logs `security review request` and `security review verdict` (risk, justification,
-latency, tokens) at INFO; its model request/response lines use the `agent.reviewer` logger. It is a
-fresh `Agent` with no history: by default it gets three read-only tools (`list_files`,
-`search_names`, `read_file`) confined to the shared workspace, so it can read a script a command
-runs before deciding, and it stops after `LLM_AGENT_REVIEWER_MAX_LOOP` turns with at most
-`LLM_AGENT_REVIEWER_MAX_CALLS` calls per turn. Set `LLM_AGENT_REVIEWER_READ_FILES=false` to keep a
-single tool-less turn. It can be pointed at its own model, endpoint, key and context window
-(`LLM_AGENT_REVIEWER_*`), falling back to the executor's configuration. Because a reviewer is
-advisory, it is biased to MEDIUM when it cannot establish the effect of a command (for example a
-file it was unable or not allowed to read).
+latency, turns, tokens) at INFO; its model request/response lines use the `agent.reviewer` logger. It
+is a fresh `Agent` with no history: by default it gets one read-only tool (`read_file`) confined to
+the shared workspace, so it can read a script a command runs before deciding. A review has exactly
+two outcomes: a turn that parses as a verdict, checked after every turn, or one forced answer. An
+answer without a verdict is not terminal: whether it arrives early or at the ceiling, a review stops
+after `LLM_AGENT_REVIEWER_MAX_LOOP` tool turns (at most `LLM_AGENT_REVIEWER_MAX_CALLS` calls per
+turn) and one extra turn is sent with the tools withheld and `response_format={"type": "json_object"}`,
+so the answer stays shaped. Set
+`LLM_AGENT_REVIEWER_READ_FILES=false` to keep a single tool-less turn; `LLM_AGENT_REVIEWER_JSON_FORMAT=false`
+turns the grammar constraint off for a provider that rejects `response_format`. It can be pointed at
+its own model, endpoint, key and context window (`LLM_AGENT_REVIEWER_*`), falling back to the
+executor's configuration. Because a reviewer is advisory, it is biased to MEDIUM when it cannot
+establish the effect of a command (for example a file it was unable or not allowed to read).
 
 ### Working memory, evidence and investigation
 

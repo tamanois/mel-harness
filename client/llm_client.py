@@ -40,7 +40,7 @@ from client.context import (
     hard_limit_exceeded,
     should_compact,
 )
-from client.tool_loop import LoopProgress, ToolLoopLimits, run_tool_loop
+from client.tool_loop import FinalTurn, LoopProgress, ToolLoopLimits, TurnValidator, run_tool_loop
 from core.config import Settings
 from core.errors import (
     LLMAuthError,
@@ -420,6 +420,8 @@ class LLMClient:
         max_stagnant_rounds: int | _Unset = UNSET,
         max_seconds: float | None | _Unset = UNSET,
         on_loop: Callable[[LoopProgress], None] | None = None,
+        validate_turn: TurnValidator | None = None,
+        final_turn: FinalTurn | None = None,
         journal: Callable[[Mapping[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
         context_notes: Sequence[str] = (),
@@ -433,6 +435,10 @@ class LLMClient:
         ``handlers`` requires ``tools`` and drives the conversation until the
         model answers without requesting a tool; the returned result then carries
         the transcript, iteration count and tool-call count.
+
+        ``validate_turn`` and ``final_turn`` shape a tool loop only: the first
+        ends it as soon as it returns true, the second adds one tools-free turn
+        at the ceiling. Both are client-side policy and never enter the payload.
         """
         payload: dict[str, Any] = {}
         for key, value in (
@@ -454,6 +460,11 @@ class LLMClient:
 
         if payload.get("stream"):
             raise ValueError("complete() is non-streaming; use stream() instead")
+
+        if handlers is None and (validate_turn is not None or final_turn is not None):
+            raise ValueError(
+                "validate_turn/final_turn require handlers=; they only apply to the tool loop"
+            )
 
         prepared = self._prepare_messages(messages, system, images)
         self._logger.debug(
@@ -489,6 +500,8 @@ class LLMClient:
             max_stagnant_rounds=max_stagnant_rounds,
             max_seconds=max_seconds,
             on_loop=on_loop,
+            validate_turn=validate_turn,
+            final_turn=final_turn,
             journal=journal,
             on_compaction=on_compaction,
             context_notes=context_notes,
@@ -529,6 +542,8 @@ class LLMClient:
         max_stagnant_rounds: int | _Unset,
         max_seconds: float | None | _Unset,
         on_loop: Callable[[LoopProgress], None] | None = None,
+        validate_turn: TurnValidator | None = None,
+        final_turn: FinalTurn | None = None,
         journal: Callable[[Mapping[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
         context_notes: Sequence[str] = (),
@@ -557,6 +572,8 @@ class LLMClient:
             run_handler=self._run_handler,
             logger=self._logger,
             on_loop=on_loop,
+            validate_turn=validate_turn,
+            final_turn=final_turn,
             journal=journal,
             tool_result_max_chars=self.settings.llm_tool_result_max_chars,
             tool_result_keep_last=self.settings.llm_tool_result_keep_last,

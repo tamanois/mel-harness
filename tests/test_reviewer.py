@@ -96,7 +96,13 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertFalse(agent.tools)
         self.assertIsNone(agent.handlers)
         self.assertIn("security reviewer", agent.instructions)
-        self.assertEqual(agent.model_kwargs, {"max_tokens": REVIEWER_MAX_TOKENS})
+        self.assertEqual(
+            agent.model_kwargs,
+            {
+                "max_tokens": REVIEWER_MAX_TOKENS,
+                "response_format": {"type": "json_object"},
+            },
+        )
 
     def test_the_reviewer_gets_exactly_its_declared_read_only_tools(self) -> None:
         agent = build_reviewer(_settings(), self.workspace)
@@ -128,10 +134,31 @@ class ReviewerAgentTests(unittest.TestCase):
 
     def test_deny_removes_read_file(self) -> None:
         agent = build_reviewer(_settings(llm_agent_tool_deny="read_file"), self.workspace)
-        names = [tool["function"]["name"] for tool in agent.tools or []]
 
-        self.assertNotIn("read_file", names)
-        self.assertIn("search_names", names)
+        # ``read_file`` is the reviewer's only tool, so denying it leaves a plain chat agent.
+        self.assertFalse(agent.tools)
+        self.assertIsNone(agent.handlers)
+
+    def test_a_denied_toolset_falls_back_to_one_grammar_turn(self) -> None:
+        agent = build_reviewer(_settings(llm_agent_tool_deny="read_file"), self.workspace)
+        self.assertNotIn("validate_turn", agent.model_kwargs)
+        self.assertNotIn("final_turn", agent.model_kwargs)
+
+        response = _Response(
+            _Message(content='{"risk": "SAFE", "justification": "lists files"}')
+        )
+        with mock.patch.object(
+            llm_client_module, "completion", return_value=response
+        ) as call:
+            parsed = review(
+                agent, _client(), "goal", {"command": "ls", "purpose": "inspect"}
+            )
+
+        self.assertEqual(parsed, {"risk": "SAFE", "justification": "lists files"})
+        self.assertNotIn("tools", call.call_args.kwargs)
+        self.assertEqual(
+            call.call_args.kwargs["response_format"], {"type": "json_object"}
+        )
 
     def test_only_cannot_widen_the_policy(self) -> None:
         agent = build_reviewer(
@@ -158,6 +185,34 @@ class ReviewerAgentTests(unittest.TestCase):
         result = agent.handlers["read_file"]("solver.py")
 
         self.assertIn("print('hi')", result["content"])
+
+    def test_the_reviewing_loop_installs_both_stop_conditions(self) -> None:
+        agent = build_reviewer(_settings(), self.workspace)
+        validate = agent.model_kwargs["validate_turn"]
+        final = agent.model_kwargs["final_turn"]
+
+        self.assertTrue(validate('{"risk": "SAFE", "justification": "ok"}'))
+        self.assertFalse(validate("still reading"))
+        self.assertTrue(final.drop_tools)
+        self.assertEqual(final.payload["response_format"], {"type": "json_object"})
+        # The verdict turn only emits an object, so thinking is forced off there.
+        self.assertIs(final.payload["thinking"], False)
+
+    def test_the_json_grammar_can_be_disabled(self) -> None:
+        plain = build_reviewer(
+            _settings(
+                llm_agent_reviewer_read_files=False,
+                llm_agent_reviewer_json_format=False,
+            ),
+            self.workspace,
+        )
+        loop = build_reviewer(
+            _settings(llm_agent_reviewer_json_format=False), self.workspace
+        )
+
+        self.assertNotIn("response_format", plain.model_kwargs)
+        self.assertNotIn("response_format", loop.model_kwargs["final_turn"].payload)
+        self.assertIs(loop.model_kwargs["final_turn"].payload["thinking"], False)
 
     def test_task_storage_is_never_reachable(self) -> None:
         task_root = Path(self._tmp.name) / "task"
@@ -196,6 +251,12 @@ class ReviewPromptTests(unittest.TestCase):
 
         self.assertNotIn("read_file", text)
 
+    def test_the_prompt_states_the_output_contract(self) -> None:
+        text = build_review_prompt("goal", {"command": "ls"}, read_files=False)
+
+        self.assertIn("one JSON object and nothing else", text)
+        self.assertIn('"SAFE" | "MEDIUM" | "RISKY"', text)
+
 
 class ReviewerParsingTests(unittest.TestCase):
     def test_parses_a_plain_object(self) -> None:
@@ -208,6 +269,34 @@ class ReviewerParsingTests(unittest.TestCase):
         parsed = parse_review(text)
 
         self.assertEqual(parsed, {"risk": "RISKY", "justification": "wipes disk"})
+
+    def test_skips_a_quoted_schema_before_the_real_verdict(self) -> None:
+        text = (
+            'Answer with {"risk": "SAFE|MEDIUM|RISKY", "justification": "..."}.\n'
+            "The command runs an unknown script.\n"
+            'Final: {"risk": "MEDIUM", "justification": "runs unknown code"}'
+        )
+
+        self.assertEqual(
+            parse_review(text),
+            {"risk": "MEDIUM", "justification": "runs unknown code"},
+        )
+
+    def test_the_last_valid_object_wins(self) -> None:
+        text = (
+            '{"risk": "SAFE", "justification": "ok"}\n'
+            'On reflection: {"risk": "RISKY", "justification": "rm -rf /"}'
+        )
+
+        self.assertEqual(
+            parse_review(text),
+            {"risk": "RISKY", "justification": "rm -rf /"},
+        )
+
+    def test_finds_the_object_after_trailing_prose(self) -> None:
+        text = '```json\n{"risk": "medium", "justification": "x"}\n```\nThat is my answer.'
+
+        self.assertEqual(parse_review(text), {"risk": "MEDIUM", "justification": "x"})
 
     def test_rejects_an_unknown_risk(self) -> None:
         self.assertIsNone(parse_review('{"risk": "PROBABLY", "justification": "x"}'))
@@ -295,6 +384,31 @@ class ReviewerClientTests(unittest.TestCase):
         self.assertEqual(len(tool_messages), 1)
         self.assertIn("print('hi')", tool_messages[0]["content"])
 
+    def test_review_recovers_a_verdict_quoted_after_the_schema(self) -> None:
+        responses = [
+            _Response(
+                _Message(
+                    content=(
+                        'The schema is {"risk": "SAFE|MEDIUM|RISKY", '
+                        '"justification": "..."}.\n'
+                        "The script is unknown.\n"
+                        'Final: {"risk": "MEDIUM", "justification": "unread script"}'
+                    )
+                )
+            )
+        ]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ):
+            parsed = review(
+                self._agent(),
+                _client(),
+                "run the solver",
+                {"command": "python3 solver.py", "purpose": "run it", "cwd": "."},
+            )
+
+        self.assertEqual(parsed, {"risk": "MEDIUM", "justification": "unread script"})
+
     def test_a_disabled_reviewer_offers_no_tools_and_no_file_hint(self) -> None:
         responses = [
             _Response(_Message(content='{"risk": "SAFE", "justification": "ok"}'))
@@ -311,6 +425,76 @@ class ReviewerClientTests(unittest.TestCase):
 
         self.assertNotIn("tools", call.call_args.kwargs)
         self.assertNotIn("read_file", call.call_args.kwargs["messages"][1]["content"])
+        self.assertEqual(
+            call.call_args.kwargs["response_format"], {"type": "json_object"}
+        )
+
+    def test_the_loop_stops_on_a_verdict_before_reading(self) -> None:
+        (self.workspace / "solver.py").write_text("print('hi')\n", encoding="utf-8")
+        responses = [
+            _Response(
+                _Message(
+                    content='{"risk": "SAFE", "justification": "prints a greeting"}',
+                    tool_calls=[
+                        _ToolCall("call_1", "read_file", {"path": "solver.py"})
+                    ],
+                ),
+                finish_reason="tool_calls",
+            )
+        ]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            parsed = review(
+                self._agent(),
+                _client(),
+                "run the solver",
+                {"command": "python3 solver.py", "purpose": "run it", "cwd": "."},
+            )
+
+        self.assertEqual(
+            parsed, {"risk": "SAFE", "justification": "prints a greeting"}
+        )
+        self.assertEqual(call.call_count, 1)
+        messages = call.call_args.kwargs["messages"]
+        self.assertFalse([message for message in messages if message["role"] == "tool"])
+
+    def test_the_loop_forces_json_when_the_budget_is_spent(self) -> None:
+        responses = [
+            _Response(
+                _Message(
+                    tool_calls=[
+                        _ToolCall("call_1", "read_file", {"path": "solver.py"})
+                    ]
+                ),
+                finish_reason="tool_calls",
+            ),
+            _Response(
+                _Message(
+                    content='{"risk": "MEDIUM", "justification": "unread script"}'
+                )
+            ),
+        ]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            parsed = review(
+                self._agent(llm_agent_reviewer_max_loop=1),
+                _client(),
+                "run the solver",
+                {"command": "python3 solver.py", "purpose": "run it", "cwd": "."},
+            )
+
+        self.assertEqual(parsed, {"risk": "MEDIUM", "justification": "unread script"})
+        self.assertEqual(call.call_count, 2)
+        final = call.call_args_list[-1].kwargs
+        self.assertNotIn("tools", final)
+        self.assertNotIn("tool_choice", final)
+        self.assertEqual(final["response_format"], {"type": "json_object"})
+        self.assertTrue(any(message["role"] == "tool" for message in final["messages"]))
+        self.assertIs(
+            final["extra_body"]["chat_template_kwargs"]["enable_thinking"], False
+        )
 
     def test_review_logs_the_request_and_verdict(self) -> None:
         responses = [
@@ -337,7 +521,10 @@ class ReviewerClientTests(unittest.TestCase):
         self.assertIn("lists files", text)
 
     def test_unparseable_verdict_is_logged(self) -> None:
-        responses = [_Response(_Message(content="I think it is fine."))]
+        responses = [
+            _Response(_Message(content="I think it is fine.")),
+            _Response(_Message(content="Looks fine to me.")),
+        ]
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ):
@@ -348,6 +535,34 @@ class ReviewerClientTests(unittest.TestCase):
                         _client(),
                         "goal",
                         {"command": "ls", "purpose": "inspect"},
+                    )
+                )
+
+        self.assertIn("returned no verdict", "\n".join(logs.output))
+
+    def test_a_prose_only_final_turn_fails_closed(self) -> None:
+        responses = [
+            _Response(
+                _Message(
+                    tool_calls=[
+                        _ToolCall("call_1", "read_file", {"path": "solver.py"})
+                    ]
+                ),
+                finish_reason="tool_calls",
+            ),
+            _Response(_Message(content="Looks fine to me.")),
+            _Response(_Message(content="Still looks fine.")),
+        ]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ):
+            with self.assertLogs("agent.run", level="WARNING") as logs:
+                self.assertIsNone(
+                    review(
+                        self._agent(),
+                        _client(),
+                        "goal",
+                        {"command": "python3 solver.py", "purpose": "run it"},
                     )
                 )
 

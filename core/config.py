@@ -339,14 +339,19 @@ class Settings(BaseSettings):
     llm_agent_reviewer_read_files: bool = Field(
         default=True,
         description="Let the exec security reviewer inspect files a command references "
-        "(list_files, search_names, read_file inside the shared workspace); false keeps the "
+        "(read_file inside the shared workspace); false keeps the "
         "reviewer a single tool-less turn.",
     )
+    llm_agent_reviewer_json_format: bool = Field(
+        default=True,
+        description="Constrain the reviewer's answer with response_format "
+        "{'type': 'json_object'}; disable only for a provider that rejects it.",
+    )
     llm_agent_reviewer_max_loop: int = Field(
-        default=4,
+        default=6,
         ge=1,
-        description="Assistant turns one security review may take when it reads files; kept "
-        "separate from the executor's max_agent_loop.",
+        description="Tool-using assistant turns one security review may take when it reads "
+        "files; one extra no-tools turn then forces the JSON verdict.",
     )
     llm_agent_reviewer_max_calls: int = Field(
         default=3,

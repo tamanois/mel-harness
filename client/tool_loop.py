@@ -13,7 +13,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from core.errors import LLMContextLengthError, LLMToolLoopError
@@ -33,6 +33,8 @@ Invoke = Callable[[Sequence[Mapping[str, Any]], dict[str, Any]], "LLMResult"]
 RunHandler = Callable[[Mapping[str, Callable[..., Any]], str, str], tuple[str, bool]]
 ProgressCallback = Callable[["LoopProgress"], None]
 Compactor = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+#: Client-side stop condition: true when one assistant turn already carries the answer.
+TurnValidator = Callable[[str], bool]
 
 #: Read-only tools whose repeated call can be answered from the earlier result.
 _CACHEABLE_TOOLS = frozenset(
@@ -78,6 +80,20 @@ class LoopProgress:
     text: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class FinalTurn:
+    """Overrides for the one extra turn sent after the tool budget is spent.
+
+    The loop sends that turn once, drops ``tools``/``tool_choice`` unless
+    ``drop_tools`` is false, and merges ``payload`` over the request. It lets a
+    caller force a shaped final answer (for example a ``response_format`` JSON
+    object) without the loop knowing anything about that caller.
+    """
+
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    drop_tools: bool = True
+
+
 def run_tool_loop(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -89,6 +105,8 @@ def run_tool_loop(
     run_handler: RunHandler,
     logger: logging.Logger,
     on_loop: ProgressCallback | None = None,
+    validate_turn: TurnValidator | None = None,
+    final_turn: FinalTurn | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
     tool_result_max_chars: int = 0,
     tool_result_keep_last: int = 6,
@@ -117,6 +135,15 @@ def run_tool_loop(
 
     ``on_loop`` receives one :class:`LoopProgress` per assistant turn, including
     the final answer and the turn that trips a guard.
+
+    ``validate_turn`` is a client-side stop condition: it sees each assistant
+    turn's text and, when it returns true, the loop ends with that turn's result
+    even if the model also requested tools. With a ``final_turn`` configured, an
+    answer without a verdict is not terminal: the loop sends exactly one extra
+    request with the tool schemas withheld and ``final_turn.payload`` merged over
+    it, so a caller can force a shaped final answer instead of prose. The same
+    forced turn is sent when ``agent_loop`` is spent. Both are policy: like
+    ``on_loop`` they never enter the provider payload.
     """
     seconds = limits.max_seconds
     deadline = None if seconds is None else time.monotonic() + float(seconds)
@@ -144,6 +171,8 @@ def run_tool_loop(
 
     payload = {**payload, "tools": list(tools)}
     iterations = 0
+    final_turn_used = False
+    pending_forced = False
     tool_calls_made = 0
     round_history: list[tuple[tuple[str, str, str], ...]] = []
     cycle_streaks: dict[int, int] = {}
@@ -192,17 +221,31 @@ def run_tool_loop(
                 "otherwise finish with the information you have."
             )
             deadline_warned = True
-        if iterations >= limits.agent_loop:
-            raise _loop_error(
-                logger,
-                f"tool loop hit max_agent_loop={limits.agent_loop} without a final answer",
-                "max_agent_loop",
-                conversation,
-                iterations,
-                tool_calls_made,
-                elapsed_ms=_elapsed_ms(loop_started),
-                usage=dict(cumulative_usage),
+        forced = False
+        if pending_forced:
+            pending_forced = False
+            forced = True
+        elif iterations >= limits.agent_loop:
+            if final_turn is None or final_turn_used:
+                raise _loop_error(
+                    logger,
+                    f"tool loop hit max_agent_loop={limits.agent_loop} without a final answer",
+                    "max_agent_loop",
+                    conversation,
+                    iterations,
+                    tool_calls_made,
+                    elapsed_ms=_elapsed_ms(loop_started),
+                    usage=dict(cumulative_usage),
+                )
+            forced = True
+        if forced:
+            final_turn_used = True
+            logger.info(
+                "tool loop final turn: tools=%s payload_keys=%s",
+                "withheld" if final_turn is not None and final_turn.drop_tools else "kept",
+                sorted(str(key) for key in (final_turn.payload if final_turn else {})),
             )
+        withheld = forced and final_turn is not None and final_turn.drop_tools
         _append_guard_notice(logger, conversation, top_notices, journal)
 
         # Keep the context bounded before asking again. Elide only once the prompt
@@ -210,7 +253,7 @@ def run_tool_loop(
         # provider prefix cache survives, and a small tool result never evicts a
         # large page it is not competing with.
         if context_limit:
-            composition = estimate_request(conversation, tools)
+            composition = estimate_request(conversation, [] if withheld else tools)
             if composition.total >= int(context_limit * elide_ratio):
                 conversation, elided_ids = elide_old_tool_results(
                     conversation,
@@ -220,7 +263,7 @@ def run_tool_loop(
                     already_elided=elided_ids,
                 )
         if compact is not None and context_limit:
-            composition = estimate_request(conversation, tools)
+            composition = estimate_request(conversation, [] if withheld else tools)
             if should_compact(composition, context_limit, context_ratio):
                 compacted = compact(conversation)
                 if compacted is not conversation:
@@ -228,9 +271,28 @@ def run_tool_loop(
                     compactions += 1
 
         iterations += 1
-        logger.info("tool loop agent_loop %d/%d", iterations, limits.agent_loop)
+        if forced:
+            logger.info(
+                "tool loop final turn after %d/%d turns",
+                iterations - 1,
+                limits.agent_loop,
+            )
+        else:
+            logger.info("tool loop agent_loop %d/%d", iterations, limits.agent_loop)
+        turn_payload = payload
+        if forced and final_turn is not None:
+            turn_payload = (
+                {
+                    key: value
+                    for key, value in payload.items()
+                    if key not in ("tools", "tool_choice")
+                }
+                if final_turn.drop_tools
+                else dict(payload)
+            )
+            turn_payload.update(dict(final_turn.payload))
         try:
-            result = invoke(conversation, payload)
+            result = invoke(conversation, turn_payload)
         except LLMContextLengthError as exc:
             # The estimator under-counted: compact once and give the turn one retry.
             compacted = None if compact is None else compact(conversation)
@@ -242,14 +304,69 @@ def run_tool_loop(
             conversation = compacted
             compactions += 1
             try:
-                result = invoke(conversation, payload)
+                result = invoke(conversation, turn_payload)
             except LLMContextLengthError as retry_exc:
                 raise _context_error(
                     retry_exc, iterations, tool_calls_made, loop_started, cumulative_usage
                 ) from retry_exc
         _accumulate(cumulative_usage, result.usage)
 
+        if (
+            validate_turn is not None
+            and not forced
+            and _validator_passed(logger, validate_turn, result.text)
+        ):
+            logger.info(
+                "tool loop validator matched iterations=%d tool_calls=%d",
+                iterations,
+                len(result.tool_calls),
+            )
+            emit(
+                iteration_started,
+                tool_names=[
+                    str((call.get("function") or {}).get("name"))
+                    for call in result.tool_calls
+                ],
+                text=result.text,
+                usage=result.usage,
+            )
+            result.messages = conversation
+            result.iterations = iterations
+            result.tool_calls_made = tool_calls_made
+            result.elapsed_ms = _elapsed_ms(loop_started)
+            result.cumulative_usage = dict(cumulative_usage)
+            result.compactions = compactions
+            return result
+
+        if forced and result.tool_calls:
+            logger.warning(
+                "tool loop final turn requested %d tool call(s) although tools were %s; "
+                "treating the answer as final",
+                len(result.tool_calls),
+                "withheld" if withheld else "kept",
+            )
+            result.tool_calls = []
+
         if not result.tool_calls:
+            if (
+                validate_turn is not None
+                and final_turn is not None
+                and not forced
+                and not final_turn_used
+            ):
+                # An answer without a verdict is not terminal for this loop: send
+                # one shaped turn instead of accepting prose.
+                logger.info(
+                    "tool loop answer without a verdict; forcing one final turn"
+                )
+                emit(
+                    iteration_started,
+                    tool_names=[],
+                    text=result.text,
+                    usage=result.usage,
+                )
+                pending_forced = True
+                continue
             logger.info(
                 "tool loop finished iterations=%d tool_calls_made=%d finish=%s",
                 iterations,
@@ -450,6 +567,17 @@ def run_tool_loop(
 
 def _elapsed_ms(started: float) -> float:
     return (time.perf_counter() - started) * 1000
+
+
+def _validator_passed(
+    logger: logging.Logger, validate: TurnValidator, text: str | None
+) -> bool:
+    """Run a client-side verdict check; a raising check never breaks the loop."""
+    try:
+        return bool(validate(text or ""))
+    except Exception as exc:  # noqa: BLE001 - a validator must never break the run
+        logger.warning("tool loop validator failed: %s: %s", type(exc).__name__, exc)
+        return False
 
 
 def _accumulate(target: dict[str, int], usage: Mapping[str, Any] | None) -> None:

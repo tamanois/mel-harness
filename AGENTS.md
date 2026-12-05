@@ -160,8 +160,8 @@ an entry between the shared workspace and `.task/`.
 
 **Command execution** (`LLM_AGENT_EXEC_MODE`, implemented in `tools/execution/`, wired by
 `cli/run_agent.py`) — `disabled` omits the tool; `manual` asks the user for every command; `review`
-runs the `agents/reviewer.py` Agent (no history; by default read-only `list_files`/`search_names`/
-`read_file` over the shared workspace, bounded by `llm_agent_reviewer_max_loop`/`_max_calls`, and
+runs the `agents/reviewer.py` Agent (no history; by default read-only `read_file` over the shared
+workspace, bounded by `llm_agent_reviewer_max_loop`/`_max_calls`, and
 no tools at all when `llm_agent_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
 and rejects RISKY; `dangerous` skips approval and logs a startup warning. The handler validates
 `command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
@@ -171,7 +171,14 @@ fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
 The reviewer logs `security review request` / `security review verdict` at INFO, and its own
-`LLMClient` request/response lines under the `agent.reviewer` logger. Its toolset is re-rooted on the
+`LLMClient` request/response lines under the `agent.reviewer` logger. A review has exactly two
+outcomes: an assistant turn that parses as a verdict (checked after every turn, so a verdict stops
+the loop even if the model also requested tools) or one forced answer. An answer without a verdict
+is not terminal: whether it arrives early or at the budget ceiling, one extra turn is sent with the
+tools withheld and `response_format={"type": "json_object"}`
+(`llm_agent_reviewer_json_format`), so the answer is shaped rather than prose; the loop ends after
+that turn, and a failed or unparseable review returns `None` and fails closed. Its toolset is
+re-rooted on the
 shared workspace, so a review can read what a command runs but never this task's `.task/` storage,
 and `llm_agent_tool_only`/`llm_agent_tool_deny` narrow it like any other agent. The reviewer and
 planner have their own model/api_base/api_key/context overrides
@@ -224,7 +231,8 @@ The library must stay silent when embedded — never call `configure_logging` fr
   call with the matching `tool_call_id`.
 - Bad JSON, unknown tool names and handler exceptions become tool error messages — they must **not** raise.
 - `max_agent_loop` is the hard assistant-turn ceiling; it raises `LLMToolLoopError` with
-  `stop_reason="max_agent_loop"`.
+  `stop_reason="max_agent_loop"` when the ceiling is reached without a final answer, unless a
+  `final_turn` is configured, in which case one extra tools-free turn is sent first.
 - `max_tool_calls_per_loop` caps the calls executed in one assistant turn and resets every turn;
   there is deliberately **no cap on the total for the run** (`max_agent_loop` bounds that).
   `max_consecutive_tool_errors`, `max_identical_tool_calls` and `max_seconds` are
@@ -247,6 +255,14 @@ The library must stay silent when embedded — never call `configure_logging` fr
   per-loop and total elapsed, per-loop and cumulative usage, tool names, assistant text), including
   the final turn and the turn that trips a guard. It is a client-side observer: it must never enter
   the litellm payload, and a raising observer is logged at `WARNING` and ignored.
+- **Verdict stop and final turn**: `complete(validate_turn=..., final_turn=...)` adds two client-side
+  stop conditions. `validate_turn` sees each assistant turn's text and, when true, ends the loop with
+  that turn's result even if the model also requested tools (those calls are not executed). With a
+  `final_turn`, an answer that does not validate is not terminal: the loop sends exactly one extra
+  request with `tools`/`tool_choice` dropped and `final_turn.payload` merged over it, then returns the
+  answer it got; the same forced turn is sent when `max_agent_loop` is spent. `LLMToolLoopError` is
+  raised only when no `final_turn` is configured or it was already used. Both hooks are policy like
+  `on_loop`: they never enter the payload, and a raising validator is logged at `WARNING` and ignored.
 
 **Planning phase** (`LLM_AGENT_PLAN_MODE`, implemented in `agents/planner.py`, dispatched by
 `cli/run_agent.py`) — `off | only | auto | existing`. The planner is a plain `Agent` with

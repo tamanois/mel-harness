@@ -13,6 +13,7 @@ from unittest import mock
 
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
+from client.tool_loop import FinalTurn
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
@@ -1248,6 +1249,170 @@ class ContextFailureAccountingTests(unittest.TestCase):
         self.assertEqual(raised.exception.iterations, 3)
         self.assertEqual(raised.exception.tool_calls_made, 2)
         self.assertIsNotNone(raised.exception.elapsed_ms)
+
+
+class LoopHookTests(unittest.TestCase):
+    """Client-side stop conditions: ``validate_turn`` and ``final_turn``."""
+
+    def test_validate_turn_stops_a_tool_call_turn(self) -> None:
+        verdict = '{"risk": "SAFE", "justification": "ok"}'
+        responses = [
+            _Response(
+                _Message(
+                    verdict,
+                    [_ToolCall("call_1", "get_weather", {"city": "Lisbon"})],
+                ),
+                finish_reason="tool_calls",
+            )
+        ]
+        executed: list[str] = []
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            result = _client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={
+                    "get_weather": lambda city: executed.append(city) or {"city": city}
+                },
+                validate_turn=lambda text: '"risk"' in text,
+            )
+
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(executed, [])
+        self.assertEqual(result.iterations, 1)
+        self.assertEqual(result.tool_calls_made, 0)
+        self.assertEqual(result.text, verdict)
+        # The verdict turn must not leave an orphan assistant tool_calls message.
+        self.assertNotIn("tool_calls", result.messages[-1])
+
+    def test_a_raising_validator_is_logged_and_ignored(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "X"})),
+            _response("Done."),
+        ]
+
+        def explode(text: str) -> bool:
+            raise RuntimeError("bad validator")
+
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            with self.assertLogs("client.llm_client", level="WARNING") as logs:
+                result = _client().complete(
+                    [{"role": "user", "content": "go"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    validate_turn=explode,
+                )
+
+        self.assertEqual(result.text, "Done.")
+        self.assertIn("validator failed", "\n".join(logs.output))
+
+    def test_final_turn_withholds_tools_and_applies_the_payload(self) -> None:
+        always_tool = _tool_response(_ToolCall("a", "get_weather", {"city": "X"}))
+        responses = [always_tool, always_tool, _response('{"risk": "SAFE"}')]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                max_agent_loop=2,
+                final_turn=FinalTurn(
+                    payload={"response_format": {"type": "json_object"}}
+                ),
+            )
+
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(result.iterations, 3)
+        self.assertEqual(result.tool_calls_made, 2)
+        self.assertEqual(result.text, '{"risk": "SAFE"}')
+        first = call.call_args_list[0].kwargs
+        final = call.call_args_list[-1].kwargs
+        self.assertIn("tools", first)
+        self.assertNotIn("tools", final)
+        self.assertNotIn("tool_choice", final)
+        self.assertEqual(final["response_format"], {"type": "json_object"})
+        self.assertTrue(any(message["role"] == "tool" for message in final["messages"]))
+
+    def test_final_turn_tool_calls_are_not_executed(self) -> None:
+        always_tool = _tool_response(_ToolCall("a", "get_weather", {"city": "X"}))
+        executed: list[str] = []
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=[always_tool, always_tool]
+        ):
+            result = _client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={
+                    "get_weather": lambda city: executed.append(city) or {"city": city}
+                },
+                max_agent_loop=1,
+                final_turn=FinalTurn(),
+            )
+
+        self.assertEqual(executed, ["X"])
+        self.assertEqual(result.tool_calls, [])
+        self.assertEqual(result.tool_calls_made, 1)
+        self.assertEqual(result.iterations, 2)
+
+    def test_hooks_require_handlers(self) -> None:
+        with self.assertRaises(ValueError):
+            _client().complete(
+                [{"role": "user", "content": "x"}],
+                validate_turn=lambda text: True,
+            )
+        with self.assertRaises(ValueError):
+            _client().complete(
+                [{"role": "user", "content": "x"}], final_turn=FinalTurn()
+            )
+
+    def test_hooks_never_reach_the_provider_payload(self) -> None:
+        responses = [_response("done"), _response('{"risk": "SAFE"}')]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            _client().complete(
+                [{"role": "user", "content": "x"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                validate_turn=lambda text: False,
+                final_turn=FinalTurn(
+                    payload={"response_format": {"type": "json_object"}}
+                ),
+            )
+
+        # The prose answer is not terminal, so a second, shaped turn follows.
+        self.assertEqual(call.call_count, 2)
+        kwargs = call.call_args_list[0].kwargs
+        self.assertNotIn("validate_turn", kwargs)
+        self.assertNotIn("final_turn", kwargs)
+        self.assertNotIn("response_format", kwargs)
+
+    def test_a_prose_answer_forces_the_final_turn(self) -> None:
+        responses = [_response("It looks fine."), _response('{"risk": "SAFE"}')]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            result = _client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                validate_turn=lambda text: '"risk"' in text,
+                final_turn=FinalTurn(
+                    payload={"response_format": {"type": "json_object"}}
+                ),
+            )
+
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(result.iterations, 2)
+        self.assertEqual(result.text, '{"risk": "SAFE"}')
+        first = call.call_args_list[0].kwargs
+        final = call.call_args_list[1].kwargs
+        self.assertIn("tools", first)
+        self.assertNotIn("tools", final)
+        self.assertNotIn("tool_choice", final)
+        self.assertEqual(final["response_format"], {"type": "json_object"})
 
 
 if __name__ == "__main__":
