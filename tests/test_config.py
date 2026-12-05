@@ -15,7 +15,7 @@ from unittest import mock
 
 from pydantic import SecretStr, ValidationError
 
-from core.config import Settings, planner_settings, reviewer_settings
+from core.config import Settings, planner_settings, reviewer_settings, task_reviewer_settings
 
 EXAMPLE = Path(__file__).resolve().parent.parent / ".env.example"
 
@@ -406,6 +406,83 @@ class ReviewerSettingsTests(unittest.TestCase):
         )
 
         reviewer_settings(settings)
+
+        self.assertEqual(settings.model_name, "test-model")
+        self.assertEqual(settings.llm_context_tokens, 131_072)
+
+
+class TaskReviewerSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_task_reviewer_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_task_reviewer_mode, "off")
+        self.assertEqual(settings.llm_agent_task_reviewer_model, "")
+        self.assertEqual(settings.llm_agent_task_reviewer_api_base, "")
+        self.assertEqual(settings.llm_agent_task_reviewer_api_key.get_secret_value(), "")
+        self.assertEqual(settings.llm_agent_task_reviewer_context_tokens, 0)
+        self.assertIsNone(settings.llm_agent_task_reviewer_thinking)
+        self.assertEqual(settings.llm_agent_task_reviewer_max_tokens, 0)
+        self.assertEqual(settings.llm_agent_task_reviewer_max_loop, 10)
+        self.assertEqual(settings.llm_agent_task_reviewer_max_calls, 20)
+        self.assertEqual(settings.llm_agent_task_reviewer_max_rounds, 1)
+
+    def test_task_reviewer_settings_fall_back_to_the_base_config(self) -> None:
+        settings = self._settings(
+            api_base="http://base/v1",
+            api_key=SecretStr("base-key"),
+            llm_context_tokens=65_536,
+            enable_thinking=True,
+        )
+
+        config = task_reviewer_settings(settings)
+
+        self.assertEqual(config.model_name, "test-model")
+        self.assertEqual(config.api_base, "http://base/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+        self.assertEqual(config.llm_context_tokens, 65_536)
+        self.assertTrue(config.enable_thinking)
+
+    def test_task_reviewer_settings_apply_every_override(self) -> None:
+        settings = self._settings(
+            llm_agent_task_reviewer_model="openai/task-reviewer",
+            llm_agent_task_reviewer_api_base="http://task-reviewer/v1",
+            llm_agent_task_reviewer_api_key="task-key",
+            llm_agent_task_reviewer_context_tokens=16_000,
+            llm_agent_task_reviewer_thinking=False,
+        )
+
+        config = task_reviewer_settings(settings)
+
+        self.assertEqual(config.model_name, "openai/task-reviewer")
+        self.assertEqual(config.api_base, "http://task-reviewer/v1")
+        self.assertIsInstance(config.api_key, SecretStr)
+        self.assertEqual(config.api_key.get_secret_value(), "task-key")
+        self.assertEqual(config.llm_context_tokens, 16_000)
+        self.assertFalse(config.enable_thinking)
+
+    def test_task_reviewer_blank_overrides_keep_the_base_key(self) -> None:
+        settings = self._settings(
+            api_key=SecretStr("base-key"),
+            llm_agent_task_reviewer_api_key="   ",
+        )
+
+        config = task_reviewer_settings(settings)
+
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+
+    def test_task_reviewer_overrides_do_not_mutate_the_base_settings(self) -> None:
+        settings = self._settings(
+            llm_agent_task_reviewer_model="openai/task-reviewer",
+            llm_agent_task_reviewer_context_tokens=8_000,
+        )
+
+        task_reviewer_settings(settings)
 
         self.assertEqual(settings.model_name, "test-model")
         self.assertEqual(settings.llm_context_tokens, 131_072)

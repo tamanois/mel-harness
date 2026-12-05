@@ -72,6 +72,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
 | `agents/reviewer.py` | Security-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
+| `agents/task_reviewer.py` | Post-run task-review Agent: read-only workspace/`.task/` verification (with the `investigate` sub-agent) plus the bound checklist tools; ticks proven work, unticks unsupported ticks, free-text assessment, and the executor feedback prompt used by `fix` mode |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
@@ -82,7 +83,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
-| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
+| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
 | `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
@@ -100,7 +101,7 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | --- | --- |
 | A tool the model can call | `tools/` (`web.py` for network/clock, `tools/files/` for workspace I/O; schema in `schemas.py`, handler next to it). Export it as a `ToolSet` via `ToolSpec.from_schema`, never as a bare list/dict pair |
 | Command execution (policy, subprocess bounds) | `tools/execution/`; the reviewer Agent lives in `agents/reviewer.py` and the exec wiring stays in `cli/run_agent.py` |
-| A sub-agent (planner, reviewer, investigator) | `agents/` for the `Agent` definition and instructions; the model-facing tool and runtime wiring stay in `tools/` and `cli/` |
+| A sub-agent (planner, reviewer, task reviewer, investigator) | `agents/` for the `Agent` definition and instructions; the model-facing tool and runtime wiring stay in `tools/` and `cli/` |
 | Provider behaviour (kwargs, normalization, a new client method) | `client/llm_client.py`; guard policy goes in `client/tool_loop.py` |
 | A setting | a field in `core/config.py` **and** a documented key in `.env.example` |
 | A CLI entry point | `cli/`, with `sys.path` bootstrapping like the existing scripts |
@@ -154,7 +155,11 @@ ordinary search. `edit_file` uses inclusive 1-based line ranges, writes atomical
 same-directory temp file plus `os.replace`, and preserves the target mode. `tick_checklist_item`
 addresses the Nth Markdown checklist item (never a line number), preserves the bullet character,
 indentation, line endings and file mode, and writes atomically the same way; it is only offered to an
-executor that is following a plan. Moves use `os.rename` so cross-filesystem copies cannot follow
+executor that is following a plan, is bound to that run's state file (it takes no `path`), and returns
+`remaining`/`next_index`/`next_text` so a tick also reports what is left. A tick names one `index` or
+a batch `indexes`, written in a single atomic pass, so checking twelve steps costs one call. Its
+companion `checklist_status` takes no arguments at all and reads the same parser, returning every step
+with its index and tick state plus the counts and the next open step. Moves use `os.rename` so cross-filesystem copies cannot follow
 symlinks; symlink moves are recreated with absolute in-root targets, and `move_path` refuses to move
 an entry between the shared workspace and `.task/`.
 
@@ -165,7 +170,10 @@ workspace, bounded by `llm_agent_reviewer_max_loop`/`_max_calls`, and
 no tools at all when `llm_agent_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
 and rejects RISKY; `dangerous` skips approval and logs a startup warning. The handler validates
 `command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
-still keeps host permissions, so this is authorization, not isolation. Approval is synchronous on
+still keeps host permissions, so this is authorization, not isolation. The reviewer judges the
+command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
+box also carries the assistant's message for that turn (`narration`), so the user sees the model's
+own words next to the command. Approval is synchronous on
 stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s), and a non-TTY stdin
 fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
@@ -255,6 +263,13 @@ The library must stay silent when embedded — never call `configure_logging` fr
   per-loop and total elapsed, per-loop and cumulative usage, tool names, assistant text), including
   the final turn and the turn that trips a guard. It is a client-side observer: it must never enter
   the litellm payload, and a raising observer is logged at `WARNING` and ignored.
+- **Message callback**: `on_message(text, tool_names)` fires once per tool-calling turn, after the
+  assistant message is appended and **before** any handler runs, with an empty text when the model
+  said nothing (so a caller never reuses an older message). It exists because a security review or
+  a user approval can take seconds; the console prints the narration from it, and `exec_command`
+  attaches the same text to its request for the reviewer and the approval prompt. It is policy like
+  `on_loop` (never in the payload; a raising observer logs `WARNING` and is ignored), and the final
+  answer is deliberately not reported through it.
 - **Verdict stop and final turn**: `complete(validate_turn=..., final_turn=...)` adds two client-side
   stop conditions. `validate_turn` sees each assistant turn's text and, when true, ends the loop with
   that turn's result even if the model also requested tools (those calls are not executed). With a
@@ -280,12 +295,45 @@ its transcript is **never** merged into the executor's, and its budgets
 (`llm_agent_plan_max_loop`/`llm_agent_plan_max_calls`) are separate from the executor's and apply
 per assistant turn (`max_calls` resets each turn). The executor
 reads the plan file and reports progress in a sibling `plan-*.state.md`, seeded by the runner with one
-`- [ ]` item per `## Steps` entry so the path and format are never left to the model to invent; it
-ticks items with `tools/files/checklist.py::tick_checklist_item`, which addresses an item by position
-so the model never has to compute line numbers. Both files are write-protected: `build_agent` wraps
-`write_file`/`edit_file` to refuse them. `checklist_status` reads the state file (never the model's
-claims) for the `plan status: N/M steps ticked` line. A failed plan phase logs at `WARNING`, keeps no
-plan file and lets the goal run anyway.
+`- [ ]` item per `## Steps` entry so the path and format are never left to the model to invent; a
+re-seed keeps the ticks of steps still in the plan and keeps the original `Started:` stamp, so a
+resumed run starts from the progress it actually made. It ticks items with
+`tools/files/checklist.py::tick_checklist_item`, which addresses an item by position
+so the model never has to compute line numbers and is bound to that state file (no `path` argument);
+`checklist_status` lists every step with its index and tick state. Both files are write-protected:
+`build_agent` wraps `write_file`/`edit_file` to refuse them. The executor addendum carries the current
+`Progress: n/m done.` and next step and requires each step to be ticked in the turn it is finished,
+explicitly forbidding a batch at the end. After a completed goal turn the runner sends one closing
+reconciliation turn on the same session (`agents/planner.py::reconcile_prompt`): the model compares
+the open steps with its own transcript and ticks what it actually finished in a single
+`tick_checklist_item(indexes=[...])` call. It is skipped when the state is empty or already complete,
+and a failed reconciliation is logged at `WARNING` and never fails the run. `checklist_status` reads
+the state file (never the model's claims) for the `plan status: N/M steps ticked` line. A failed plan
+phase logs at `WARNING`, keeps no plan file and lets the goal run anyway.
+
+With `LLM_AGENT_TASK_REVIEWER_MODE` set to `review` or `fix`, that closing reconciliation is
+replaced by a fresh, read-only **task reviewer** (`agents/task_reviewer.py`, run by
+`cli/run_agent.py::_task_review`). It has its own model overrides (`llm_agent_task_reviewer_*`,
+layered by `task_reviewer_settings()`) and a restricted toolset: `list_files`/`search_names`/
+`search_content`/`read_file` over the shared workspace plus `.task/` storage, the bound
+`tick_checklist_item`/`checklist_status`, and the read-only `investigate` sub-agent. It is a **plain
+agent**, not a verdict oracle: no `validate_turn`/`final_turn`/`parse_*` and no `response_format`.
+It reads the plan, the state file and a capped summary of the executor's transcript
+(`_run_evidence`), treats the ticks as claims, verifies every step (ticked or unticked), and
+untick unproven work (`tick_checklist_item(..., checked=false)`). Its final answer is free
+prose — printed by `_report`, and fed to the executor in `fix` mode. Completion is derived from the
+state file after each pass (`checklist_status`), never parsed from the text. `review` audits once and
+reports; an incomplete state is left as-is by design. `fix` feeds the reviewer's prose back to the
+executor as a user turn on the same session (`feedback_prompt`, framed as audit input, not commands)
+and re-verifies, up to `llm_agent_task_reviewer_max_rounds`. A non-completed review or aborted fix
+turn falls back to the deterministic reconciliation turn, so a broken audit never loses ticks and
+never fails the run. The reviewer session is wired with the same `on_loop`/`on_message` observers as
+the executor, so `LLM_AGENT_VERBOSE_LOOP` shows its turns. `llm_agent_task_reviewer_max_tokens=0`
+(default) sends no `max_tokens` at all. `off` (the default) is byte-for-byte the old behavior; the
+reviewer runs whenever a plan has steps (including an already-complete state, which it must verify)
+and the goal turn completed. `agents/task_reviewer.py::build_task_reviewer` accepts
+`extra_toolsets` and gates them through `TASK_REVIEWER_POLICY`, so adding a capability (e.g. exec
+later) is one policy name plus the caller-supplied toolset.
 
 **Context handling** — `client/context.py` owns estimation (chars/4), the `Composition` breakdown,
 `cap_tool_result`, `elide_old_tool_results` and `compact_history`; it never imports litellm and never

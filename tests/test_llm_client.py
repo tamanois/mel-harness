@@ -908,6 +908,79 @@ class LoopMetricsTests(unittest.TestCase):
 
         self.assertNotIn("on_loop", completion.call_args.kwargs)
 
+    def test_on_message_fires_before_the_handler_and_only_for_tool_turns(self) -> None:
+        seen: list[str] = []
+        responses = [
+            _Response(
+                _Message(
+                    "Checking Lisbon.",
+                    [_ToolCall("call_1", "get_weather", {"city": "Lisbon"})],
+                ),
+                finish_reason="tool_calls",
+            ),
+            _response("It is 21C."),
+        ]
+
+        def handler(city: str) -> dict[str, Any]:
+            seen.append("handler")
+            return {"city": city}
+
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            _client().complete(
+                [{"role": "user", "content": "weather?"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": handler},
+                on_message=lambda text, names: seen.append(f"{text}|{names}"),
+            )
+
+        # Once, with the turn's own text and tools, and before the tool ran.
+        self.assertEqual(seen, ["Checking Lisbon.|['get_weather']", "handler"])
+
+    def test_a_tool_turn_without_a_message_reports_empty_text(self) -> None:
+        seen: list[tuple[str, list[str]]] = []
+        responses = [
+            _tool_response(_ToolCall("call_1", "get_weather", {"city": "Lisbon"})),
+            _response("It is 21C."),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            _client().complete(
+                [{"role": "user", "content": "weather?"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                on_message=lambda text, names: seen.append((text, names)),
+            )
+
+        self.assertEqual(seen, [("", ["get_weather"])])
+
+    def test_a_raising_message_observer_does_not_break_the_loop(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("call_1", "get_weather", {"city": "Lisbon"})),
+            _response("It is 21C."),
+        ]
+
+        def boom(text: str, names: list[str]) -> None:
+            raise RuntimeError("observer failed")
+
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            with self.assertLogs("client.llm_client", level="WARNING") as logs:
+                result = _client().complete(
+                    [{"role": "user", "content": "weather?"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    on_message=boom,
+                )
+
+        self.assertEqual(result.text, "It is 21C.")
+        self.assertIn("message callback failed", "\n".join(logs.output))
+
+    def test_on_message_is_not_forwarded_to_litellm(self) -> None:
+        with mock.patch.object(
+            llm_client_module, "_completion", return_value=_response("hi")
+        ) as completion:
+            _client().complete("hello", on_message=lambda text, names: None)
+
+        self.assertNotIn("on_message", completion.call_args.kwargs)
+
 
 class RetryPolicyTests(unittest.TestCase):
     """Deterministic provider errors must fail fast; transient ones use the budget."""

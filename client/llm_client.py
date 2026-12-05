@@ -40,7 +40,14 @@ from client.context import (
     hard_limit_exceeded,
     should_compact,
 )
-from client.tool_loop import FinalTurn, LoopProgress, ToolLoopLimits, TurnValidator, run_tool_loop
+from client.tool_loop import (
+    FinalTurn,
+    LoopProgress,
+    MessageCallback,
+    ToolLoopLimits,
+    TurnValidator,
+    run_tool_loop,
+)
 from core.config import Settings
 from core.errors import (
     LLMAuthError,
@@ -420,6 +427,7 @@ class LLMClient:
         max_stagnant_rounds: int | _Unset = UNSET,
         max_seconds: float | None | _Unset = UNSET,
         on_loop: Callable[[LoopProgress], None] | None = None,
+        on_message: MessageCallback | None = None,
         validate_turn: TurnValidator | None = None,
         final_turn: FinalTurn | None = None,
         journal: Callable[[Mapping[str, Any]], None] | None = None,
@@ -438,7 +446,9 @@ class LLMClient:
 
         ``validate_turn`` and ``final_turn`` shape a tool loop only: the first
         ends it as soon as it returns true, the second adds one tools-free turn
-        at the ceiling. Both are client-side policy and never enter the payload.
+        at the ceiling. ``on_loop`` reports each finished turn; ``on_message``
+        reports a tool turn's text before its handlers run. All of these are
+        client-side policy and never enter the payload.
         """
         payload: dict[str, Any] = {}
         for key, value in (
@@ -500,6 +510,7 @@ class LLMClient:
             max_stagnant_rounds=max_stagnant_rounds,
             max_seconds=max_seconds,
             on_loop=on_loop,
+            on_message=on_message,
             validate_turn=validate_turn,
             final_turn=final_turn,
             journal=journal,
@@ -542,6 +553,7 @@ class LLMClient:
         max_stagnant_rounds: int | _Unset,
         max_seconds: float | None | _Unset,
         on_loop: Callable[[LoopProgress], None] | None = None,
+        on_message: MessageCallback | None = None,
         validate_turn: TurnValidator | None = None,
         final_turn: FinalTurn | None = None,
         journal: Callable[[Mapping[str, Any]], None] | None = None,
@@ -572,6 +584,7 @@ class LLMClient:
             run_handler=self._run_handler,
             logger=self._logger,
             on_loop=on_loop,
+            on_message=on_message,
             validate_turn=validate_turn,
             final_turn=final_turn,
             journal=journal,

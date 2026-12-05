@@ -61,13 +61,19 @@ def exec_command(
     _max_output_chars: int,
     _reviewer: Reviewer | None = None,
     _prompt: Prompter | None = None,
+    _narration: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Authorize and (when allowed) execute one command.
 
     The wiring-only arguments are bound by :func:`tools.execution.exec_tools`
     with ``partial``; the model only supplies the declared schema properties.
+    ``_narration`` is the assistant's message for this turn: it is attached to the
+    request so the approval prompt shows the model's own words next to the command.
     """
     request = _validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
+    narration = (_narration() if _narration is not None else "").strip()
+    if narration:
+        request["narration"] = narration
     decision = authorize(
         request,
         _mode,

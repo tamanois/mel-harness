@@ -12,6 +12,9 @@ PlanMode = Literal["off", "only", "auto", "existing"]
 # Command-execution authorization modes accepted by ``llm_agent_exec_mode``.
 ExecMode = Literal["disabled", "manual", "review", "dangerous"]
 
+# Post-run review modes accepted by ``llm_agent_task_reviewer_mode``.
+TaskReviewerMode = Literal["off", "review", "fix"]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -289,6 +292,62 @@ class Settings(BaseSettings):
         description="Thinking toggle for the planner; None reuses enable_thinking.",
     )
 
+    # --- Task reviewer (agents/task_reviewer.py) --------------------------
+    llm_agent_task_reviewer_mode: TaskReviewerMode = Field(
+        default="off",
+        description="Post-run audit of the plan and its state: 'off' keeps the built-in "
+        "closing reconciliation turn, 'review' replaces it with a fresh read-only "
+        "reviewer that ticks the steps the evidence proves, and 'fix' feeds an "
+        "unfinished verdict back to the executor and re-reviews until it passes or "
+        "the round cap is reached.",
+    )
+    llm_agent_task_reviewer_model: str = Field(
+        default="",
+        description="Model for the task reviewer; empty reuses model_name.",
+    )
+    llm_agent_task_reviewer_api_base: str = Field(
+        default="",
+        description="Base URL for the task reviewer; empty reuses api_base/llm_host.",
+    )
+    llm_agent_task_reviewer_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the task reviewer; empty reuses api_key.",
+    )
+    llm_agent_task_reviewer_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the task reviewer; "
+        "0 reuses llm_context_tokens.",
+    )
+    llm_agent_task_reviewer_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the task reviewer; None reuses enable_thinking.",
+    )
+    llm_agent_task_reviewer_max_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Completion token cap for one task-review turn; 0 leaves the "
+        "provider default (unlimited) and sends no max_tokens at all.",
+    )
+    llm_agent_task_reviewer_max_loop: int = Field(
+        default=10,
+        ge=1,
+        description="Tool-using assistant turns one task review may take when it reads "
+        "files; one extra no-tools turn then forces the JSON verdict.",
+    )
+    llm_agent_task_reviewer_max_calls: int = Field(
+        default=20,
+        ge=1,
+        description="Tool executions one task review may make per assistant turn "
+        "(the cap resets each turn).",
+    )
+    llm_agent_task_reviewer_max_rounds: int = Field(
+        default=1,
+        ge=1,
+        description="Fix rounds 'fix' mode may run: each round sends the reviewer's "
+        "feedback to the executor and re-reviews the result.",
+    )
+
     # --- Command execution (tools/execution) ------------------------------
     llm_agent_exec_mode: ExecMode = Field(
         default="manual",
@@ -346,6 +405,12 @@ class Settings(BaseSettings):
         default=True,
         description="Constrain the reviewer's answer with response_format "
         "{'type': 'json_object'}; disable only for a provider that rejects it.",
+    )
+    llm_agent_reviewer_max_tokens: int = Field(
+        default=2_000,
+        ge=1,
+        description="Completion token cap for one security-review turn; the answer is a "
+        "short JSON verdict, so a chatty model cannot spend more than this.",
     )
     llm_agent_reviewer_max_loop: int = Field(
         default=6,
@@ -523,5 +588,17 @@ def reviewer_settings(settings: Settings) -> Settings:
         api_key=settings.llm_agent_reviewer_api_key,
         context_tokens=settings.llm_agent_reviewer_context_tokens,
         thinking=settings.llm_agent_reviewer_thinking,
+    )
+
+
+def task_reviewer_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the task-reviewer overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_agent_task_reviewer_model,
+        api_base=settings.llm_agent_task_reviewer_api_base,
+        api_key=settings.llm_agent_task_reviewer_api_key,
+        context_tokens=settings.llm_agent_task_reviewer_context_tokens,
+        thinking=settings.llm_agent_task_reviewer_thinking,
     )
 

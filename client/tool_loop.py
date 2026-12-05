@@ -32,13 +32,22 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 Invoke = Callable[[Sequence[Mapping[str, Any]], dict[str, Any]], "LLMResult"]
 RunHandler = Callable[[Mapping[str, Callable[..., Any]], str, str], tuple[str, bool]]
 ProgressCallback = Callable[["LoopProgress"], None]
+#: Called with an assistant turn's text and tool names before those tools run.
+MessageCallback = Callable[[str, Sequence[str]], None]
 Compactor = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
 #: Client-side stop condition: true when one assistant turn already carries the answer.
 TurnValidator = Callable[[str], bool]
 
 #: Read-only tools whose repeated call can be answered from the earlier result.
 _CACHEABLE_TOOLS = frozenset(
-    {"read_file", "list_files", "search_names", "search_content", "web_fetch"}
+    {
+        "read_file",
+        "list_files",
+        "search_names",
+        "search_content",
+        "web_fetch",
+        "checklist_status",
+    }
 )
 
 #: Tools that can change the workspace, so a cached read may no longer hold.
@@ -105,6 +114,7 @@ def run_tool_loop(
     run_handler: RunHandler,
     logger: logging.Logger,
     on_loop: ProgressCallback | None = None,
+    on_message: MessageCallback | None = None,
     validate_turn: TurnValidator | None = None,
     final_turn: FinalTurn | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
@@ -134,7 +144,13 @@ def run_tool_loop(
     repeat the cycle resets the count for that period.
 
     ``on_loop`` receives one :class:`LoopProgress` per assistant turn, including
-    the final answer and the turn that trips a guard.
+    the final answer and the turn that trips a guard. ``on_message`` receives that
+    turn's text and tool names *before* any handler runs, so a slow tool (a security
+    review, a user approval) cannot hide the model's explanation behind it; it is
+    called for every tool-calling turn, with an empty text when the model said
+    nothing, so a caller never reuses an older message. Like ``on_loop`` it is a
+    client-side observer: it never enters the payload, and a raising observer is
+    logged at WARNING and ignored.
 
     ``validate_turn`` is a client-side stop condition: it sees each assistant
     turn's text and, when it returns true, the loop ends with that turn's result
@@ -396,6 +412,9 @@ def run_tool_loop(
                 "tool_calls": result.tool_calls,
             }
         )
+        # Before any handler runs: the model's own words are the context for the
+        # review and the approval prompt that may follow.
+        _notify_message(logger, on_message, result.text or "", tool_names)
 
         turn_notices: list[str] = []
         round_items: list[tuple[str, str, str]] = []
@@ -567,6 +586,23 @@ def run_tool_loop(
 
 def _elapsed_ms(started: float) -> float:
     return (time.perf_counter() - started) * 1000
+
+
+def _notify_message(
+    logger: logging.Logger,
+    observer: MessageCallback | None,
+    text: str,
+    tool_names: Sequence[str],
+) -> None:
+    """Report one tool turn's text before its tools run, never breaking the loop."""
+    if observer is None:
+        return
+    try:
+        observer(text, list(tool_names))
+    except Exception as exc:  # noqa: BLE001 - an observer must never break the run
+        logger.warning(
+            "tool loop message callback failed: %s: %s", type(exc).__name__, exc
+        )
 
 
 def _validator_passed(

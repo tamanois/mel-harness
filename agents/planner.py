@@ -21,6 +21,7 @@ from agents.agent import Agent
 from core.config import Settings
 from core.text import slug
 from tools.files import FileTools, operations
+from tools.files.checklist import checklist_items, checklist_progress, checklist_text
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
 from tools.files.plan import plan_tool
 from tools.files.router import TASK_PREFIX, RoutedSandbox
@@ -180,7 +181,7 @@ def latest_plan(
     return sandbox.relative(newest)
 
 
-def read_plan(sandbox: PathSandbox, plan_target: str) -> str:
+def read_plan(sandbox: PathSandbox | RoutedSandbox, plan_target: str) -> str:
     """Read a plan file, rejecting binaries and oversized content."""
     lexical, _ = sandbox.resolve(plan_target)
     sandbox.require_not_root(lexical, "read")
@@ -207,7 +208,9 @@ def strip_fences(text: str) -> str:
     return "\n".join(lines[1:-1]).strip()
 
 
-def capture_plan(sandbox: PathSandbox, plan_target: str, answer: str | None) -> Plan:
+def capture_plan(
+    sandbox: PathSandbox | RoutedSandbox, plan_target: str, answer: str | None
+) -> Plan:
     """Return the plan the planner wrote, or persist its answer as a fallback.
 
     A small model sometimes forgets the requested path or never calls ``write_file``,
@@ -234,6 +237,7 @@ def planner_instructions(plan_target: str) -> str:
 
 _STEP = re.compile(r"^\s*\d+[.)]\s+(?P<text>.+?)\s*$")
 _BULLET = re.compile(r"^\s*[-*]\s+(?:\[[ xX]\]\s*)?(?P<text>.+?)\s*$")
+_STARTED = re.compile(r"^Started:\s*(?P<stamp>.+?)\s*$", re.MULTILINE)
 _STATE_SUFFIX = ".state.md"
 _STEP_LIMIT = 140
 
@@ -277,49 +281,109 @@ def _clean_step(text: str) -> str:
     return value or "step"
 
 
-def prepare_state(sandbox: PathSandbox, plan: Plan) -> str:
+def prepare_state(sandbox: PathSandbox | RoutedSandbox, plan: Plan) -> str:
     """Write the tracking file the executor ticks off, one item per plan step.
 
     Creating it before the run gives the model the exact path and format instead of
     asking it to invent a file, and makes the outcome verifiable afterwards. A plan
     whose steps cannot be parsed still gets one generic item, never an empty file.
-    Previous progress for the same plan is reset.
+    Re-seeding keeps the ticks of steps that are still in the plan, so a resumed run
+    reports the progress it actually made instead of starting from zero.
     """
     target = plan_state_path(plan.path)
     steps = extract_steps(plan.text) or [f"Follow the plan at {plan.path}"]
-    stamp = datetime.now().isoformat(timespec="seconds")
-    body = "\n".join(f"- [ ] {step}" for step in steps)
+    previous = {step: done for done, step in checklist_items(sandbox, target)}
+    started = _previous_started(sandbox, target) or datetime.now().isoformat(timespec="seconds")
+    body = "\n".join(f"- [{'x' if previous.get(step) else ' '}] {step}" for step in steps)
     content = (
         "# Plan state\n\n"
         f"Plan: `{plan.path}`\n"
-        f"Started: {stamp}\n\n"
-        "Mark an item done with tick_checklist_item(path=\"" + target + "\", index=N). "
+        f"Started: {started}\n\n"
+        "Mark an item done with tick_checklist_item(index=N). "
         "This file is a record: never rewrite it with write_file.\n\n"
         f"{body}\n"
     )
     operations.write_file(sandbox, target, content, overwrite=True)
-    LOGGER.info("plan state seeded path=%s items=%d", target, len(steps))
+    LOGGER.info(
+        "plan state seeded path=%s items=%d resumed_checked=%d",
+        target,
+        len(steps),
+        sum(1 for step in steps if previous.get(step)),
+    )
     return target
 
 
-def plan_instructions(plan_target: str, state_target: str) -> str:
+def _previous_started(sandbox: PathSandbox | RoutedSandbox, target: str) -> str | None:
+    """The ``Started:`` stamp of an existing state file, so a resume keeps the origin."""
+    text = checklist_text(sandbox, target)
+    match = _STARTED.search(text) if text else None
+    return match.group("stamp") if match else None
+
+
+def plan_progress(
+    sandbox: PathSandbox | RoutedSandbox, state_target: str
+) -> tuple[int, int, str | None]:
+    """``(done, total, next step text)`` read from the state file, not the model's claims."""
+    progress = checklist_progress(sandbox, state_target)
+    return progress["checked"], progress["items"], progress.get("next_text")
+
+
+def plan_instructions(
+    plan_target: str,
+    state_target: str,
+    *,
+    done: int = 0,
+    total: int = 0,
+    next_step: str | None = None,
+) -> str:
     """Executor addendum: where the plan lives and how to report progress against it."""
+    progress = ""
+    if total:
+        progress = f"Progress: {done}/{total} done."
+        if next_step:
+            progress += f' Next: "{next_step}".'
+        progress += "\n\n"
     return (
         "## Plan to implement\n"
-        f"The plan is saved at `{plan_target}` in your workspace. It is authoritative: follow it in "
-        "order instead of re-deriving the approach.\n\n"
-        "## Tracking the plan\n"
+        f"The plan is saved at `{plan_target}`. It is authoritative: follow it in order instead "
+        "of re-deriving the approach.\n\n"
+        "## Checking steps off — do this as you go\n"
+        f"`{state_target}` has one `- [ ]` item per plan step. A step is not finished until its "
+        "item is ticked.\n\n"
+        f"{progress}"
         f"1. Read `{plan_target}` with read_file before you start, so you know the steps and "
         "their order.\n"
-        f"2. Progress is tracked in `{state_target}`, which already lists one `- [ ]` item per "
-        "plan step. Read it once.\n"
-        f"3. After finishing a step, call tick_checklist_item(path=\"{state_target}\", "
-        "index=<that item's position, starting at 1>).\n"
-        "4. Before your final answer, tick every step you completed.\n\n"
+        "2. Tick each step in the same turn you finish it, before you start the next one: call "
+        "tick_checklist_item(index=<that item's position, starting at 1>). Its result tells you "
+        "how many steps remain, so never batch ticks at the end of the run.\n"
+        "3. Call checklist_status() whenever you are unsure where you are: it lists every step "
+        "with its index and whether it is ticked.\n"
+        "4. If you stop with steps still unticked, say which ones in your answer.\n\n"
         f"The run is not finished while `{state_target}` still shows an unticked item you "
         "completed. You may revise the plan with edit_file when the approach must change, and note "
         "why in the plan itself; never rewrite the state file — tick it with tick_checklist_item. "
         "Put your output in a file of its own."
+    )
+
+
+def reconcile_prompt(
+    plan_target: str,
+    state_target: str,
+    *,
+    done: int = 0,
+    total: int = 0,
+) -> str:
+    """The closing turn: tick what the transcript proves, without starting new work."""
+    return (
+        "## Check the plan state before you finish\n"
+        "This is a check, not a new task: do not run commands and do not create or edit files.\n\n"
+        f"1. Call checklist_status(): it lists every step of `{state_target}` with its index and "
+        "whether it is ticked.\n"
+        f"2. Compare each unticked step with what this conversation shows you actually did against "
+        f"`{plan_target}`. Tick only steps whose work is visibly finished; leave the rest.\n"
+        "3. Tick them all in one call: tick_checklist_item(indexes=[i, j, ...]).\n"
+        "4. Answer with one short line stating how many steps are now ticked.\n\n"
+        f"Progress before this check: {done}/{total}."
     )
 
 

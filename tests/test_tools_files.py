@@ -17,8 +17,11 @@ from tools.files import FileTools  # noqa: E402
 from tools.files import operations as files_operations  # noqa: E402
 from tools.files import search as files_search  # noqa: E402
 from tools.files.checklist import (  # noqa: E402
+    CHECKLIST_STATUS_TOOL,
     CHECKLIST_TOOL,
+    checklist_progress,
     checklist_status,
+    checklist_tool,
     tick_checklist_item,
 )
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox  # noqa: E402
@@ -818,8 +821,108 @@ class ChecklistToolTests(unittest.TestCase):
         function = CHECKLIST_TOOL["function"]
 
         self.assertEqual(function["name"], "tick_checklist_item")
-        self.assertEqual(set(function["parameters"]["properties"]), {"path", "index", "checked"})
-        self.assertEqual(set(function["parameters"]["required"]), {"path", "index"})
+        self.assertEqual(
+            set(function["parameters"]["properties"]), {"index", "indexes", "checked"}
+        )
+        # One of index/indexes is required, which JSON Schema cannot express here;
+        # the handler enforces it instead.
+        self.assertNotIn("required", function["parameters"])
+
+    def test_the_status_tool_takes_no_arguments(self) -> None:
+        function = CHECKLIST_STATUS_TOOL["function"]
+
+        self.assertEqual(function["name"], "checklist_status")
+        self.assertEqual(function["parameters"]["properties"], {})
+
+    def test_the_bound_toolset_needs_no_path(self) -> None:
+        toolset = checklist_tool(self.sandbox, "plans/p.md")
+
+        self.assertEqual(set(toolset.names), {"tick_checklist_item", "checklist_status"})
+        ticked = toolset.handlers["tick_checklist_item"](index=1)
+        self.assertTrue(ticked["changed"])
+        self.assertIn("- [x] first item", self._text())
+
+        status = toolset.handlers["checklist_status"]()
+        self.assertEqual(status["path"], "plans/p.md")
+        self.assertEqual(status["items"], 3)
+        self.assertEqual(status["checked"], 2)
+        self.assertEqual(status["remaining"], 1)
+        self.assertEqual(status["next_index"], 2)
+        self.assertEqual(status["next_text"], "second item")
+        self.assertFalse(status["complete"])
+        self.assertEqual(
+            status["steps"],
+            [
+                {"index": 1, "checked": True, "text": "first item"},
+                {"index": 2, "checked": False, "text": "second item"},
+                {"index": 3, "checked": True, "text": "third item"},
+            ],
+        )
+
+    def test_a_batch_ticks_several_items_in_one_call(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", indexes=[1, 2])
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["indexes"], [1, 2])
+        self.assertNotIn("index", result)
+        lines = self._text().splitlines()
+        self.assertIn("- [x] first item", lines)
+        self.assertIn("- [x] second item", lines)
+        self.assertEqual(result["remaining"], 0)
+
+    def test_a_batch_can_clear_several_items(self) -> None:
+        tick_checklist_item(self.sandbox, "plans/p.md", indexes=[1, 2])
+
+        result = tick_checklist_item(self.sandbox, "plans/p.md", indexes=[1, 3], checked=False)
+
+        self.assertTrue(result["changed"])
+        self.assertIn("- [ ] first item", self._text())
+        self.assertIn("* [ ] third item", self._text())
+
+    def test_duplicate_positions_are_collapsed(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", indexes=[1, 1, 2])
+
+        self.assertEqual(result["indexes"], [1, 2])
+        self.assertEqual(result["items"], 3)
+
+    def test_index_and_indexes_are_mutually_exclusive(self) -> None:
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, "plans/p.md")
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, "plans/p.md", 1, indexes=[2])
+        with self.assertRaises(ValueError):
+            tick_checklist_item(self.sandbox, "plans/p.md", indexes=[])
+
+    def test_one_bad_position_rejects_the_whole_batch(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            tick_checklist_item(self.sandbox, "plans/p.md", indexes=[1, 9])
+
+        self.assertIn("the file has 3", str(raised.exception))
+        # Nothing was written: validation happens before the edit.
+        self.assertEqual(self._text(), self.PLAN)
+
+    def test_the_tick_result_reports_remaining_and_next_item(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", 1)
+
+        self.assertEqual(result["remaining"], 1)
+        self.assertEqual(result["next_index"], 2)
+        self.assertEqual(result["next_text"], "second item")
+
+    def test_a_no_op_tick_still_reports_progress(self) -> None:
+        result = tick_checklist_item(self.sandbox, "plans/p.md", 3)
+
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["remaining"], 2)
+        self.assertEqual(result["next_index"], 1)
+        self.assertEqual(result["next_text"], "first item")
+
+    def test_a_finished_checklist_has_no_next_item(self) -> None:
+        tick_checklist_item(self.sandbox, "plans/p.md", 1)
+        result = tick_checklist_item(self.sandbox, "plans/p.md", 2)
+
+        self.assertEqual(result["remaining"], 0)
+        self.assertNotIn("next_index", result)
+        self.assertNotIn("next_text", result)
 
     def test_status_counts_ticked_and_total_items(self) -> None:
         self.assertEqual(checklist_status(self.sandbox, "plans/p.md"), (1, 3))
@@ -830,6 +933,11 @@ class ChecklistToolTests(unittest.TestCase):
 
     def test_status_of_a_missing_file_is_empty(self) -> None:
         self.assertEqual(checklist_status(self.sandbox, "plans/missing.md"), (0, 0))
+
+        progress = checklist_progress(self.sandbox, "plans/missing.md")
+        self.assertEqual(progress["items"], 0)
+        self.assertEqual(progress["remaining"], 0)
+        self.assertFalse(progress["complete"])
 
 
 class UpdatePlanToolTests(unittest.TestCase):

@@ -63,10 +63,6 @@ REVIEWER_INSTRUCTIONS = (
     '"justification": "no more than 30 words"}'
 )
 
-#: The answer is a short JSON verdict; cap the completion so a chatty model
-#: cannot spend tokens on prose.
-REVIEWER_MAX_TOKENS = 10000
-
 #: Provider-side grammar constraint for the verdict turn: JSON only. The risk
 #: enum stays in the prompt and ``parse_review`` still validates it, so a loose
 #: object is rejected rather than trusted.
@@ -96,10 +92,11 @@ def build_reviewer(settings: Settings, workspace: FileTools | str | Path) -> Age
         if settings.llm_agent_reviewer_json_format
         else {}
     )
+    max_tokens = settings.llm_agent_reviewer_max_tokens
     if not settings.llm_agent_reviewer_read_files:
         return Agent(
             instructions=REVIEWER_INSTRUCTIONS,
-            model_kwargs={"max_tokens": REVIEWER_MAX_TOKENS, **json_format},
+            model_kwargs={"max_tokens": max_tokens, **json_format},
         )
 
     root = workspace.root if isinstance(workspace, FileTools) else workspace
@@ -114,13 +111,13 @@ def build_reviewer(settings: Settings, workspace: FileTools | str | Path) -> Age
         # installing loop hooks that require handlers.
         return Agent(
             instructions=REVIEWER_INSTRUCTIONS,
-            model_kwargs={"max_tokens": REVIEWER_MAX_TOKENS, **json_format},
+            model_kwargs={"max_tokens": max_tokens, **json_format},
         )
     return Agent(
         instructions=REVIEWER_INSTRUCTIONS,
         toolsets=(toolset,),
         model_kwargs={
-            "max_tokens": REVIEWER_MAX_TOKENS,
+            "max_tokens": max_tokens,
             "max_agent_loop": settings.llm_agent_reviewer_max_loop,
             "max_tool_calls_per_loop": settings.llm_agent_reviewer_max_calls,
             "validate_turn": _has_verdict,
@@ -152,7 +149,12 @@ REVIEWER_OUTPUT_CONTRACT = (
 def build_review_prompt(
     goal: str, request: dict[str, Any], *, read_files: bool = False
 ) -> str:
-    """The user turn handed to the reviewer agent."""
+    """The user turn handed to the reviewer agent.
+
+    The request's ``narration`` is deliberately not included: it is the assistant's message
+    to the user, shown in the approval prompt, while the reviewer judges the command from
+    the required per-call ``purpose`` and, when allowed, the files it executes.
+    """
     files = REVIEWER_FILES_HINT if read_files else ""
     return (
         f"User goal:\n{goal.strip() or '(not provided)'}\n\n"

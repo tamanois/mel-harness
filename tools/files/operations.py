@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from stat import S_IMODE
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tools.files.paths import (
     MAX_LIST_ENTRIES,
@@ -16,6 +16,9 @@ from tools.files.paths import (
     MAX_WRITE_BYTES,
     PathSandbox,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from tools.files.router import RoutedSandbox
 
 
 def atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
@@ -147,7 +150,7 @@ def _overwrite_refusal(relative: str) -> str:
 
 
 def write_file(
-    sandbox: PathSandbox,
+    sandbox: PathSandbox | RoutedSandbox,
     path: str,
     content: str,
     append: bool = False,

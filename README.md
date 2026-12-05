@@ -195,7 +195,7 @@ See [Run the agent](#run-the-agent) for the flags you will actually type.
 | `LLM_AGENT_RESUME` | `false` | Agent entry point: continue the most recent task (`--resume`) |
 | `LLM_AGENT_TASK_ID` | empty | Agent entry point: task id to resume; only with `LLM_AGENT_RESUME` (`--task-id`) |
 | `LLM_AGENT_MAX_SECONDS` | unset | Agent entry point: wall-clock budget for the loop |
-| `LLM_AGENT_VERBOSE_LOOP` | `false` | Agent entry point: print one metrics line plus the assistant message per loop |
+| `LLM_AGENT_VERBOSE_LOOP` | `false` | Agent entry point: print the assistant message before each tool turn and its metrics line after |
 
 ### Planning settings
 
@@ -213,6 +213,29 @@ Planner budgets are separate from the executor's, so a runaway planner cannot st
 | `LLM_AGENT_PLANNER_API_KEY` | empty → `API_KEY` | Key used by the planner |
 | `LLM_AGENT_PLANNER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the planner |
 | `LLM_AGENT_PLANNER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the planner |
+
+### Task reviewer settings
+
+With `LLM_AGENT_TASK_REVIEWER_MODE` set to `review` or `fix`, a fresh, read-only **task reviewer
+agent** verifies the plan, its state file and the workspace after the executor finishes, replacing the
+built-in closing reconciliation turn. It treats the tick marks as claims: it checks every step
+(ticked or not), ticks the ones the evidence proves, unticks the ones it does not, and answers in
+plain prose. `review` audits once and leaves an incomplete state as-is; `fix` feeds that prose back to
+the executor and re-verifies, up to `LLM_AGENT_TASK_REVIEWER_MAX_ROUNDS`. Its model, base URL, key and
+context window fall back to the base config, like the planner and security reviewer.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_AGENT_TASK_REVIEWER_MODE` | `off` | `off` (built-in reconciliation), `review` (audit only) or `fix` (audit, then feed unfinished work back to the executor) |
+| `LLM_AGENT_TASK_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the task reviewer |
+| `LLM_AGENT_TASK_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the task reviewer |
+| `LLM_AGENT_TASK_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the task reviewer |
+| `LLM_AGENT_TASK_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the task reviewer |
+| `LLM_AGENT_TASK_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the task reviewer |
+| `LLM_AGENT_TASK_REVIEWER_MAX_TOKENS` | `0` | Completion token cap for one review turn; `0` leaves the provider default (unlimited) and sends no `max_tokens` |
+| `LLM_AGENT_TASK_REVIEWER_MAX_LOOP` | `10` | Assistant turns one review may take |
+| `LLM_AGENT_TASK_REVIEWER_MAX_CALLS` | `20` | Tool executions per assistant turn (resets each turn) |
+| `LLM_AGENT_TASK_REVIEWER_MAX_ROUNDS` | `1` | Fix rounds `fix` mode may run |
 
 ### Command execution
 
@@ -232,6 +255,7 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the security reviewer |
 | `LLM_AGENT_REVIEWER_READ_FILES` | `true` | Let the reviewer read files a command references (`read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
 | `LLM_AGENT_REVIEWER_JSON_FORMAT` | `true` | Send `response_format={"type": "json_object"}` on the reviewer's verdict turn; disable only for a provider that rejects `response_format` |
+| `LLM_AGENT_REVIEWER_MAX_TOKENS` | `2000` | Completion token cap for one review turn; the answer is a short JSON verdict |
 | `LLM_AGENT_REVIEWER_MAX_LOOP` | `6` | Tool-using assistant turns one review may take; one extra no-tools turn then forces the JSON verdict |
 | `LLM_AGENT_REVIEWER_MAX_CALLS` | `3` | Tool calls one review may make per assistant turn |
 
@@ -448,7 +472,7 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--max-tool-calls-per-loop` | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft per-turn cap on tool calls |
 | `--max-stagnant-rounds` | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool/result cycle |
 | `--llm-agent-max-seconds` | `LLM_AGENT_MAX_SECONDS` | unset | Wall-clock budget for the loop |
-| `--llm-agent-verbose-loop` | `LLM_AGENT_VERBOSE_LOOP` | `false` | Print one metrics line + the assistant message per agent loop |
+| `--llm-agent-verbose-loop` | `LLM_AGENT_VERBOSE_LOOP` | `false` | Print the assistant message before each tool turn and its metrics line after |
 | `--default-temperature` | `DEFAULT_TEMPERATURE` | unset | Sampling temperature |
 | `--model-name` | `MODEL_NAME` | `gpt-4` | Model for this run |
 | `--log-level` | `LOG_LEVEL` | `INFO` | Logging level |
@@ -480,15 +504,15 @@ Every turn ends with a metrics line, and the same numbers go to the log at `INFO
 ```
 
 `elapsed` is the total wall-clock time of the turn (all loops and tool executions included), not
-just the last request. With `LLM_AGENT_VERBOSE_LOOP=true` each loop also prints its own block while
-the run is in progress:
+just the last request. With `LLM_AGENT_VERBOSE_LOOP=true` the assistant's own message is printed
+before its tools run — so it is on screen while a security review or an approval prompt is
+deciding — and a metrics line follows each finished loop:
 
 ```text
-── loop 3/200 ── 1.8s (total 5.4s) ── 908 tokens (812 in / 96 out) ── tools: write_file
    I'll write the comparison table into stock_report.md.
+── loop 3/200 ── 1.8s (total 5.4s) ── 908 tokens (812 in / 96 out) ── tools: write_file
 
 ── loop 4/200 ── 2.1s (total 7.5s) ── 421 tokens (390 in / 31 out) ── tools: read_file
-   (no message — the model only called a tool)
 ```
 
 The block shows the loop position, that loop's duration and running total, its token counts and
@@ -586,8 +610,20 @@ default) in this task's `.task/` storage, so the date, the time and a few words 
 them at a glance (the model reads them as `.task/plans/…`). Before the
 executor starts, the runner seeds `<plan>.state.md` next to the plan with one `- [ ]` item per plan
 step, so progress has a known path and format instead of being left to the model to invent. The
-executor ticks items with `tick_checklist_item`, a deterministic tool that addresses an item by
-position rather than by line number, and the run ends with a `plan status: 4/4 steps ticked` line
+executor ticks items with `tick_checklist_item`, a deterministic tool bound to that state file (it
+takes no path) that addresses an item by position rather than by line number and reports how many
+steps remain; a companion `checklist_status` tool lists every step with its index and tick state, and
+a tick may name several positions (`indexes`) so a batch is one call. The
+executor's instructions carry the current `Progress: n/m done.` and require each step to be ticked in
+the turn it is finished, so ticks are not batched at the end. After the goal turn finishes, one
+closing reconciliation turn on the same conversation compares the open steps with the transcript and
+ticks what was actually done — skipped when the state is empty or already complete, and a failed
+reconciliation never fails the run. Setting `LLM_AGENT_TASK_REVIEWER_MODE` to `review` or `fix`
+replaces that closing turn with a fresh, read-only task reviewer (see *Task reviewer settings*); it
+verifies every step (ticked or unticked), unticking claims the evidence does not support, and `fix`
+can push its findings back to the executor and re-review the result. Re-running
+a plan keeps the ticks of
+steps that are still in it, and the run ends with a `plan status: 4/4 steps ticked` line
 read from that file — not from the model's claims. Both files are write-protected for the run:
 `write_file`/`edit_file` refuse them, so the plan cannot be clobbered by the executor's own output.
 
@@ -625,7 +661,11 @@ OS sandbox.
 | `review` | A security reviewer classifies each command SAFE/MEDIUM/RISKY with a short justification; SAFE runs, MEDIUM asks the user, RISKY is rejected. A reviewer failure falls back to asking the user |
 | `dangerous` | Every command runs immediately; startup prints a warning |
 
-Approval waits on the terminal for `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` seconds (default 300). When
+Approval waits on the terminal for `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` seconds (default 300). The
+approval box carries the assistant's message for that turn, so the user sees the model's own words
+next to the command; with `LLM_AGENT_VERBOSE_LOOP=true` the same message is printed
+before the tools run. The reviewer judges the command from the required `purpose` and, when
+`LLM_AGENT_REVIEWER_READ_FILES` is on, the files it runs. When
 stdin is not a terminal (a VS Code task, CI, a piped run) there is nobody to ask, so `manual`
 rejects with `approval_unavailable` instead of hanging; use `review` or `dangerous` for unattended
 runs. Commands time out after `LLM_AGENT_EXEC_TIMEOUT` seconds (default 60), captured output is
@@ -651,7 +691,8 @@ so the answer stays shaped. Set
 `LLM_AGENT_REVIEWER_READ_FILES=false` to keep a single tool-less turn; `LLM_AGENT_REVIEWER_JSON_FORMAT=false`
 turns the grammar constraint off for a provider that rejects `response_format`. It can be pointed at
 its own model, endpoint, key and context window (`LLM_AGENT_REVIEWER_*`), falling back to the
-executor's configuration. Because a reviewer is advisory, it is biased to MEDIUM when it cannot
+executor's configuration, and its completion cap is `LLM_AGENT_REVIEWER_MAX_TOKENS` (default 2000).
+Because a reviewer is advisory, it is biased to MEDIUM when it cannot
 establish the effect of a command (for example a file it was unable or not allowed to read).
 
 ### Working memory, evidence and investigation
@@ -831,6 +872,7 @@ agents/                     # Agent + ChatSession: conversational persistence ov
   tasks.py                  # task identity: shared workspace + per-task storage/runtime layout
   planner.py                # planning phase: plan naming, plan file I/O, executor addendum
   reviewer.py               # security-review Agent: instructions + verdict parsing
+  task_reviewer.py          # post-run task-review Agent: verify + tick/untick, prose assessment
   evidence.py               # persist web_fetch payloads into task storage (survives elision)
   journal.py                # append-only JSONL execution journal
   memory.py                 # append-only findings store + materialized working-memory view
@@ -849,7 +891,7 @@ tools/
     router.py               # RoutedSandbox: .task/ → task storage, everything else → workspace
     search.py               # search_names / search_content
     operations.py           # list/read/write/edit/mkdir/delete/move
-    checklist.py            # tick_checklist_item: deterministic plan-checklist update
+    checklist.py            # tick_checklist_item + checklist_status: bound plan-checklist tools
     service.py              # FileTools façade wiring schemas to handlers
 cli/
   demo.py                   # demo dispatch

@@ -16,7 +16,7 @@ from typing import Any
 
 from agents.agent import Agent
 from client.llm_client import LLMClient, LLMResult
-from client.tool_loop import LoopProgress
+from client.tool_loop import LoopProgress, MessageCallback
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
 
@@ -66,6 +66,9 @@ class ChatSession:
     client: LLMClient
     agent: Agent
     on_loop: Callable[[LoopProgress], None] | None = None
+    # Called with a tool turn's text before its handlers run; console narration and
+    # the context an approval prompt shows. Never part of the provider payload.
+    on_message: MessageCallback | None = None
     # Append-only execution-journal observer; one call per message the loop appends.
     journal: Callable[[Mapping[str, Any]], None] | None = None
     # Compaction checkpoint observer; called with the recovered knowledge text.
@@ -149,6 +152,8 @@ class ChatSession:
             kwargs["handlers"] = self.agent.handlers
             if self.on_loop is not None:
                 kwargs["on_loop"] = self.on_loop
+            if self.on_message is not None:
+                kwargs["on_message"] = self.on_message
             if self.journal is not None:
                 kwargs["journal"] = self.journal
             if self.on_compaction is not None:

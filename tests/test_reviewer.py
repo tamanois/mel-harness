@@ -12,7 +12,6 @@ from unittest import mock
 
 from agents.agent import Agent
 from agents.reviewer import (
-    REVIEWER_MAX_TOKENS,
     REVIEWER_TOOL_NAMES,
     build_review_prompt,
     build_reviewer,
@@ -99,7 +98,7 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertEqual(
             agent.model_kwargs,
             {
-                "max_tokens": REVIEWER_MAX_TOKENS,
+                "max_tokens": 2_000,
                 "response_format": {"type": "json_object"},
             },
         )
@@ -131,6 +130,18 @@ class ReviewerAgentTests(unittest.TestCase):
 
         self.assertEqual(agent.model_kwargs.get("max_agent_loop"), 6)
         self.assertEqual(agent.model_kwargs.get("max_tool_calls_per_loop"), 2)
+
+    def test_the_completion_cap_comes_from_the_settings(self) -> None:
+        agent = build_reviewer(
+            _settings(llm_agent_reviewer_max_tokens=1234), self.workspace
+        )
+
+        self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
+
+    def test_the_completion_cap_defaults_to_two_thousand(self) -> None:
+        agent = build_reviewer(_settings(), self.workspace)
+
+        self.assertEqual(agent.model_kwargs["max_tokens"], 2_000)
 
     def test_deny_removes_read_file(self) -> None:
         agent = build_reviewer(_settings(llm_agent_tool_deny="read_file"), self.workspace)
@@ -256,6 +267,16 @@ class ReviewPromptTests(unittest.TestCase):
 
         self.assertIn("one JSON object and nothing else", text)
         self.assertIn('"SAFE" | "MEDIUM" | "RISKY"', text)
+
+    def test_the_prompt_does_not_repeat_the_console_message(self) -> None:
+        # The reviewer judges from the required per-call purpose, not the turn's narration.
+        text = build_review_prompt(
+            "goal",
+            {"command": "python3 solver.py", "narration": "The solver is written; run it."},
+        )
+
+        self.assertNotIn("The solver is written", text)
+        self.assertNotIn("The agent's message", text)
 
 
 class ReviewerParsingTests(unittest.TestCase):

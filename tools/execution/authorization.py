@@ -22,6 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from core.text import shorten
+
 Reviewer = Callable[[dict[str, Any]], dict[str, Any] | None]
 Prompter = Callable[[dict[str, Any], int], str]
 
@@ -126,6 +128,9 @@ def prompt_approval(request: dict[str, Any], timeout: int) -> str:
 def _print_request(request: dict[str, Any], timeout: int) -> None:
     print()
     print("── Command execution approval ─────────────────────────")
+    narration = str(request.get("narration") or "").strip()
+    if narration:
+        print(f'The agent says: "{_escape(shorten(narration, 300))}"')
     print(f"Command: {_escape(str(request.get('command', '')))}")
     print(f"Directory: {_escape(str(request.get('cwd', '.')))}")
     print(f"Purpose: {_escape(str(request.get('purpose', '')))}")

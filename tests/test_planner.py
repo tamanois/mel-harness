@@ -417,14 +417,39 @@ class PrepareStateTests(unittest.TestCase):
         self.assertTrue(result["changed"])
         self.assertEqual(checklist_status(self.sandbox, target), (1, 2))
 
-    def test_seeding_resets_progress_from_a_previous_run(self) -> None:
+    def test_seeding_keeps_ticks_for_steps_still_in_the_plan(self) -> None:
+        plan = planner.Plan(path="plans/p.md", text=PLAN_TEXT)
+        target = planner.prepare_state(self.sandbox, plan)
+        tick_checklist_item(self.sandbox, target, 1)
+        started = self._state_text(target).splitlines()[2]
+
+        planner.prepare_state(self.sandbox, plan)
+
+        self.assertEqual(checklist_status(self.sandbox, target), (1, 2))
+        # The original start stamp survives a resume instead of being rewritten.
+        self.assertIn(started, self._state_text(target))
+
+    def test_seeding_drops_progress_for_a_step_that_disappeared(self) -> None:
         plan = planner.Plan(path="plans/p.md", text=PLAN_TEXT)
         target = planner.prepare_state(self.sandbox, plan)
         tick_checklist_item(self.sandbox, target, 1)
 
-        planner.prepare_state(self.sandbox, plan)
+        revised = PLAN_TEXT.replace("Write the document", "Publish the document")
+        planner.prepare_state(self.sandbox, planner.Plan(path="plans/p.md", text=revised))
 
-        self.assertEqual(checklist_status(self.sandbox, target), (0, 2))
+        text = self._state_text(target)
+        self.assertIn("- [x] Search the official catalogue", text)
+        self.assertIn("- [ ] Publish the document", text)
+        self.assertNotIn("Write the document", text)
+        self.assertEqual(checklist_status(self.sandbox, target), (1, 2))
+
+    def test_progress_reports_the_next_open_step(self) -> None:
+        target = planner.prepare_state(
+            self.sandbox, planner.Plan(path="plans/p.md", text=PLAN_TEXT)
+        )
+        tick_checklist_item(self.sandbox, target, 1)
+
+        self.assertEqual(planner.plan_progress(self.sandbox, target), (1, 2, "Write the document"))
 
     def test_plan_without_parsable_steps_still_gets_one_item(self) -> None:
         target = planner.prepare_state(
@@ -453,6 +478,52 @@ class PlanInstructionsTests(unittest.TestCase):
 
         self.assertIn("may revise the plan", text)
         self.assertIn("never rewrite the state file", text)
+
+    def test_addendum_reports_progress_and_the_next_step(self) -> None:
+        text = planner.plan_instructions(
+            "plans/p.md", "plans/p.state.md", done=2, total=6, next_step="Write solver.py"
+        )
+
+        self.assertIn("Progress: 2/6 done.", text)
+        self.assertIn('Next: "Write solver.py".', text)
+
+    def test_addendum_omits_progress_when_there_is_none(self) -> None:
+        text = planner.plan_instructions("plans/p.md", "plans/p.state.md")
+
+        self.assertNotIn("Progress:", text)
+
+    def test_addendum_requires_a_tick_in_the_same_turn(self) -> None:
+        text = planner.plan_instructions("plans/p.md", "plans/p.state.md")
+
+        self.assertIn("same turn you finish it", text)
+        self.assertIn("never batch ticks", text)
+        self.assertIn("checklist_status()", text)
+        # The old "tick everything before you answer" line is what licensed batching.
+        self.assertNotIn("Before your final answer", text)
+
+    def test_addendum_says_a_step_is_not_finished_until_ticked(self) -> None:
+        text = planner.plan_instructions("plans/p.md", "plans/p.state.md")
+
+        self.assertIn("A step is not finished until its item is ticked", text)
+
+
+class ReconcilePromptTests(unittest.TestCase):
+    def test_prompt_names_both_files_and_forbids_new_work(self) -> None:
+        text = planner.reconcile_prompt(
+            "plans/p.md", "plans/p.state.md", done=2, total=6
+        )
+
+        self.assertIn("plans/p.state.md", text)
+        self.assertIn("plans/p.md", text)
+        self.assertIn("do not run commands", text)
+        self.assertIn("checklist_status()", text)
+        self.assertIn("Progress before this check: 2/6", text)
+
+    def test_prompt_asks_for_one_batch_tick(self) -> None:
+        text = planner.reconcile_prompt("plans/p.md", "plans/p.state.md")
+
+        self.assertIn("tick_checklist_item(indexes=[", text)
+        self.assertIn("Progress before this check: 0/0", text)
 
 
 class PlannerPromptTests(unittest.TestCase):

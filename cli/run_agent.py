@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import posixpath
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
 from agents import reviewer as reviewer_agent  # noqa: E402
+from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.journal import Journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
@@ -36,9 +37,15 @@ from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa:
 from client.llm_client import LLMClient  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
 from core import run_log  # noqa: E402
-from core.config import Settings, planner_settings, reviewer_settings  # noqa: E402
+from core.config import (  # noqa: E402
+    Settings,
+    planner_settings,
+    reviewer_settings,
+    task_reviewer_settings,
+)
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
+from core.text import shorten  # noqa: E402
 from tools.execution import exec_tools  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
@@ -163,6 +170,44 @@ LOGGER = logging.getLogger(run_log.RUN_LOGGER)
 # --------------------------------------------------------------------- wiring
 
 
+class _Narration:
+    """The assistant's message for the current tool turn.
+
+    Two wiring points need it: the console observer that records it, and the exec
+    handler that shows it in the security review and the approval prompt, so a
+    command is never judged without the model's stated intent next to it.
+    """
+
+    __slots__ = ("text",)
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def read(self) -> str:
+        return self.text
+
+
+def _message_observer(
+    show_loop: bool, narration: _Narration | None = None
+) -> Callable[[str, Sequence[str]], None]:
+    """Report a tool turn's message: print it when the loop is visible, and record it.
+
+    Recording happens only when a holder is given (the executor's run, which shows it in
+    the exec approval prompt) and is unconditional even on a quiet console. A turn with
+    no message clears the previous one instead of leaving a stale sentence next to an
+    unrelated command.
+    """
+
+    def observe(text: str, _tool_names: Sequence[str]) -> None:
+        if narration is not None:
+            narration.text = text
+        if show_loop and text.strip():
+            print("\n".join(f"   {line}".rstrip() for line in text.splitlines()))
+            print()
+
+    return observe
+
+
 def build_toolset(
     settings: Settings,
     file_tools: FileTools,
@@ -170,7 +215,8 @@ def build_toolset(
     *,
     memory_store: MemoryStore | None = None,
     protected_paths: tuple[str, ...] = (),
-    plan_extra: bool = False,
+    state_target: str = "",
+    narration: Callable[[], str] | None = None,
     goal: str = "",
     with_exec: bool = True,
 ) -> ToolSet:
@@ -178,6 +224,8 @@ def build_toolset(
 
     One builder for the executor and the sub-agent: ``with_exec=False`` and
     ``memory_store=None`` leave out the tools those agents must never see.
+    ``state_target`` is this run's plan state file: when it is set, the checklist
+    tools are offered already bound to it, so they take no path to get wrong.
     """
     parts = [
         clock_tool(),
@@ -206,15 +254,16 @@ def build_toolset(
                     if settings.llm_agent_exec_mode == "review"
                     else None
                 ),
+                narration=narration,
             )
         )
     if memory_store is not None:
         runner = _investigator(settings, file_tools, evidence)
         parts.append(memory_tool(memory_store).merge(investigate_tool(runner, memory_store)))
-    if plan_extra:
-        # A plan is in play: offer the deterministic checklist tool instead of
-        # making the model compute edit_file line numbers by hand.
-        parts.append(checklist_tool(file_tools.sandbox))
+    if state_target:
+        # A plan is in play: offer the deterministic checklist tools, bound to this
+        # run's state file, instead of making the model compute edit_file line numbers.
+        parts.append(checklist_tool(file_tools.sandbox, state_target))
 
     toolset = ToolSet().merge(*parts)
     if protected_paths:
@@ -268,6 +317,8 @@ def build_agent(
     *,
     extra_instructions: str = "",
     protected_paths: tuple[str, ...] = (),
+    state_target: str = "",
+    narration: Callable[[], str] | None = None,
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
     task_root: str | Path | None = None,
@@ -277,7 +328,8 @@ def build_agent(
 
     ``extra_instructions`` is appended to the resolved instructions; the planning
     phase uses it to inject the plan workflow. ``protected_paths`` are files the
-    executor must never rewrite (the plan and its state file).
+    executor must never rewrite (the plan and its state file), and ``state_target``
+    is the state file the bound checklist tools operate on.
     """
     toolset: ToolSet | None = None
     if settings.llm_agent_tools:
@@ -293,7 +345,8 @@ def build_agent(
             evidence,
             memory_store=memory_store,
             protected_paths=protected_paths,
-            plan_extra=bool(extra_instructions),
+            state_target=state_target,
+            narration=narration,
             goal=goal,
         )
         policy = apply_overrides(
@@ -329,6 +382,7 @@ def build_session(
     verbose_loop: bool | None = None,
     extra_instructions: str = "",
     protected_paths: tuple[str, ...] = (),
+    state_target: str = "",
     context_notes: tuple[str, ...] = (),
     journal: Callable[[dict[str, Any]], None] | None = None,
     memory_store: MemoryStore | None = None,
@@ -338,18 +392,23 @@ def build_session(
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
+    narration = _Narration()
+
     return ChatSession(
         LLMClient(settings),
         build_agent(
             settings,
             extra_instructions=extra_instructions,
             protected_paths=protected_paths,
+            state_target=state_target,
+            narration=narration.read,
             context_notes=context_notes,
             memory_store=memory_store,
             task_root=task_root,
             goal=goal,
         ),
         on_loop=_print_loop if show_loop else None,
+        on_message=_message_observer(show_loop, narration),
         journal=journal,
         on_compaction=on_compaction,
     )
@@ -368,6 +427,7 @@ def build_planner_session(
         LLMClient(planner_settings(settings)),
         planner.build_planner(settings, plan_target=plan_target, task_root=task_root),
         on_loop=_print_loop if show_loop else None,
+        on_message=_message_observer(show_loop),
     )
 
 
@@ -389,18 +449,15 @@ def _loop_header(progress: LoopProgress) -> str:
 
 
 def _print_loop(progress: LoopProgress) -> None:
-    """Print one loop block: a metrics header, its message, then a blank line.
+    """Print one loop's metrics header and, for a silent tool turn, say so.
 
-    The final turn carries the answer, which :func:`_report` prints once the run
-    finishes; repeating it here would show the same text twice.
+    A non-empty message was printed earlier, before its handlers ran; the final answer
+    is printed once by :func:`_report`. The placeholder keeps a tool turn that carried no
+    text from looking like a message that went missing.
     """
     print(_loop_header(progress))
-    if progress.tool_names:
-        text = (progress.text or "").strip()
-        if text:
-            print("\n".join(f"   {line}".rstrip() for line in text.splitlines()))
-        else:
-            print("   (no message — the model only called a tool)")
+    if progress.tool_names and not (progress.text or "").strip():
+        print("   (no message — the model only called a tool)")
     print()
 
 
@@ -447,6 +504,41 @@ def _result_fields(run: RunResult) -> dict[str, Any]:
     if run.error:
         fields["error"] = run.error
     return fields
+
+
+def _run_evidence(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    per_message: int = 400,
+    total: int = 12_000,
+) -> str:
+    """A capped, readable transcript summary for the task reviewer.
+
+    The reviewer needs to know *what ran*, not to re-read every payload: system
+    instructions are skipped (it has its own), each message is clipped, and when the
+    whole transcript is over budget the oldest part is dropped so the actions nearest
+    the end — the ones that finished the work — survive.
+    """
+    lines: list[str] = []
+    for message in messages:
+        role = str(message.get("role", ""))
+        if role == "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            lines.append(f"[{role}] {shorten(content, per_message)}")
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            arguments = function.get("arguments")
+            lines.append(
+                f"[tool_call {function.get('name', '?')}] "
+                f"{shorten('' if arguments is None else arguments, per_message)}"
+            )
+    text = "\n".join(lines)
+    if len(text) <= total:
+        return text
+    kept = text[-(total - 40) :]
+    return f"(earlier transcript omitted)\n…{kept}"
 
 
 def _run_fields(
@@ -619,6 +711,204 @@ def _report_plan_status(
     LOGGER.info("%s", line)
 
 
+def _reconcile(
+    session: ChatSession,
+    settings: Settings,
+    plan: planner.Plan,
+    *,
+    task_root: str | Path | None,
+    fields: dict[str, Any],
+) -> RunResult | None:
+    """One closing turn that ticks what the transcript proves and reports the outcome.
+
+    It runs on the executor's session, so the model can compare its own transcript with
+    the checklist. The prompt forbids new work, and a failed reconciliation is only
+    logged: it must never fail an otherwise completed run or change the exit code.
+    """
+    sandbox = _plan_sandbox(settings, task_root)
+    done, total, _ = planner.plan_progress(sandbox, plan.state)
+    if not total or done >= total:
+        return None
+
+    prompt = planner.reconcile_prompt(plan.path, plan.state, done=done, total=total)
+    run = _turn(session, prompt, label="reconcile", fields=fields)
+    _report(run)
+    after, total_after = checklist_status(sandbox, plan.state)
+    LOGGER.info(
+        "plan reconcile before=%d/%d after=%d/%d status=%s",
+        done,
+        total,
+        after,
+        total_after,
+        run.status.value,
+    )
+    if run.status is not RunStatus.COMPLETED:
+        LOGGER.warning(
+            "plan reconciliation ended status=%s; reporting the state as it stands",
+            run.status.value,
+        )
+    return run
+
+
+def _review_turn(
+    session: ChatSession,
+    prompt: str,
+    *,
+    label: str,
+    fields: dict[str, Any],
+    banner: str,
+) -> RunResult:
+    """Run one reviewer pass, logging a short banner rather than the whole evidence block."""
+    bracket = run_log.start_run(LOGGER, label=label, prompt=banner, fields=fields)
+    run = session.send(prompt)
+    run_log.finish_run(LOGGER, bracket, status=run.status.value, fields=_result_fields(run))
+    return run
+
+
+def _task_review_fields(settings: Settings) -> dict[str, Any]:
+    """Task-review banner fields: the reviewer's model plus its own budgets."""
+    config = task_reviewer_settings(settings)
+    return {
+        "model": config.model_name,
+        "api_base": config.api_base or config.llm_host,
+        "tools": True,
+        "max_agent_loop": settings.llm_agent_task_reviewer_max_loop,
+        "max_tool_calls_per_loop": settings.llm_agent_task_reviewer_max_calls,
+    }
+
+
+def _task_review(
+    session: ChatSession,
+    settings: Settings,
+    plan: planner.Plan,
+    *,
+    task_root: str | Path | None,
+    fields: dict[str, Any],
+    memory_store: MemoryStore | None = None,
+) -> list[tuple[str, RunResult]]:
+    """Verify the finished plan with the task reviewer, optionally fixing and re-verifying.
+
+    The reviewer is a plain, read-only agent: it checks every checklist item against the
+    evidence — unticking unproven ticks — and answers in plain prose. ``review`` mode
+    audits once and reports; an incomplete state is left as-is by design. ``fix`` mode
+    feeds that prose back to the executor and re-verifies, up to
+    ``llm_agent_task_reviewer_max_rounds``. A non-completed review or aborted fix turn
+    falls back to the deterministic reconciliation, so ticks are never lost.
+    """
+    sandbox = _plan_sandbox(settings, task_root)
+    _done, total, _ = planner.plan_progress(sandbox, plan.state)
+    if not total:
+        return []
+
+    file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
+    extras: list[ToolSet] = []
+    if memory_store is not None:
+        evidence = EvidenceSink(
+            file_tools.task_sandbox or file_tools.sandbox,
+            settings.llm_agent_evidence_dir,
+            logical_prefix=".task/" if file_tools.task_sandbox else "",
+        )
+        runner = _investigator(settings, file_tools, evidence)
+        extras.append(investigate_tool(runner, memory_store))
+    try:
+        agent = task_reviewer_agent.build_task_reviewer(
+            settings,
+            plan_target=plan.path,
+            state_target=plan.state,
+            task_root=task_root,
+            extra_toolsets=tuple(extras),
+        )
+    except Exception as exc:  # noqa: BLE001 - a broken reviewer must not fail the run
+        LOGGER.warning("task reviewer could not be built (%s); using reconciliation", exc)
+        reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
+        return [("reconcile", reconciled)] if reconciled is not None else []
+
+    client = LLMClient(
+        task_reviewer_settings(settings),
+        logger=logging.getLogger("agent.task_reviewer"),
+    )
+    show_loop = settings.llm_agent_verbose_loop
+    fix_mode = settings.llm_agent_task_reviewer_mode == "fix"
+    rounds_left = settings.llm_agent_task_reviewer_max_rounds if fix_mode else 0
+    phases: list[tuple[str, RunResult]] = []
+    needs_reconcile = False
+
+    def review(label: str) -> tuple[bool, RunResult]:
+        current, current_total, _ = planner.plan_progress(sandbox, plan.state)
+        prompt = task_reviewer_agent.task_review_prompt(
+            plan.path,
+            plan.state,
+            done=current,
+            total=current_total or total,
+            evidence=_run_evidence(session.history),
+        )
+        reviewer = ChatSession(
+            client,
+            agent,
+            on_loop=_print_loop if show_loop else None,
+            on_message=_message_observer(show_loop),
+        )
+        run = _review_turn(
+            reviewer,
+            prompt,
+            label=label,
+            fields=_task_review_fields(settings),
+            banner=f"task review: {current}/{current_total or total} steps ticked",
+        )
+        _report(run)
+        phases.append((label, run))
+        after, total_after = checklist_status(sandbox, plan.state)
+        complete = bool(total_after) and after >= total_after
+        LOGGER.info(
+            "task review %s complete=%s after=%d/%d status=%s",
+            label,
+            complete,
+            after,
+            total_after,
+            run.status.value,
+        )
+        return complete, run
+
+    complete, review_run = review("review")
+    round_number = 0
+    while (
+        review_run.status is RunStatus.COMPLETED
+        and fix_mode
+        and not complete
+        and round_number < rounds_left
+    ):
+        round_number += 1
+        fix_run = _turn(
+            session,
+            task_reviewer_agent.feedback_prompt(
+                review_run.text or "", round_number=round_number
+            ),
+            label=f"fix-{round_number}",
+            fields=fields,
+        )
+        _report(fix_run)
+        phases.append((f"fix-{round_number}", fix_run))
+        if fix_run.status is not RunStatus.COMPLETED:
+            LOGGER.warning(
+                "task review fix round %d ended status=%s; reporting the state as it stands",
+                round_number,
+                fix_run.status.value,
+            )
+            needs_reconcile = True
+            break
+        complete, review_run = review(f"review-{round_number + 1}")
+
+    if review_run.status is not RunStatus.COMPLETED or needs_reconcile:
+        # The audit failed (or a fix turn aborted): recover whatever ticks are provable.
+        reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
+        if reconciled is not None:
+            phases.append(("reconcile", reconciled))
+
+    after, total_after = checklist_status(sandbox, plan.state)
+    LOGGER.info("plan task review done=%d/%d", after, total_after)
+    return phases
+
+
 def _report_total(phases: list[tuple[str, RunResult]]) -> None:
     """One line for the whole multi-phase run; each phase already reported its own."""
     elapsed = 0.0
@@ -753,32 +1043,54 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
 
     protected: tuple[str, ...] = ()
     extra = ""
+    state_target = ""
     if plan is not None:
         sandbox = _plan_sandbox(workspace_settings, layout.storage)
         plan.state = planner.prepare_state(sandbox, plan)
         print(f"plan state {plan.state}")
-        extra = planner.plan_instructions(plan.path, plan.state)
+        done, total, next_step = planner.plan_progress(sandbox, plan.state)
+        # The addendum starts from the progress the state file actually records, so a
+        # resumed run does not pretend the plan is untouched.
+        extra = planner.plan_instructions(
+            plan.path, plan.state, done=done, total=total, next_step=next_step
+        )
+        state_target = plan.state
         # The plan may be revised; only the append-only state record is protected.
         protected = (plan.state,)
         notes.extend([f"Authoritative plan: {plan.path}", f"Live progress: {plan.state}"])
 
-    run = _turn(
-        build_session(
-            workspace_settings,
-            extra_instructions=extra,
-            protected_paths=protected,
-            context_notes=tuple(notes),
-            journal=journal,
-            memory_store=memory_store,
-            on_compaction=compaction,
-            task_root=layout.storage,
-            goal=goal,
-        ),
-        goal,
-        label="goal",
-        fields=fields,
+    session = build_session(
+        workspace_settings,
+        extra_instructions=extra,
+        protected_paths=protected,
+        state_target=state_target,
+        context_notes=tuple(notes),
+        journal=journal,
+        memory_store=memory_store,
+        on_compaction=compaction,
+        task_root=layout.storage,
+        goal=goal,
     )
+    run = _turn(session, goal, label="goal", fields=fields)
     _report(run)
+
+    plan_phases: list[tuple[str, RunResult]] = []
+    if plan is not None and run.status is RunStatus.COMPLETED:
+        if workspace_settings.llm_agent_task_reviewer_mode == "off":
+            reconciled = _reconcile(
+                session, workspace_settings, plan, task_root=layout.storage, fields=fields
+            )
+            if reconciled is not None:
+                plan_phases.append(("reconcile", reconciled))
+        else:
+            plan_phases = _task_review(
+                session,
+                workspace_settings,
+                plan,
+                task_root=layout.storage,
+                fields=fields,
+                memory_store=memory_store,
+            )
 
     if plan is not None:
         _report_plan_status(workspace_settings, plan, task_root=layout.storage)
@@ -787,6 +1099,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
     if plan_run is not None:
         phases.append(("plan", plan_run))
     phases.append(("goal", run))
+    phases.extend(plan_phases)
     if len(phases) > 1:
         _report_total(phases)
 

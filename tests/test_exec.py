@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -15,7 +17,7 @@ from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core.config import Settings
 from tools.execution import EXEC_TOOL, exec_command, exec_tools
-from tools.execution import executor
+from tools.execution import authorization, executor
 from tools.files.paths import PathSandbox
 
 
@@ -43,6 +45,7 @@ class ExecHandlerTests(unittest.TestCase):
         default_timeout: int = 10,
         approval_timeout: int = 300,
         max_output_chars: int = 1000,
+        narration: str = "",
     ) -> dict[str, Any]:
         return exec_command(
             command,
@@ -56,6 +59,7 @@ class ExecHandlerTests(unittest.TestCase):
             _max_output_chars=max_output_chars,
             _reviewer=reviewer,
             _prompt=prompt,
+            _narration=lambda: narration,
         )
 
     # --- manual mode ---------------------------------------------------
@@ -99,6 +103,65 @@ class ExecHandlerTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "approval_unavailable")
+
+    # --- narration ------------------------------------------------------
+
+    def test_the_request_carries_the_agents_message(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            seen.append(dict(request))
+            return "denied"
+
+        self._call(prompt=prompt, narration="Running the solver now.")
+
+        self.assertEqual(seen[0]["narration"], "Running the solver now.")
+
+    def test_a_blank_message_adds_no_narration_field(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            seen.append(dict(request))
+            return "denied"
+
+        self._call(prompt=prompt, narration="   ")
+
+        self.assertNotIn("narration", seen[0])
+
+    def test_the_reviewer_sees_the_agents_message(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def reviewer(request: dict[str, Any]) -> dict[str, Any]:
+            seen.append(dict(request))
+            return {"risk": "RISKY", "justification": "not allowed"}
+
+        result = self._call(mode="review", reviewer=reviewer, narration="Let me clean up.")
+
+        self.assertEqual(seen[0]["narration"], "Let me clean up.")
+        self.assertEqual(result["status"], "rejected")
+
+    def test_the_approval_box_shows_the_agents_message(self) -> None:
+        out = io.StringIO()
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        stdin.readline.return_value = "y\n"
+        with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
+            authorization.select, "select", return_value=([stdin], [], [])
+        ), redirect_stdout(out):
+            outcome = authorization.prompt_approval(
+                {
+                    "command": "python3 solver.py",
+                    "cwd": ".",
+                    "purpose": "produce the schedule",
+                    "narration": "The solver is written; let me run it.",
+                },
+                5,
+            )
+
+        self.assertEqual(outcome, "approved")
+        self.assertIn(
+            'The agent says: "The solver is written; let me run it."', out.getvalue()
+        )
 
     # --- review mode ---------------------------------------------------
 

@@ -23,6 +23,7 @@ from tools.execution import EXEC_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 from tools.files.paths import PathSandbox
+from tools.spec import ToolSet
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -103,27 +104,41 @@ class BuildAgentTests(unittest.TestCase):
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
 
+    def test_the_exec_tool_receives_the_narration_reader(self) -> None:
+        def read() -> str:
+            return "hello"
+
+        with mock.patch.object(run_agent, "exec_tools", return_value=ToolSet()) as exec_tools:
+            build_agent(_settings(llm_agent_dir=self.agent_dir), narration=read)
+
+        self.assertIs(exec_tools.call_args.kwargs["narration"], read)
+
     def test_checklist_tool_is_only_offered_when_a_plan_is_present(self) -> None:
         plain = build_agent(_settings(llm_agent_dir=self.agent_dir))
         planned = build_agent(
             _settings(llm_agent_dir=self.agent_dir),
-            extra_instructions="## Plan\ndo it",
+            state_target="plans/p.state.md",
         )
 
         self.assertNotIn("tick_checklist_item", plain.handlers or {})
+        self.assertNotIn("checklist_status", plain.handlers or {})
         self.assertIn("tick_checklist_item", planned.handlers or {})
+        self.assertIn("checklist_status", planned.handlers or {})
         plain_names = [tool["function"]["name"] for tool in plain.tools or []]
         planned_names = [tool["function"]["name"] for tool in planned.tools or []]
         self.assertNotIn("tick_checklist_item", plain_names)
         self.assertIn("tick_checklist_item", planned_names)
+        self.assertIn("checklist_status", planned_names)
         # Every declared schema still has a handler, or complete() would refuse the turn.
         self.assertEqual(set(planned.handlers or {}), set(planned_names))
         self.assertEqual(CHECKLIST_TOOL["function"]["name"], "tick_checklist_item")
+        # The bound tool needs no path: the state file is fixed by the wiring.
+        self.assertNotIn("path", CHECKLIST_TOOL["function"]["parameters"]["properties"])
 
     def test_plan_records_cannot_be_rewritten(self) -> None:
         agent = build_agent(
             _settings(llm_agent_dir=self.agent_dir),
-            extra_instructions="## Plan\ndo it",
+            state_target="plans/p.state.md",
             protected_paths=("plans/p.md", "plans/p.state.md"),
         )
         handlers = agent.handlers or {}
@@ -410,6 +425,12 @@ class BuildSessionTests(unittest.TestCase):
         session = build_session(_settings(llm_agent_dir=self.agent_dir))
         self.assertIsNone(session.on_loop)
 
+    def test_tool_messages_are_always_observed(self) -> None:
+        session = build_session(_settings(llm_agent_dir=self.agent_dir))
+
+        # A quiet console still feeds the exec approval prompt the model's own words.
+        self.assertIsNotNone(session.on_message)
+
     def test_explicit_override_wins_over_settings(self) -> None:
         session = build_session(
             _settings(llm_agent_dir=self.agent_dir, llm_agent_verbose_loop=True),
@@ -540,7 +561,7 @@ class LoopPrinterTests(unittest.TestCase):
         values.update(overrides)
         return LoopProgress(**values)
 
-    def test_header_shows_loop_metrics_and_the_message_below(self) -> None:
+    def test_header_shows_loop_metrics_without_repeating_the_message(self) -> None:
         out = io.StringIO()
         with redirect_stdout(out):
             run_agent._print_loop(self._progress())
@@ -551,27 +572,48 @@ class LoopPrinterTests(unittest.TestCase):
             "── loop 3/200 ── 1.8s (total 5.4s) ── 908 tokens (812 in / 96 out) "
             "── tools: write_file",
         )
-        self.assertEqual(lines[1], "   Creating the report now.")
-        # A blank line separates one loop block from the next.
-        self.assertEqual(lines[2], "")
+        # The message is printed earlier, before its tools run.
+        self.assertNotIn("Creating the report now.", out.getvalue())
+        self.assertEqual(lines[1], "")
 
-    def test_message_is_indented_and_multi_line(self) -> None:
-        out = io.StringIO()
-        with redirect_stdout(out):
-            run_agent._print_loop(self._progress(text="first\nsecond"))
-
-        self.assertEqual(
-            out.getvalue().splitlines()[1:3],
-            ["   first", "   second"],
-        )
-
-    def test_empty_message_on_a_tool_turn_is_explained(self) -> None:
+    def test_a_silent_tool_turn_says_so(self) -> None:
         out = io.StringIO()
         with redirect_stdout(out):
             run_agent._print_loop(self._progress(text=None))
 
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[1], "   (no message — the model only called a tool)")
+
+    def test_the_observer_prints_the_message_indented(self) -> None:
+        narration = run_agent._Narration()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._message_observer(True, narration)("first\nsecond", ["write_file"])
+
+        self.assertEqual(out.getvalue().splitlines(), ["   first", "   second", ""])
+        self.assertEqual(narration.read(), "first\nsecond")
+
+    def test_the_observer_records_the_message_on_a_quiet_console(self) -> None:
+        narration = run_agent._Narration()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._message_observer(False, narration)("Running the solver.", ["exec_command"])
+
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(narration.read(), "Running the solver.")
+
+    def test_an_empty_message_clears_the_previous_one(self) -> None:
+        narration = run_agent._Narration()
+        observer = run_agent._message_observer(True, narration)
+        with redirect_stdout(io.StringIO()):
+            observer("first", ["read_file"])
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            observer("", ["exec_command"])
+
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(narration.read(), "")
 
     def test_final_turn_does_not_repeat_the_answer(self) -> None:
         out = io.StringIO()
@@ -793,6 +835,12 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertIn(".task/plans/plan-x.md", extra)
         self.assertIn(".task/plans/plan-x.state.md", extra)
         self.assertIn("tick_checklist_item", extra)
+        # Seeding happens before the executor starts, so the addendum carries real progress.
+        self.assertIn("Progress: 0/1 done.", extra)
+        self.assertEqual(
+            build.call_args.kwargs["state_target"],
+            ".task/plans/plan-x.state.md",
+        )
         # The state file is the append-only record; the plan itself may be revised.
         self.assertEqual(
             build.call_args.kwargs["protected_paths"],
@@ -801,9 +849,41 @@ class PlanModeDispatchTests(unittest.TestCase):
         state_files = list(self.agent_dir.glob("tasks/*/storage/plans/plan-x.state.md"))
         self.assertEqual(len(state_files), 1)
         self.assertIn("plan state .task/plans/plan-x.state.md", out.getvalue())
+        # The seeded item is still open, so a reconciliation turn follows the goal turn.
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal", "reconcile"])
+        # Three phases ran, so the combined wall clock is reported once.
+        self.assertIn(
+            "total elapsed=2.5s (plan=500ms goal=1.0s reconcile=1.0s)", out.getvalue()
+        )
+
+    def test_auto_mode_reconciles_the_open_plan_after_the_goal(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                redirect_stdout(io.StringIO()):
+            run_agent._run_goal(self._settings("auto"), {})
+
+        reconcile = self.turns[-1]
+        self.assertEqual(reconcile["label"], "reconcile")
+        self.assertIn("checklist_status()", reconcile["text"])
+        self.assertIn("tick_checklist_item(indexes=[", reconcile["text"])
+
+    def test_a_failed_goal_turn_is_not_reconciled(self) -> None:
+        def failing_turn(
+            session: Any, text: str, *, label: str, fields: dict[str, Any]
+        ) -> RunResult:
+            self.turns.append({"session": session, "text": text, "label": label})
+            status = RunStatus.FAILED if label == "goal" else RunStatus.COMPLETED
+            return RunResult(status=status, text="stopped", elapsed_ms=1.0)
+
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=failing_turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("auto"), {})
+
+        self.assertEqual(code, 1)
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
-        # Two phases ran, so the combined wall clock is reported once.
-        self.assertIn("total elapsed=1.5s (plan=500ms goal=1.0s)", out.getvalue())
 
     def test_auto_mode_continues_without_a_plan_when_planning_fails(self) -> None:
         failed = (RunResult(status=RunStatus.FAILED, elapsed_ms=100.0), None)
@@ -828,8 +908,8 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         plan_phase.assert_not_called()
         self.assertIn("## Plan", build.call_args.kwargs["extra_instructions"])
-        # A single phase, so no combined line is printed.
-        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+        # The loaded plan's state is open, so the goal turn is followed by a reconcile turn.
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal", "reconcile"])
 
     def test_existing_mode_fails_when_no_plan_file_is_found(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
@@ -841,6 +921,270 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 2)
         build.assert_not_called()
         self.assertEqual(self.turns, [])
+
+    def test_review_mode_replaces_the_reconcile_turn(self) -> None:
+        review_run = RunResult(status=RunStatus.COMPLETED, text="reviewed", elapsed_ms=200.0)
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                mock.patch.object(
+                    run_agent, "_task_review", return_value=[("review", review_run)]
+                ) as review, \
+                mock.patch.object(run_agent, "_reconcile") as reconcile, \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(
+                self._settings("auto", llm_agent_task_reviewer_mode="review"), {}
+            )
+
+        self.assertEqual(code, 0)
+        review.assert_called_once()
+        reconcile.assert_not_called()
+        self.assertIn("review=200ms", out.getvalue())
+
+    def test_fix_mode_reports_the_review_phases(self) -> None:
+        review_run = RunResult(status=RunStatus.COMPLETED, text="reviewed", elapsed_ms=200.0)
+        fix_run = RunResult(status=RunStatus.COMPLETED, text="fixed", elapsed_ms=300.0)
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                mock.patch.object(
+                    run_agent,
+                    "_task_review",
+                    return_value=[("review", review_run), ("fix-1", fix_run)],
+                ), \
+                mock.patch.object(run_agent, "_reconcile") as reconcile, \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(
+                self._settings("auto", llm_agent_task_reviewer_mode="fix"), {}
+            )
+
+        self.assertEqual(code, 0)
+        reconcile.assert_not_called()
+        self.assertIn("review=200ms fix-1=300ms", out.getvalue())
+
+
+class TaskReviewDispatchTests(unittest.TestCase):
+    """``_task_review`` verifies, fixes and reports; a failed audit never loses ticks."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.agent_dir.mkdir(parents=True)
+
+    def _plan(self, state_text: str = "- [ ] one\n- [ ] two\n") -> planner.Plan:
+        state = self.agent_dir / "plans" / "p.state.md"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(state_text, encoding="utf-8")
+        return planner.Plan(path="plans/p.md", text="", state="plans/p.state.md")
+
+    def _settings(self, mode: str, **overrides: Any) -> Settings:
+        return _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_task_reviewer_mode=mode,
+            **overrides,
+        )
+
+    def _run(
+        self,
+        passes: list[tuple[str, RunStatus, str | None]],
+        *,
+        mode: str = "review",
+        state_text: str = "- [ ] one\n- [ ] two\n",
+        turn_status: RunStatus = RunStatus.COMPLETED,
+        memory_store: Any = None,
+        **overrides: Any,
+    ) -> tuple[list[tuple[str, RunResult]], list[dict[str, Any]], list[dict[str, Any]], mock.Mock, str]:
+        plan = self._plan(state_text)
+        session = mock.Mock()
+        session.history = []
+        pending = list(passes)
+        reviews: list[dict[str, Any]] = []
+        fixes: list[dict[str, Any]] = []
+
+        def fake_review(
+            reviewer: Any,
+            prompt: str,
+            *,
+            label: str,
+            fields: dict[str, Any],
+            banner: str,
+        ) -> RunResult:
+            reviews.append({"label": label, "prompt": prompt, "banner": banner})
+            text, status, new_state = pending.pop(0)
+            if new_state is not None:
+                (self.agent_dir / "plans" / "p.state.md").write_text(new_state, encoding="utf-8")
+            return RunResult(status=status, text=text, elapsed_ms=1.0)
+
+        def fake_turn(
+            session_: Any, text: str, *, label: str, fields: dict[str, Any]
+        ) -> RunResult:
+            fixes.append({"label": label, "text": text})
+            return RunResult(status=turn_status, text=f"{label} answer", elapsed_ms=1.0)
+
+        reconciled = RunResult(status=RunStatus.COMPLETED, text="reconciled", elapsed_ms=1.0)
+        with mock.patch.object(run_agent, "_review_turn", side_effect=fake_review), \
+                mock.patch.object(run_agent, "_turn", side_effect=fake_turn), \
+                mock.patch.object(run_agent, "_reconcile", return_value=reconciled) as reconcile, \
+                redirect_stdout(io.StringIO()) as out:
+            phases = run_agent._task_review(
+                session,
+                self._settings(mode, **overrides),
+                plan,
+                task_root=None,
+                fields={},
+                memory_store=memory_store,
+            )
+        return phases, reviews, fixes, reconcile, out.getvalue()
+
+    def test_review_mode_verifies_even_a_complete_state(self) -> None:
+        phases, reviews, fixes, reconcile, _ = self._run(
+            [("all verified", RunStatus.COMPLETED, None)],
+            state_text="- [x] one\n- [x] two\n",
+        )
+
+        self.assertEqual([entry["label"] for entry in reviews], ["review"])
+        self.assertEqual(fixes, [])
+        self.assertEqual([label for label, _ in phases], ["review"])
+        reconcile.assert_not_called()
+
+    def test_review_mode_leaves_an_incomplete_audit_as_is(self) -> None:
+        phases, _, fixes, reconcile, _ = self._run(
+            [("step 2 missing", RunStatus.COMPLETED, "- [ ] one\n- [ ] two\n")]
+        )
+
+        self.assertEqual(fixes, [])
+        self.assertEqual([label for label, _ in phases], ["review"])
+        reconcile.assert_not_called()
+
+    def test_fix_mode_feeds_the_reviewer_text_back(self) -> None:
+        phases, reviews, fixes, reconcile, _ = self._run(
+            [
+                ("step 2 is missing", RunStatus.COMPLETED, "- [ ] one\n- [ ] two\n"),
+                ("fixed", RunStatus.COMPLETED, "- [x] one\n- [x] two\n"),
+            ],
+            mode="fix",
+        )
+
+        self.assertEqual([entry["label"] for entry in reviews], ["review", "review-2"])
+        self.assertEqual([entry["label"] for entry in fixes], ["fix-1"])
+        self.assertIn("step 2 is missing", fixes[0]["text"])
+        self.assertEqual([label for label, _ in phases], ["review", "fix-1", "review-2"])
+        reconcile.assert_not_called()
+
+    def test_fix_mode_stops_at_the_round_cap(self) -> None:
+        phases, reviews, fixes, reconcile, _ = self._run(
+            [
+                ("missing", RunStatus.COMPLETED, "- [ ] one\n- [ ] two\n"),
+                ("still missing", RunStatus.COMPLETED, "- [ ] one\n- [ ] two\n"),
+            ],
+            mode="fix",
+            llm_agent_task_reviewer_max_rounds=1,
+        )
+
+        self.assertEqual([entry["label"] for entry in fixes], ["fix-1"])
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual([label for label, _ in phases], ["review", "fix-1", "review-2"])
+        reconcile.assert_not_called()
+
+    def test_a_failed_review_falls_back_to_reconcile(self) -> None:
+        phases, _, _, reconcile, _ = self._run([("boom", RunStatus.FAILED, None)])
+
+        reconcile.assert_called_once()
+        self.assertEqual([label for label, _ in phases], ["review", "reconcile"])
+
+    def test_an_aborted_fix_turn_falls_back_to_reconcile(self) -> None:
+        phases, _, fixes, reconcile, _ = self._run(
+            [("missing", RunStatus.COMPLETED, "- [ ] one\n- [ ] two\n")],
+            mode="fix",
+            turn_status=RunStatus.ABORTED,
+        )
+
+        self.assertEqual([entry["label"] for entry in fixes], ["fix-1"])
+        reconcile.assert_called_once()
+        self.assertEqual([label for label, _ in phases], ["review", "fix-1", "reconcile"])
+
+    def test_zero_steps_needs_no_review(self) -> None:
+        phases, reviews, _, reconcile, _ = self._run([], state_text="")
+
+        self.assertEqual(phases, [])
+        self.assertEqual(reviews, [])
+        reconcile.assert_not_called()
+
+    def test_investigate_is_offered_when_a_memory_store_is_given(self) -> None:
+        store = MemoryStore(PathSandbox(self.agent_dir), "memory")
+        plan = self._plan()
+        session = mock.Mock()
+        session.history = []
+        with mock.patch.object(
+            run_agent.task_reviewer_agent, "build_task_reviewer", return_value=mock.Mock()
+        ) as build, mock.patch.object(
+            run_agent,
+            "_review_turn",
+            return_value=RunResult(status=RunStatus.COMPLETED, text="ok", elapsed_ms=1.0),
+        ), mock.patch.object(
+            run_agent, "_reconcile", return_value=None
+        ), redirect_stdout(io.StringIO()):
+            run_agent._task_review(
+                session,
+                self._settings("review"),
+                plan,
+                task_root=None,
+                fields={},
+                memory_store=store,
+            )
+
+        extra = build.call_args.kwargs["extra_toolsets"]
+        names = {name for toolset in extra for name in toolset.names}
+        self.assertIn("investigate", names)
+
+
+
+class ReconcileTests(unittest.TestCase):
+    """The closing turn runs only while the state file still has open steps."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.agent_dir.mkdir(parents=True)
+
+    def _plan(self, state_text: str | None) -> planner.Plan:
+        if state_text is not None:
+            state = self.agent_dir / "plans" / "p.state.md"
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text(state_text, encoding="utf-8")
+        return planner.Plan(path="plans/p.md", text="", state="plans/p.state.md")
+
+    def test_a_complete_plan_needs_no_reconciliation(self) -> None:
+        plan = self._plan("- [x] one\n- [x] two\n")
+
+        with mock.patch.object(run_agent, "_turn") as turn:
+            result = run_agent._reconcile(
+                mock.Mock(),
+                _settings(llm_agent_dir=self.agent_dir),
+                plan,
+                task_root=None,
+                fields={},
+            )
+
+        self.assertIsNone(result)
+        turn.assert_not_called()
+
+    def test_a_missing_state_file_needs_no_reconciliation(self) -> None:
+        plan = self._plan(None)
+
+        with mock.patch.object(run_agent, "_turn") as turn:
+            result = run_agent._reconcile(
+                mock.Mock(),
+                _settings(llm_agent_dir=self.agent_dir),
+                plan,
+                task_root=None,
+                fields={},
+            )
+
+        self.assertIsNone(result)
+        turn.assert_not_called()
 
 
 class TaskFlagTests(unittest.TestCase):

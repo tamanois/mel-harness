@@ -8,6 +8,7 @@ the authorization policy; the security reviewer is an Agent and lives in
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 
 from tools.execution.authorization import Decision, Prompter, Reviewer, authorize, prompt_approval
@@ -35,11 +36,14 @@ def exec_tools(
     max_output_chars: int,
     reviewer: Reviewer | None = None,
     prompt: Prompter | None = None,
+    narration: Callable[[], str] | None = None,
 ) -> ToolSet:
     """The exec tool for this policy.
 
     ``disabled`` returns an empty set, so an opted-out tool never reaches the
     model (mirroring the blank-endpoint rule in :func:`tools.web.web_tools`).
+    ``narration`` is a getter for the assistant's current message, shown in the
+    approval prompt so the user sees the model's own words next to the command.
     """
     if mode == "disabled":
         return ToolSet()
@@ -53,5 +57,6 @@ def exec_tools(
         _max_output_chars=max_output_chars,
         _reviewer=reviewer,
         _prompt=prompt,
+        _narration=narration,
     )
     return ToolSet.of(ToolSpec.from_schema(EXEC_TOOL, handler))
