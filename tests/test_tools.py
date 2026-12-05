@@ -145,38 +145,49 @@ class WebToolsetTests(unittest.TestCase):
     """A blank endpoint removes its tool instead of offering one that cannot work."""
 
     def test_both_endpoints_declare_both_tools(self) -> None:
-        tools, handlers = web_tools.web_toolset(_SEARCH_URL, _FETCH_URL, timeout=7)
+        toolset = web_tools.web_tools(_SEARCH_URL, _FETCH_URL, timeout=7)
 
-        self.assertEqual([tool["function"]["name"] for tool in tools], ["web_search", "web_fetch"])
-        self.assertEqual(set(handlers), {"web_search", "web_fetch"})
+        self.assertEqual(list(toolset.names), ["web_search", "web_fetch"])
+        self.assertEqual(set(toolset.handlers), {"web_search", "web_fetch"})
 
     def test_a_blank_endpoint_removes_only_that_tool(self) -> None:
-        tools, handlers = web_tools.web_toolset("", _FETCH_URL)
+        toolset = web_tools.web_tools("", _FETCH_URL)
 
-        self.assertEqual([tool["function"]["name"] for tool in tools], ["web_fetch"])
-        self.assertEqual(set(handlers), {"web_fetch"})
+        self.assertEqual(list(toolset.names), ["web_fetch"])
 
     def test_no_endpoints_declare_nothing(self) -> None:
-        self.assertEqual(web_tools.web_toolset("", ""), ([], {}))
+        toolset = web_tools.web_tools("", "")
+
+        self.assertFalse(toolset)
+        self.assertEqual(toolset.schemas, [])
+        self.assertEqual(toolset.handlers, {})
 
     def test_handlers_carry_the_endpoint_and_timeout(self) -> None:
         response = _Response(_SEARXNG_PAYLOAD)
-        _, handlers = web_tools.web_toolset(_SEARCH_URL, _FETCH_URL, timeout=4)
+        toolset = web_tools.web_tools(_SEARCH_URL, _FETCH_URL, timeout=4)
 
         with mock.patch.object(web_tools.requests, "get", return_value=response) as get:
-            handlers["web_search"]("x", num_results=1)
+            toolset.handlers["web_search"]("x", num_results=1)
 
         self.assertEqual(get.call_args.args[0], _SEARCH_URL)
         self.assertEqual(get.call_args.kwargs["timeout"], 4)
 
     def test_fetch_handler_keeps_the_bound_sink(self) -> None:
         response = _Response({"content": "body"})
-        _, handlers = web_tools.web_toolset(_SEARCH_URL, _FETCH_URL, sink=lambda kind, text: "e1")
+        toolset = web_tools.web_tools(_SEARCH_URL, _FETCH_URL, sink=lambda kind, text: "e1")
 
         with mock.patch.object(web_tools.requests, "get", return_value=response):
-            result = handlers["web_fetch"]("https://example.com")
+            result = toolset.handlers["web_fetch"]("https://example.com")
 
         self.assertEqual(result["evidence_id"], "e1")
+
+
+class ClockToolTests(unittest.TestCase):
+    def test_clock_tool_needs_no_endpoint(self) -> None:
+        toolset = web_tools.clock_tool()
+
+        self.assertEqual(list(toolset.names), ["get_time"])
+        self.assertIn("T", toolset.handlers["get_time"]()["time"])
 
 
 class GetTimeTests(unittest.TestCase):

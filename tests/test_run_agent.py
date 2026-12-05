@@ -13,14 +13,16 @@ from unittest import mock
 
 from agents import RunResult, RunStatus, planner
 from agents.evidence import EvidenceSink
+from agents.memory import MemoryStore
 from cli import run_agent
-from cli.run_agent import DEFAULT_INSTRUCTIONS, TOOLS, build_agent, build_session
+from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
 from client.tool_loop import LoopProgress
 from core.config import Settings
 from tools import web as web_tools
 from tools.execution import EXEC_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
+from tools.files.paths import PathSandbox
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -42,13 +44,19 @@ class BuildAgentTests(unittest.TestCase):
                 llm_agent_dir=self.agent_dir,
                 web_search_url="http://searx.test/search",
                 web_fetch_url="http://crawler.test/fetch",
-            ),
-            TOOLS,
+            )
         )
         self.assertIsNotNone(agent.tools)
         names = [tool["function"]["name"] for tool in agent.tools]
         expected = [
-            tool["function"]["name"] for tool in [*TOOLS, *TOOL_SCHEMAS, EXEC_TOOL]
+            tool["function"]["name"]
+            for tool in [
+                web_tools.GET_TIME_TOOL,
+                web_tools.WEB_SEARCH_TOOL,
+                web_tools.WEB_FETCH_TOOL,
+                *TOOL_SCHEMAS,
+                EXEC_TOOL,
+            ]
         ]
         self.assertEqual(names, expected)
         self.assertIn("exec_command", names)
@@ -57,8 +65,7 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
-            _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled"),
-            TOOLS,
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled")
         )
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
@@ -66,7 +73,7 @@ class BuildAgentTests(unittest.TestCase):
         self.assertNotIn("exec_command", agent.handlers or {})
 
     def test_unconfigured_web_tools_are_not_offered(self) -> None:
-        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
         self.assertNotIn("web_search", names)
@@ -80,8 +87,7 @@ class BuildAgentTests(unittest.TestCase):
                 llm_agent_dir=self.agent_dir,
                 web_search_url="http://searx.test/search",
                 web_timeout=7,
-            ),
-            TOOLS,
+            )
         )
         response = mock.Mock()
         response.json.return_value = {"results": []}
@@ -93,21 +99,14 @@ class BuildAgentTests(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["timeout"], 7)
 
     def test_tools_can_be_disabled(self) -> None:
-        agent = build_agent(_settings(llm_agent_tools=False), None)
-        self.assertIsNone(agent.tools)
-        self.assertIsNone(agent.handlers)
-
-    def test_no_tools_means_no_handlers(self) -> None:
-        # Handlers follow the schemas actually passed, not the settings flag.
-        agent = build_agent(_settings(llm_agent_tools=True), None)
+        agent = build_agent(_settings(llm_agent_tools=False))
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
 
     def test_checklist_tool_is_only_offered_when_a_plan_is_present(self) -> None:
-        plain = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        plain = build_agent(_settings(llm_agent_dir=self.agent_dir))
         planned = build_agent(
             _settings(llm_agent_dir=self.agent_dir),
-            TOOLS,
             extra_instructions="## Plan\ndo it",
         )
 
@@ -124,7 +123,6 @@ class BuildAgentTests(unittest.TestCase):
     def test_plan_records_cannot_be_rewritten(self) -> None:
         agent = build_agent(
             _settings(llm_agent_dir=self.agent_dir),
-            TOOLS,
             extra_instructions="## Plan\ndo it",
             protected_paths=("plans/p.md", "plans/p.state.md"),
         )
@@ -146,7 +144,7 @@ class BuildAgentTests(unittest.TestCase):
         self.assertFalse((self.agent_dir / "plans" / "p.md").exists())
 
     def test_unprotected_agents_can_write_anything(self) -> None:
-        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
 
         (agent.handlers or {})["write_file"](path="plans/p.md", content="ok")
 
@@ -160,8 +158,7 @@ class BuildAgentTests(unittest.TestCase):
                 max_tool_calls_per_loop=9,
                 llm_agent_max_seconds=1.5,
                 default_temperature=0.2,
-            ),
-            TOOLS,
+            )
         )
         self.assertEqual(
             agent.model_kwargs,
@@ -179,8 +176,7 @@ class BuildAgentTests(unittest.TestCase):
                 llm_agent_dir=self.agent_dir,
                 max_agent_loop=200,
                 max_tool_calls_per_loop=25,
-            ),
-            TOOLS,
+            )
         )
         self.assertEqual(
             agent.model_kwargs,
@@ -189,29 +185,87 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_instructions_default_and_override(self) -> None:
         self.assertEqual(
-            build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS).instructions,
+            build_agent(_settings(llm_agent_dir=self.agent_dir)).instructions,
             DEFAULT_INSTRUCTIONS,
         )
         self.assertEqual(
             build_agent(
                 _settings(llm_agent_dir=self.agent_dir, llm_agent_instructions="Be terse"),
-                TOOLS,
             ).instructions,
             "Be terse",
         )
 
     def test_configured_root_is_used_by_file_handlers(self) -> None:
-        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), TOOLS)
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
         self.assertIsNotNone(agent.handlers)
         agent.handlers["write_file"](path="hello.txt", content="hi")
         self.assertEqual((self.agent_dir / "hello.txt").read_text(encoding="utf-8"), "hi")
 
     def test_disabled_tools_do_not_create_root(self) -> None:
         unused_root = Path(self._tmp.name) / "unused"
-        agent = build_agent(_settings(llm_agent_dir=unused_root, llm_agent_tools=False), None)
+        agent = build_agent(_settings(llm_agent_dir=unused_root, llm_agent_tools=False))
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
         self.assertFalse(unused_root.exists())
+
+    def test_deny_removes_tools_from_the_executor(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                web_fetch_url="http://crawler.test/fetch",
+                llm_agent_tool_deny="exec_command, web_fetch",
+            )
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("exec_command", names)
+        self.assertNotIn("web_fetch", names)
+        self.assertIn("read_file", names)
+        # The handler map still matches the schemas the model can see.
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_only_keeps_exactly_the_listed_tools(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_only=" read_file , write_file ")
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertEqual(names, ["read_file", "write_file"])
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_a_memory_store_brings_its_tools(self) -> None:
+        store = MemoryStore(PathSandbox(self.agent_dir), "memory")
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), memory_store=store)
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("memory", names)
+        self.assertIn("investigate", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_deny_wins_over_only(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_only="read_file,write_file",
+                llm_agent_tool_deny="write_file",
+            )
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertEqual(names, ["read_file"])
+
+    def test_denying_every_tool_leaves_a_plain_chat_agent(self) -> None:
+        blocked = (
+            "exec_command,memory,investigate,get_time,web_search,web_fetch,list_files,"
+            "search_names,search_content,read_file,write_file,edit_file,create_directory,"
+            "delete_path,move_path"
+        )
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_deny=blocked)
+        )
+
+        self.assertIsNone(agent.tools)
+        self.assertIsNone(agent.handlers)
 
     def test_cli_flags_parse_through_settings(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -239,6 +293,107 @@ class BuildAgentTests(unittest.TestCase):
                 api_key="none",
             )
         self.assertTrue(settings.llm_agent_verbose_loop)
+
+
+class SubagentPolicyTests(unittest.TestCase):
+    """The delegated investigation gets the same builder under a read-only policy."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def _agent(self, **overrides: Any):
+        settings = _settings(llm_agent_dir=self.agent_dir, **overrides)
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        return run_agent._subagent_agent(settings, file_tools, evidence)
+
+    def test_subagent_is_read_only_and_has_no_shell(self) -> None:
+        agent = self._agent(llm_agent_exec_mode="manual", web_search_url="http://s/search")
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertEqual(
+            names,
+            ["get_time", "web_search", "list_files", "search_names", "search_content", "read_file"],
+        )
+        for forbidden in (
+            "exec_command",
+            "write_file",
+            "edit_file",
+            "create_directory",
+            "delete_path",
+            "move_path",
+            "memory",
+            "investigate",
+        ):
+            self.assertNotIn(forbidden, names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_deny_reaches_the_subagent(self) -> None:
+        agent = self._agent(llm_agent_tool_deny="list_files,read_file")
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("list_files", names)
+        self.assertNotIn("read_file", names)
+        self.assertIn("search_content", names)
+
+    def test_subagent_policy_names_only_real_tools(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            web_search_url="http://s/search",
+            web_fetch_url="http://f/fetch",
+        )
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        candidates = run_agent.build_toolset(settings, file_tools, evidence, with_exec=False)
+
+        # A misspelled name in SUBAGENT_POLICY would silently shrink the sub-agent.
+        self.assertEqual(
+            set(run_agent.SUBAGENT_POLICY.allow or ()) - set(candidates.names), set()
+        )
+
+
+class ReviewerWiringTests(unittest.TestCase):
+    """The exec reviewer is built once per run from the shared workspace."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_the_reviewer_is_built_once_with_the_run_workspace(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir)
+        file_tools = FileTools(settings.llm_agent_dir)
+        sentinel = object()
+        request = {"command": "ls", "purpose": "list"}
+
+        with (
+            mock.patch.object(
+                run_agent.reviewer_agent, "build_reviewer", return_value=sentinel
+            ) as build,
+            mock.patch.object(
+                run_agent.reviewer_agent, "review", return_value={"risk": "SAFE"}
+            ) as review,
+        ):
+            reviewer = run_agent._reviewer(settings, "goal", file_tools)
+            verdict = reviewer(request)
+
+        self.assertEqual(verdict, {"risk": "SAFE"})
+        build.assert_called_once_with(settings, file_tools)
+        review.assert_called_once_with(sentinel, mock.ANY, "goal", request)
+
+    def test_the_exec_tool_is_wired_with_that_reviewer(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="review")
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+
+        with mock.patch.object(
+            run_agent, "_reviewer", return_value=lambda request: None
+        ) as reviewer:
+            run_agent.build_toolset(settings, file_tools, evidence, goal="goal")
+
+        reviewer.assert_called_once_with(settings, "goal", file_tools)
 
 
 class BuildSessionTests(unittest.TestCase):
@@ -483,6 +638,18 @@ class PlanPhaseTests(unittest.TestCase):
         self.assertTrue(plan.path.endswith("-do-the-thing.md"))
         self.assertEqual(plan.text, "# Plan\n\n## Steps\n1. go\n")
         self.assertIn(f"plan saved to {plan.path}", out.getvalue())
+
+    def test_plan_phase_frames_the_goal_for_the_planner(self) -> None:
+        session = self._session(file_text="# Plan\n", answer="# Plan\n")
+        with self._patched(session), redirect_stdout(io.StringIO()):
+            _, plan = run_agent._plan_phase(self._settings(), "do the thing", report_text=False)
+
+        assert plan is not None
+        sent = session.send.call_args.args[0]
+        self.assertTrue(sent.startswith(planner.PLANNER_PROMPT_PREAMBLE))
+        self.assertIn("do the thing", sent)
+        # The file is still named from the raw goal, never from the framing text.
+        self.assertTrue(plan.path.endswith("-do-the-thing.md"))
 
     def test_plan_phase_falls_back_to_the_answer_when_the_file_is_missing(self) -> None:
         session = self._session(file_text=None, answer="## Goal\n\nship it")

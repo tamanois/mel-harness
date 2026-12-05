@@ -21,7 +21,9 @@ from tools.files.checklist import (  # noqa: E402
     checklist_status,
     tick_checklist_item,
 )
-from tools.files.paths import PathSandbox  # noqa: E402
+from tools.files.paths import MAX_WRITE_BYTES, PathSandbox  # noqa: E402
+from tools.files.plan import UPDATE_PLAN_TOOL, plan_tool, update_plan  # noqa: E402
+from tools.files.router import RoutedSandbox  # noqa: E402
 
 
 class FileToolsTests(unittest.TestCase):
@@ -828,6 +830,97 @@ class ChecklistToolTests(unittest.TestCase):
 
     def test_status_of_a_missing_file_is_empty(self) -> None:
         self.assertEqual(checklist_status(self.sandbox, "plans/missing.md"), (0, 0))
+
+
+class UpdatePlanToolTests(unittest.TestCase):
+    """The planning phase's single write: create, replace or extend the plan file."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.sandbox = PathSandbox(self.root)
+        self.target = "plans/plan.md"
+        self.path = self.root / "plans" / "plan.md"
+
+    def test_schema_takes_no_path_and_says_it_creates_the_file(self) -> None:
+        function = UPDATE_PLAN_TOOL["function"]
+        params = function["parameters"]
+
+        self.assertEqual(function["name"], "update_plan")
+        self.assertNotIn("path", params["properties"])
+        self.assertEqual(set(params["required"]), {"content"})
+        # The name says "update", so the description must say it creates the plan too.
+        self.assertIn("Create or replace", function["description"])
+
+    def test_replace_creates_the_plan_and_its_directory(self) -> None:
+        result = update_plan(self.sandbox, self.target, "## Goal\n\nship it")
+
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "## Goal\n\nship it")
+        self.assertEqual(result["path"], self.target)
+        self.assertEqual(result["mode"], "replace")
+        self.assertTrue(result["created"])
+
+    def test_replace_overwrites_an_existing_plan(self) -> None:
+        update_plan(self.sandbox, self.target, "first")
+
+        result = update_plan(self.sandbox, self.target, "second")
+
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "second")
+        self.assertTrue(result["overwritten"])
+
+    def test_file_mode_is_preserved_when_replacing(self) -> None:
+        update_plan(self.sandbox, self.target, "first")
+        self.path.chmod(0o640)
+
+        update_plan(self.sandbox, self.target, "second")
+
+        self.assertEqual(S_IMODE(self.path.stat().st_mode), 0o640)
+
+    def test_append_keeps_the_earlier_text(self) -> None:
+        update_plan(self.sandbox, self.target, "## Goal\n\nship it\n")
+
+        update_plan(self.sandbox, self.target, "## Risks\n\nnone\n", mode="append")
+
+        self.assertEqual(
+            self.path.read_text(encoding="utf-8"),
+            "## Goal\n\nship it\n## Risks\n\nnone\n",
+        )
+
+    def test_empty_content_is_refused(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            update_plan(self.sandbox, self.target, "   ")
+
+        self.assertIn("non-empty", str(raised.exception))
+        self.assertFalse(self.path.exists())
+
+    def test_unknown_mode_is_refused(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            update_plan(self.sandbox, self.target, "x", mode="rewrite")
+
+        self.assertIn("replace", str(raised.exception))
+        self.assertFalse(self.path.exists())
+
+    def test_oversized_content_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            update_plan(self.sandbox, self.target, "x" * (MAX_WRITE_BYTES + 1))
+
+    def test_the_bound_target_can_be_task_storage(self) -> None:
+        workspace = self.root / "workspace"
+        storage = self.root / "task"
+        routed = RoutedSandbox(workspace, storage)
+
+        update_plan(routed, ".task/plans/plan.md", "## Goal\n")
+
+        self.assertTrue((storage / "plans" / "plan.md").is_file())
+        self.assertFalse((workspace / "plans" / "plan.md").exists())
+
+    def test_plan_tool_is_a_one_tool_set_bound_to_the_plan(self) -> None:
+        toolset = plan_tool(self.sandbox, self.target)
+
+        self.assertEqual(toolset.names, ("update_plan",))
+        toolset.handlers["update_plan"](content="## Goal\n")
+        self.assertTrue(self.path.is_file())
 
 
 if __name__ == "__main__":

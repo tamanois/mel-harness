@@ -207,6 +207,17 @@ class Settings(BaseSettings):
         default=True,
         description="Enable in scripts/run_agent.py.",
     )
+    llm_agent_tool_only: str = Field(
+        default="",
+        description="Comma-separated tool names kept for every agent (executor, planner and "
+        "sub-agent). It narrows each agent's own policy and can never widen it; empty keeps the "
+        "policy unchanged.",
+    )
+    llm_agent_tool_deny: str = Field(
+        default="",
+        description="Comma-separated tool names removed from every agent (executor, planner and "
+        "sub-agent) for this run. Deny always wins over an allow-list; empty removes nothing.",
+    )
     llm_agent_interactive: bool = Field(
         default=False,
         description="Run an interactive multi-turn session in scripts/run_agent.py.",
@@ -301,7 +312,7 @@ class Settings(BaseSettings):
         description="Cap on captured stdout and stderr per command; 0 disables the cap.",
     )
 
-    # --- Security reviewer (tools/execution/reviewer.py) ------------------
+    # --- Security reviewer (agents/reviewer.py) ---------------------------
     llm_agent_reviewer_model: str = Field(
         default="",
         description="Model for the exec security reviewer; empty reuses model_name.",
@@ -324,6 +335,24 @@ class Settings(BaseSettings):
         default=None,
         description="Thinking toggle for the exec security reviewer; "
         "None reuses enable_thinking.",
+    )
+    llm_agent_reviewer_read_files: bool = Field(
+        default=True,
+        description="Let the exec security reviewer inspect files a command references "
+        "(list_files, search_names, read_file inside the shared workspace); false keeps the "
+        "reviewer a single tool-less turn.",
+    )
+    llm_agent_reviewer_max_loop: int = Field(
+        default=4,
+        ge=1,
+        description="Assistant turns one security review may take when it reads files; kept "
+        "separate from the executor's max_agent_loop.",
+    )
+    llm_agent_reviewer_max_calls: int = Field(
+        default=3,
+        ge=1,
+        description="Tool executions one security review may make per assistant turn "
+        "(the cap resets each turn).",
     )
 
     # --- Context handling ------------------------------------------------

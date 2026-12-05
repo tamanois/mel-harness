@@ -11,6 +11,7 @@ from tools.files.paths import PathSandbox
 from tools.files.router import RoutedSandbox
 from tools.files.schemas import TOOL_SCHEMAS
 from tools.files.search import search_content, search_names
+from tools.spec import ToolSet, ToolSpec
 
 
 class FileTools:
@@ -38,11 +39,26 @@ class FileTools:
     @property
     def tools(self) -> list[dict[str, Any]]:
         """The tool schemas declared by this toolbox."""
-        return list(TOOL_SCHEMAS)
+        return self.toolset().schemas
 
     @property
     def handlers(self) -> dict[str, Callable[..., Any]]:
         """The handler map expected by ``LLMClient.complete(..., handlers=...)``."""
+        return self.toolset().handlers
+
+    def toolset(self) -> ToolSet:
+        """Every file tool as one value, schema and handler paired by construction."""
+        handlers = self._handler_map()
+        specs: list[ToolSpec] = []
+        for schema in TOOL_SCHEMAS:
+            name = str((schema.get("function") or {}).get("name"))
+            handler = handlers.get(name)
+            if handler is None:
+                raise ValueError(f"file tool {name!r} declares a schema but no handler")
+            specs.append(ToolSpec.from_schema(schema, handler))
+        return ToolSet.of(*specs)
+
+    def _handler_map(self) -> dict[str, Callable[..., Any]]:
         return {
             "list_files": self.list_files,
             "search_names": self.search_names,

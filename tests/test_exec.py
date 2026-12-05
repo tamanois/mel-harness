@@ -14,7 +14,7 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core.config import Settings
-from tools.execution import EXEC_TOOL, exec_command, exec_toolset
+from tools.execution import EXEC_TOOL, exec_command, exec_tools
 from tools.execution import executor
 from tools.files.paths import PathSandbox
 
@@ -251,7 +251,7 @@ class ToolsetTests(unittest.TestCase):
         self.sandbox = PathSandbox(Path(self._tmp.name))
 
     def test_disabled_mode_returns_no_tools(self) -> None:
-        tools, handlers = exec_toolset(
+        toolset = exec_tools(
             "disabled",
             sandbox=self.sandbox,
             default_timeout=10,
@@ -259,11 +259,12 @@ class ToolsetTests(unittest.TestCase):
             max_output_chars=1000,
         )
 
-        self.assertEqual(tools, [])
-        self.assertEqual(handlers, {})
+        self.assertFalse(toolset)
+        self.assertEqual(toolset.schemas, [])
+        self.assertEqual(toolset.handlers, {})
 
     def test_enabled_mode_binds_the_policy(self) -> None:
-        tools, handlers = exec_toolset(
+        toolset = exec_tools(
             "manual",
             sandbox=self.sandbox,
             default_timeout=10,
@@ -272,8 +273,8 @@ class ToolsetTests(unittest.TestCase):
             prompt=lambda request, timeout: "denied",
         )
 
-        self.assertEqual(tools, [EXEC_TOOL])
-        result = handlers["exec_command"](command="echo hi", purpose="test")
+        self.assertEqual(toolset.schemas, [EXEC_TOOL])
+        result = toolset.handlers["exec_command"](command="echo hi", purpose="test")
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "user_denied")
 
@@ -345,7 +346,7 @@ class ExecToolLoopTests(unittest.TestCase):
     def test_rejection_is_fed_back_to_the_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = PathSandbox(Path(tmp))
-            tools, handlers = exec_toolset(
+            toolset = exec_tools(
                 "manual",
                 sandbox=sandbox,
                 default_timeout=10,
@@ -373,8 +374,8 @@ class ExecToolLoopTests(unittest.TestCase):
             ):
                 result = _client().complete(
                     [{"role": "user", "content": "go"}],
-                    tools=tools,
-                    handlers=handlers,
+                    tools=toolset.schemas,
+                    handlers=toolset.handlers,
                 )
 
         tool_messages = [m for m in result.messages if m.get("role") == "tool"]

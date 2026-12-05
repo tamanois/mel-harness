@@ -6,7 +6,10 @@ the handler so the model can call it like any other tool.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from tools.spec import ToolSet, ToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agents.memory import MemoryStore
@@ -52,6 +55,11 @@ MEMORY_TOOL: dict[str, Any] = {
         },
     },
 }
+
+
+def memory_tool(store: "MemoryStore") -> ToolSet:
+    """The memory tool, bound to one store."""
+    return ToolSet.of(ToolSpec.from_schema(MEMORY_TOOL, partial(memory, store)))
 
 
 def memory(

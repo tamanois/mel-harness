@@ -11,6 +11,7 @@ from agents import Agent, ChatSession, RunStatus
 from client.llm_client import LLMClient, LLMResult
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
+from tools.spec import ToolSet, ToolSpec
 
 
 def _result(
@@ -292,6 +293,56 @@ class ChatSessionTests(unittest.TestCase):
 
         session.reset()
         self.assertEqual(session.history, [{"role": "system", "content": "You are helpful."}])
+
+
+class AgentToolsetTests(unittest.TestCase):
+    """A toolset is folded into the tools/handlers pair ``complete`` expects."""
+
+    @staticmethod
+    def _spec(name: str) -> ToolSpec:
+        def handler() -> dict[str, Any]:
+            return {"tool": name}
+
+        return ToolSpec.from_schema(
+            {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}},
+            handler,
+        )
+
+    def test_toolsets_fill_tools_and_handlers(self) -> None:
+        agent = Agent(instructions="x", toolsets=(ToolSet.of(self._spec("ping")),))
+
+        self.assertEqual([tool["function"]["name"] for tool in agent.tools or []], ["ping"])
+        self.assertEqual((agent.handlers or {})["ping"](), {"tool": "ping"})
+
+    def test_toolsets_append_to_existing_tools(self) -> None:
+        agent = Agent(
+            instructions="x",
+            tools=[{"type": "function", "function": {"name": "raw", "parameters": {}}}],
+            handlers={"raw": lambda: {}},
+            toolsets=(ToolSet.of(self._spec("ping")),),
+        )
+
+        self.assertEqual(
+            [tool["function"]["name"] for tool in agent.tools or []],
+            ["raw", "ping"],
+        )
+        self.assertEqual(set(agent.handlers or {}), {"raw", "ping"})
+
+    def test_a_tool_declared_twice_is_rejected(self) -> None:
+        with self.assertRaises(ValueError) as raised:
+            Agent(
+                instructions="x",
+                handlers={"ping": lambda: {}},
+                toolsets=(ToolSet.of(self._spec("ping")),),
+            )
+
+        self.assertIn("ping", str(raised.exception))
+
+    def test_no_toolsets_keeps_plain_chat(self) -> None:
+        agent = Agent(instructions="x")
+
+        self.assertIsNone(agent.tools)
+        self.assertIsNone(agent.handlers)
 
 
 if __name__ == "__main__":

@@ -20,9 +20,7 @@ from __future__ import annotations
 import logging
 import posixpath
 import sys
-import time
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,19 +39,16 @@ from core import run_log  # noqa: E402
 from core.config import Settings, planner_settings, reviewer_settings  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
-from tools.execution import exec_toolset  # noqa: E402
+from tools.execution import exec_tools  # noqa: E402
 from tools.files import FileTools  # noqa: E402
-from tools.files.checklist import CHECKLIST_TOOL, checklist_status, tick_checklist_item  # noqa: E402
+from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.files.router import RoutedSandbox  # noqa: E402
-from tools.investigate import INVESTIGATE_TOOL, investigate  # noqa: E402
-from tools.memory import MEMORY_TOOL, memory  # noqa: E402
-from tools.web import (
-    GET_TIME_TOOL, get_time,
-    WEB_FETCH_TOOL,
-    WEB_SEARCH_TOOL,
-    web_toolset,
-)  # noqa: E402
+from tools.investigate import investigate_tool  # noqa: E402
+from tools.memory import memory_tool  # noqa: E402
+from tools.policy import ToolPolicy, apply_overrides, resolve  # noqa: E402
+from tools.spec import ToolSet  # noqa: E402
+from tools.web import clock_tool, web_tools  # noqa: E402
 
 DEFAULT_INSTRUCTIONS = (
     "You are an autonomous agent. Use the available tools to accomplish the task, "
@@ -75,15 +70,23 @@ DEFAULT_INSTRUCTIONS = (
     "Finish with a concise report of the result."
 )
 
-#: Schema names the configuration can drop, because each one needs an endpoint.
-_WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
+#: The executor may use every tool this run built.
+EXECUTOR_POLICY = ToolPolicy()
 
-TOOLS: list[dict[str, Any]] = [GET_TIME_TOOL, WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
-HANDLERS: dict[str, Any] = {"get_time": get_time}
-
-
-def _tool_name(schema: dict[str, Any]) -> str:
-    return str((schema.get("function") or {}).get("name"))
+#: A delegated investigation is read-only: no writes, no shell, no recursion.
+SUBAGENT_POLICY = ToolPolicy(
+    allow=frozenset(
+        {
+            "get_time",
+            "web_search",
+            "web_fetch",
+            "list_files",
+            "search_names",
+            "search_content",
+            "read_file",
+        }
+    )
+)
 
 
 def _warn_exec_mode(settings: Settings) -> None:
@@ -107,16 +110,21 @@ def _warn_exec_mode(settings: Settings) -> None:
 
 
 def _reviewer(
-    settings: Settings, goal: str
+    settings: Settings, goal: str, file_tools: FileTools
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
-    """A reviewer callable backed by the security-reviewer Agent and its own client."""
+    """A reviewer callable backed by the security-reviewer Agent and its own client.
+
+    The agent is built once per run. It re-roots ``file_tools`` on the shared
+    workspace, so a review can read what a command runs but never ``.task/`` storage.
+    """
     client = LLMClient(
         reviewer_settings(settings),
         logger=logging.getLogger("agent.reviewer"),
     )
+    agent = reviewer_agent.build_reviewer(settings, file_tools)
 
     def run(request: dict[str, Any]) -> dict[str, Any] | None:
-        return reviewer_agent.review(client, goal, request)
+        return reviewer_agent.review(agent, client, goal, request)
 
     return run
 
@@ -138,8 +146,6 @@ def _warn_web_tools(settings: Settings) -> None:
         LOGGER.warning("web tools disabled: set %s", ", ".join(missing))
 
 #: Read-only file tools a delegated investigation may use.
-SUBAGENT_FILE_TOOLS: tuple[str, ...] = ("list_files", "search_names", "search_content", "read_file")
-
 SUBAGENT_INSTRUCTIONS = (
     "You are an investigation sub-agent. Answer the objective using only read-only tools: "
     "list_files, search_names, search_content, read_file, web_search and web_fetch. "
@@ -157,24 +163,79 @@ LOGGER = logging.getLogger(run_log.RUN_LOGGER)
 # --------------------------------------------------------------------- wiring
 
 
-def _investigator(
-    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
-) -> Callable[[str], RunResult]:
-    """A runner that answers an objective with a fresh, read-only sub-agent."""
-    tools = [
-        schema
-        for schema in file_tools.tools
-        if _tool_name(schema) in SUBAGENT_FILE_TOOLS
+def build_toolset(
+    settings: Settings,
+    file_tools: FileTools,
+    evidence: EvidenceSink,
+    *,
+    memory_store: MemoryStore | None = None,
+    protected_paths: tuple[str, ...] = (),
+    plan_extra: bool = False,
+    goal: str = "",
+    with_exec: bool = True,
+) -> ToolSet:
+    """Every tool this run can build, before a policy narrows it.
+
+    One builder for the executor and the sub-agent: ``with_exec=False`` and
+    ``memory_store=None`` leave out the tools those agents must never see.
+    """
+    parts = [
+        clock_tool(),
+        # Persist every fetched payload and return a bounded preview plus its path,
+        # so a page survives context elision and can be re-read with read_file.
+        web_tools(
+            settings.web_search_url,
+            settings.web_fetch_url,
+            timeout=settings.web_timeout,
+            sink=evidence.persist,
+        ),
+        file_tools.toolset(),
     ]
-    web_tools, web_handlers = web_toolset(
-        settings.web_search_url,
-        settings.web_fetch_url,
-        timeout=settings.web_timeout,
-        sink=evidence.persist,
+    # Commands run at the shared workspace root; cwd is confined to it, but the
+    # subprocess still keeps the host user's filesystem permissions.
+    if with_exec and settings.llm_agent_exec_mode != "disabled":
+        parts.append(
+            exec_tools(
+                settings.llm_agent_exec_mode,
+                sandbox=PathSandbox(file_tools.root),
+                default_timeout=settings.llm_agent_exec_timeout,
+                approval_timeout=settings.llm_agent_exec_approval_timeout,
+                max_output_chars=settings.llm_agent_exec_max_output_chars,
+                reviewer=(
+                    _reviewer(settings, goal, file_tools)
+                    if settings.llm_agent_exec_mode == "review"
+                    else None
+                ),
+            )
+        )
+    if memory_store is not None:
+        runner = _investigator(settings, file_tools, evidence)
+        parts.append(memory_tool(memory_store).merge(investigate_tool(runner, memory_store)))
+    if plan_extra:
+        # A plan is in play: offer the deterministic checklist tool instead of
+        # making the model compute edit_file line numbers by hand.
+        parts.append(checklist_tool(file_tools.sandbox))
+
+    toolset = ToolSet().merge(*parts)
+    if protected_paths:
+        guarded = {
+            name: _protect(handler, name, protected_paths)
+            for name, handler in toolset.handlers.items()
+            if name in ("write_file", "edit_file")
+        }
+        toolset = toolset.map_handlers(guarded)
+    return toolset
+
+
+def _subagent_agent(settings: Settings, file_tools: FileTools, evidence: EvidenceSink) -> Agent:
+    """A fresh read-only agent for one delegated investigation."""
+    candidates = build_toolset(settings, file_tools, evidence, with_exec=False)
+    policy = apply_overrides(
+        SUBAGENT_POLICY,
+        only=settings.llm_agent_tool_only,
+        deny=settings.llm_agent_tool_deny,
     )
-    tools.extend(web_tools)
-    handlers: dict[str, Any] = {name: file_tools.handlers[name] for name in SUBAGENT_FILE_TOOLS}
-    handlers.update(web_handlers)
+    toolset = resolve(candidates, policy, label="subagent")
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.llm_agent_subagent_max_loop,
@@ -182,12 +243,18 @@ def _investigator(
     }
     if settings.default_temperature is not None:
         model_kwargs["temperature"] = settings.default_temperature
-    agent = Agent(
+    return Agent(
         instructions=SUBAGENT_INSTRUCTIONS,
-        tools=tools,
-        handlers=handlers,
+        toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
     )
+
+
+def _investigator(
+    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+) -> Callable[[str], RunResult]:
+    """A runner that answers an objective with a fresh, read-only sub-agent."""
+    agent = _subagent_agent(settings, file_tools, evidence)
 
     def run(prompt: str) -> RunResult:
         # A fresh session per investigation keeps the parent context isolated.
@@ -198,7 +265,6 @@ def _investigator(
 
 def build_agent(
     settings: Settings,
-    tools: list | None,
     *,
     extra_instructions: str = "",
     protected_paths: tuple[str, ...] = (),
@@ -207,64 +273,35 @@ def build_agent(
     task_root: str | Path | None = None,
     goal: str = "",
 ) -> Agent:
-    """Build the :class:`Agent` from :class:`Settings` and the enabled tool schemas.
+    """Build the :class:`Agent` from :class:`Settings`.
 
     ``extra_instructions`` is appended to the resolved instructions; the planning
     phase uses it to inject the plan workflow. ``protected_paths`` are files the
     executor must never rewrite (the plan and its state file).
     """
-    all_tools = None
-    handlers = None
-    if tools:
+    toolset: ToolSet | None = None
+    if settings.llm_agent_tools:
         file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
         evidence = EvidenceSink(
             file_tools.task_sandbox or file_tools.sandbox,
             settings.llm_agent_evidence_dir,
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
-        # Persist every fetched payload and return a bounded preview plus its path,
-        # so a page survives context elision and can be re-read with read_file.
-        web_tools, web_handlers = web_toolset(
-            settings.web_search_url,
-            settings.web_fetch_url,
-            timeout=settings.web_timeout,
-            sink=evidence.persist,
+        candidates = build_toolset(
+            settings,
+            file_tools,
+            evidence,
+            memory_store=memory_store,
+            protected_paths=protected_paths,
+            plan_extra=bool(extra_instructions),
+            goal=goal,
         )
-        # A web tool stays only while its endpoint is configured; the requested
-        # schema list is filtered so a stale entry cannot reintroduce a dead tool.
-        requested = [tool for tool in tools if _tool_name(tool) not in _WEB_TOOL_NAMES]
-        all_tools = [*requested, *web_tools, *file_tools.tools]
-        handlers = {**HANDLERS, **web_handlers, **file_tools.handlers}
-        # Commands run at the shared workspace root; cwd is confined to it, but the
-        # subprocess still keeps the host user's filesystem permissions.
-        if settings.llm_agent_exec_mode != "disabled":
-            exec_tools, exec_handlers = exec_toolset(
-                settings.llm_agent_exec_mode,
-                sandbox=PathSandbox(file_tools.root),
-                default_timeout=settings.llm_agent_exec_timeout,
-                approval_timeout=settings.llm_agent_exec_approval_timeout,
-                max_output_chars=settings.llm_agent_exec_max_output_chars,
-                reviewer=(
-                    _reviewer(settings, goal)
-                    if settings.llm_agent_exec_mode == "review"
-                    else None
-                ),
-            )
-            all_tools.extend(exec_tools)
-            handlers.update(exec_handlers)
-        if memory_store is not None:
-            all_tools.append(MEMORY_TOOL)
-            handlers["memory"] = partial(memory, memory_store)
-            runner = _investigator(settings, file_tools, evidence)
-            all_tools.append(INVESTIGATE_TOOL)
-            handlers["investigate"] = partial(investigate, runner, memory_store)
-        if extra_instructions:
-            # A plan is in play: offer the deterministic checklist tool instead of
-            # making the model compute edit_file line numbers by hand.
-            all_tools.append(CHECKLIST_TOOL)
-            handlers["tick_checklist_item"] = partial(tick_checklist_item, file_tools.sandbox)
-        for name in ("write_file", "edit_file"):
-            handlers[name] = _protect(handlers[name], name, protected_paths)
+        policy = apply_overrides(
+            EXECUTOR_POLICY,
+            only=settings.llm_agent_tool_only,
+            deny=settings.llm_agent_tool_deny,
+        )
+        toolset = resolve(candidates, policy, label="executor")
 
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
     if extra_instructions:
@@ -280,8 +317,7 @@ def build_agent(
         model_kwargs["temperature"] = settings.default_temperature
     return Agent(
         instructions=instructions,
-        tools=all_tools,
-        handlers=handlers,
+        toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
         context_notes=context_notes,
     )
@@ -302,12 +338,10 @@ def build_session(
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
-    tools = TOOLS if settings.llm_agent_tools else None
     return ChatSession(
         LLMClient(settings),
         build_agent(
             settings,
-            tools,
             extra_instructions=extra_instructions,
             protected_paths=protected_paths,
             context_notes=context_notes,
@@ -519,8 +553,9 @@ def _plan_phase(
 
     sandbox = _plan_sandbox(settings, task_root)
     session = build_planner_session(settings, target, task_root=task_root)
-    started = time.time()
-    run = _turn(session, goal, label="plan", fields=_plan_fields(settings))
+    # The goal is framed so its own instructions read as work to plan, not orders to execute.
+    # ``target`` above still comes from the raw goal, which keeps the plan slug clean.
+    run = _turn(session, planner.planner_prompt(goal), label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
 
     if run.status is not RunStatus.COMPLETED:
@@ -534,11 +569,6 @@ def _plan_phase(
         LOGGER.warning("plan phase produced no usable plan: %s", exc)
         print(f"warning: no usable plan ({exc}); continuing without one")
         return run, None
-
-    strays = planner.stray_plans(sandbox, target, since=started)
-    if strays:
-        LOGGER.warning("plan phase wrote unexpected plan file(s): %s", strays)
-        print(f"warning: the planner also wrote {', '.join(strays)}")
 
     print(f"plan saved to {plan.path}")
     return run, plan

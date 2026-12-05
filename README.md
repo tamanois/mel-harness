@@ -230,6 +230,9 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the security reviewer |
 | `LLM_AGENT_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the security reviewer |
 | `LLM_AGENT_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the security reviewer |
+| `LLM_AGENT_REVIEWER_READ_FILES` | `true` | Let the reviewer read files a command references (`list_files`, `search_names`, `read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
+| `LLM_AGENT_REVIEWER_MAX_LOOP` | `4` | Assistant turns one review may take when it reads files |
+| `LLM_AGENT_REVIEWER_MAX_CALLS` | `3` | Tool calls one review may make per assistant turn |
 
 ### Context and tool-result settings
 
@@ -435,6 +438,8 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--llm-agent-dir` | `LLM_AGENT_DIR` | `agent_dir` | Container for the shared workspace and per-task state |
 | `--workspace` | `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared workspace root (relative to `LLM_AGENT_DIR`, or absolute) |
 | `--llm-agent-tools` | `LLM_AGENT_TOOLS` | `true` | Enable the web/time/file tools |
+| `--llm-agent-tool-only` | `LLM_AGENT_TOOL_ONLY` | empty | Comma-separated tools kept for this run; narrows each agent's own policy, never widens it |
+| `--llm-agent-tool-deny` | `LLM_AGENT_TOOL_DENY` | empty | Comma-separated tools removed for this run (executor, planner and sub-agent); deny wins |
 | `--llm-agent-interactive` | `LLM_AGENT_INTERACTIVE` | `false` | Multi-turn chat session |
 | `--resume` | `LLM_AGENT_RESUME` | `false` | Continue the most recent task |
 | `--task-id` | `LLM_AGENT_TASK_ID` | empty | Continue that specific task (only with `--resume`) |
@@ -456,6 +461,16 @@ Booleans take an explicit value (`--llm-agent-tools false`): `Settings` does not
 it can be written bare; add `--task-id <id>` to resume a specific task. `--workspace <path>` sets
 the shared workspace. `--goal`, `--goal-file` and `--plan-mode` are shortcuts for the long flags.
 Exit code is `0` when the goal completes, `1` when a turn fails or a hard guard aborts.
+
+Tool overrides apply to every agent in the run: the executor, the planner and the delegated
+sub-agent. `--llm-agent-tool-deny exec_command,web_fetch` removes those tools; `--llm-agent-tool-only
+read_file,write_file` keeps only those. `only` tightens each agent's own policy rather than replacing
+it, so it cannot hand the planner a tool it was never allowed, and `deny` always wins. The run log
+records the outcome at `INFO`:
+
+```text
+tools resolved label=executor kept=8 dropped=exec_command:denied,web_fetch:denied unbuilt=web_search
+```
 
 Every turn ends with a metrics line, and the same numbers go to the log at `INFO`:
 
@@ -575,8 +590,10 @@ position rather than by line number, and the run ends with a `plan status: 4/4 s
 read from that file — not from the model's claims. Both files are write-protected for the run:
 `write_file`/`edit_file` refuse them, so the plan cannot be clobbered by the executor's own output.
 
-The planner is deliberately limited: it may read files, search, use the web tools and write the
-plan itself, but it cannot edit, delete or move anything. Its model, base URL and key are separately
+The planner is deliberately limited: it may read files, search and use the web tools, and its only
+write is `update_plan`, which creates or replaces the plan file and cannot touch anything else (it
+takes no path, so there is nothing else to point it at). It cannot edit, delete or move anything,
+and it has no shell. Its model, base URL and key are separately
 configurable, and its budgets (`LLM_AGENT_PLAN_MAX_LOOP`, `LLM_AGENT_PLAN_MAX_CALLS`) are independent
 of the executor's, so a runaway planner cannot starve the run it was meant to help. If planning
 fails, the log records it, no plan file is kept, and the goal runs anyway.
@@ -623,10 +640,14 @@ A rejection is a normal tool result, not an exception, so the model can adapt:
 
 The reviewer logs `security review request` and `security review verdict` (risk, justification,
 latency, tokens) at INFO; its model request/response lines use the `agent.reviewer` logger. It is a
-fresh single-turn `Agent` with no tools or history; it can be pointed at its own
-model, endpoint, key and context window (`LLM_AGENT_REVIEWER_*`), falling back to the executor's
-configuration. Because a reviewer is advisory, it is biased to MEDIUM when it cannot establish the
-effect of a command (for example a script whose contents it cannot see).
+fresh `Agent` with no history: by default it gets three read-only tools (`list_files`,
+`search_names`, `read_file`) confined to the shared workspace, so it can read a script a command
+runs before deciding, and it stops after `LLM_AGENT_REVIEWER_MAX_LOOP` turns with at most
+`LLM_AGENT_REVIEWER_MAX_CALLS` calls per turn. Set `LLM_AGENT_REVIEWER_READ_FILES=false` to keep a
+single tool-less turn. It can be pointed at its own model, endpoint, key and context window
+(`LLM_AGENT_REVIEWER_*`), falling back to the executor's configuration. Because a reviewer is
+advisory, it is biased to MEDIUM when it cannot establish the effect of a command (for example a
+file it was unable or not allowed to read).
 
 ### Working memory, evidence and investigation
 

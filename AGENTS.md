@@ -17,7 +17,8 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
 2. **Callers never import litellm.** litellm types and exceptions stop at `client/llm_client.py`.
 3. **Smallest coherent diff.** No opportunistic refactors, reformatting, or renames while fixing something else.
 4. **Reuse before adding.** Extend `_build_kwargs`, `_translate`, `_to_result`, `_run_handler` rather than
-   creating parallel paths.
+   creating parallel paths. A tool is a `ToolSpec` and a set of tools is a `ToolSet` (`tools/spec.py`);
+   an agent declares a `ToolPolicy` (`tools/policy.py`), never a hand-filtered name list.
 5. **Every new setting needs two edits**: a field in `core/config.py` *and* a documented key in `.env.example`.
    `tests/test_config.py` enforces parity and will fail otherwise.
 6. **Pin every dependency** with `~=` in `requirements.txt`. No new runtime dependency without a one-line justification comment.
@@ -70,16 +71,18 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
 | `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
-| `agents/reviewer.py` | Security-review Agent (instructions only, no tools) and verdict parsing; one fresh turn per proposed command |
+| `agents/reviewer.py` | Security-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
 | `agents/tasks.py` | Task identity: shared workspace + per-task `storage/` + `runtime/`, id resolution, `bind_workspace` |
-| `tools/web.py` | `get_time`, `web_search`, `web_fetch` schemas + handlers; `web_toolset` drops a tool whose endpoint is unset |
-| `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`) |
-| `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings |
+| `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
+| `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
+| `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
+| `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
+| `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
-| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py`, `service.py` (`FileTools`) |
+| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
 | `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
@@ -95,7 +98,7 @@ New code has exactly one home. Put it where the table says, not at the repositor
 
 | Adding… | Goes in |
 | --- | --- |
-| A tool the model can call | `tools/` (`web.py` for network/clock, `tools/files/` for workspace I/O; schema in `schemas.py`, handler next to it) |
+| A tool the model can call | `tools/` (`web.py` for network/clock, `tools/files/` for workspace I/O; schema in `schemas.py`, handler next to it). Export it as a `ToolSet` via `ToolSpec.from_schema`, never as a bare list/dict pair |
 | Command execution (policy, subprocess bounds) | `tools/execution/`; the reviewer Agent lives in `agents/reviewer.py` and the exec wiring stays in `cli/run_agent.py` |
 | A sub-agent (planner, reviewer, investigator) | `agents/` for the `Agent` definition and instructions; the model-facing tool and runtime wiring stay in `tools/` and `cli/` |
 | Provider behaviour (kwargs, normalization, a new client method) | `client/llm_client.py`; guard policy goes in `client/tool_loop.py` |
@@ -157,7 +160,9 @@ an entry between the shared workspace and `.task/`.
 
 **Command execution** (`LLM_AGENT_EXEC_MODE`, implemented in `tools/execution/`, wired by
 `cli/run_agent.py`) — `disabled` omits the tool; `manual` asks the user for every command; `review`
-runs the `agents/reviewer.py` Agent (instructions only, no tools, no history) that auto-approves SAFE, asks for MEDIUM
+runs the `agents/reviewer.py` Agent (no history; by default read-only `list_files`/`search_names`/
+`read_file` over the shared workspace, bounded by `llm_agent_reviewer_max_loop`/`_max_calls`, and
+no tools at all when `llm_agent_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
 and rejects RISKY; `dangerous` skips approval and logs a startup warning. The handler validates
 `command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
 still keeps host permissions, so this is authorization, not isolation. Approval is synchronous on
@@ -166,18 +171,32 @@ fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
 The reviewer logs `security review request` / `security review verdict` at INFO, and its own
-`LLMClient` request/response lines under the `agent.reviewer` logger. The reviewer and planner have
-their own model/api_base/api_key/context overrides
+`LLMClient` request/response lines under the `agent.reviewer` logger. Its toolset is re-rooted on the
+shared workspace, so a review can read what a command runs but never this task's `.task/` storage,
+and `llm_agent_tool_only`/`llm_agent_tool_deny` narrow it like any other agent. The reviewer and
+planner have their own model/api_base/api_key/context overrides
 (`llm_agent_reviewer_*`, `llm_agent_planner_context_tokens`, `llm_agent_*_thinking`) layered by
 `reviewer_settings()` / `planner_settings()`; empty values, a zero context size and an unset
 thinking toggle fall back to the base config.
 
 **Web endpoints** — `web_search` and `web_fetch` receive their URL and timeout as keyword arguments
-(`_url`, `_timeout`) bound by the wiring; `tools/web.py` never imports `Settings`. `web_toolset()`
+(`_url`, `_timeout`) bound by the wiring; `tools/web.py` never imports `Settings`. `web_tools()`
 builds the pair from `web_search_url`/`web_fetch_url` and drops a tool whose URL is blank, so an
 unconfigured endpoint never reaches the model as an always-failing tool. Every caller (agent,
 planner, sub-agent) goes through it, and `cli/run_agent.py` logs one warning naming the missing
 setting. Both requests now carry `web_timeout`.
+
+**Tool shape and policy** — every tool is a `ToolSpec` (schema + handler, with the name read from
+`schema["function"]["name"]`, never repeated) and every producer returns a `ToolSet`
+(`clock_tool`, `web_tools`, `FileTools.toolset`, `checklist_tool`, `exec_tools`, `memory_tool`,
+`investigate_tool`). `Agent` keeps `tools`/`handlers` and also accepts `toolsets=`, which
+`__post_init__` folds in, refusing a name declared twice. Each agent declares a `ToolPolicy` next to
+its instructions (`PLANNER_POLICY`, `SUBAGENT_POLICY`, `EXECUTOR_POLICY`); `resolve()` produces the
+offered set and logs `tools resolved label=… kept=… dropped=name:reason,… unbuilt=…` at INFO.
+`llm_agent_tool_only` narrows (it intersects, so it can never widen), `llm_agent_tool_deny`
+subtracts and always wins, and both reach the executor, planner and sub-agent. An empty resolved set
+leaves a plain chat agent (`tools` and `handlers` stay `None`). Allowed names that were never built
+(unset endpoint, disabled exec) are reported as `unbuilt`, not warned about.
 
 **Logging contract** — levels are deliberate: `ERROR` only when the caller receives an exception;
 `WARNING` for recovered or deliberately aborted paths (tool errors fed back to the model, soft
@@ -232,7 +251,14 @@ The library must stay silent when embedded — never call `configure_logging` fr
 **Planning phase** (`LLM_AGENT_PLAN_MODE`, implemented in `agents/planner.py`, dispatched by
 `cli/run_agent.py`) — `off | only | auto | existing`. The planner is a plain `Agent` with
 purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `web_fetch`,
-`list_files`, `search_names`, `search_content`, `read_file`, `write_file` and nothing destructive. It
+`list_files`, `search_names`, `search_content`, `read_file`, `update_plan`. The user message is
+`planner_prompt(goal)`: a fixed preamble stating that the request is *input to plan*, so an
+instruction inside it ("Produce these files", "Execute your solver") cannot read as an order to the
+planner; the plan file name still slugs the raw goal, never the frame. It has **no** generic
+`write_file`/`edit_file`: `update_plan` (`tools/files/plan.py`) takes no path — the target is bound by
+the wiring — and only creates, replaces or appends that one file (`mode="replace"` creates it when
+missing and replaces it whole; `mode="append"` adds a section), so a planner that decides to start
+the work has nowhere to write it. It
 writes the plan to `llm_agent_plan_dir`/`plan-YYYY-MM-DD-HHMM-<slug>.md` (or `llm_agent_plan_file`),
 its transcript is **never** merged into the executor's, and its budgets
 (`llm_agent_plan_max_loop`/`llm_agent_plan_max_calls`) are separate from the executor's and apply
@@ -330,7 +356,8 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `manual`/`review` exec approval needs a TTY (`sys.stdin.isatty()`); VS Code tasks, CI and piped
   runs reject with `approval_unavailable` by design. Use `review` or `dangerous` for unattended runs.
 - `exec_command` runs with the host user's permissions; confining `cwd` to the workspace is not a
-  sandbox. Treat the security reviewer as advisory and biased to MEDIUM when effects are unclear.
+  sandbox. Treat the security reviewer as advisory and biased to MEDIUM when effects are unclear, even
+  with the referenced script in front of it.
 - `LLMClient.complete()` accepts `system=` only with a string prompt; with a message list, prepend a
   `{"role": "system", "content": ...}` message instead, or it raises before the request is sent.
 - `cli_parse_args=True` uses a strict parser: any unknown CLI flag terminates the process.
@@ -347,6 +374,15 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   field default to avoid `reportCallIssue`.
 - Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
+- A tool's name lives only in its schema. Export each tool as a `ToolSpec` inside a `ToolSet`; never
+  re-list names as a filter. A policy name that does not exist shows up as `unbuilt=` in the resolve
+  line, and the planner/sub-agent snapshot tests fail when a declared name drifts from the schema.
+- The planner's only write is `update_plan`, which cannot leave the plan file; `write_file` is
+  deliberately absent from `PLANNER_TOOL_NAMES`, so "the planner started the work" is a policy bug,
+  not something to guard against at runtime.
+- `--llm-agent-tool-only` intersects the agent's own allow-list, so it can never grant a tool the
+  agent was not allowed; `--llm-agent-tool-deny` wins over both. Denying every tool leaves a plain
+  chat agent, not a broken one.
 - `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
 - The context estimate is chars/4 and deliberately under-counts code and JSON. Preflight is a
   safety rail, not a measurement: the provider-error path compacts once and retries a single time

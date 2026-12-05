@@ -64,7 +64,7 @@ def exec_command(
 ) -> dict[str, Any]:
     """Authorize and (when allowed) execute one command.
 
-    The wiring-only arguments are bound by :func:`tools.execution.exec_toolset`
+    The wiring-only arguments are bound by :func:`tools.execution.exec_tools`
     with ``partial``; the model only supplies the declared schema properties.
     """
     request = _validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)

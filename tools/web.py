@@ -10,6 +10,7 @@ from typing import Any
 import requests
 
 from core.text import stringify
+from tools.spec import ToolSet, ToolSpec
 
 GET_TIME_TOOL: dict[str, Any] = {
     "type": "function",
@@ -24,6 +25,11 @@ GET_TIME_TOOL: dict[str, Any] = {
 def get_time() -> dict[str, Any]:
     """Return the current local time in ISO-8601 form."""
     return {"time": datetime.now().isoformat()}
+
+
+def clock_tool() -> ToolSet:
+    """The clock tool, which needs no endpoint or wiring."""
+    return ToolSet.of(ToolSpec.from_schema(GET_TIME_TOOL, get_time))
 
 
 WEB_SEARCH_TOOL: dict[str, Any] = {
@@ -191,29 +197,32 @@ def _payload_text(payload: Any) -> str:
     return stringify(payload)
 
 
-def web_toolset(
+def web_tools(
     search_url: str,
     fetch_url: str,
     *,
     timeout: float | None = None,
     sink: Callable[[str, str], str] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
-    """The web schemas and handlers usable with these endpoints.
+) -> ToolSet:
+    """The web tools usable with these endpoints, endpoints already bound.
 
     A blank URL drops that tool from the set instead of offering one that can only
     fail: the model cannot tell an unconfigured tool from a broken one, but it can
-    tell that a tool is absent. ``get_time`` is not included; it needs no endpoint.
+    tell that a tool is absent. ``get_time`` is not included; see :func:`clock_tool`.
     """
-    tools: list[dict[str, Any]] = []
-    handlers: dict[str, Callable[..., Any]] = {}
+    specs: list[ToolSpec] = []
     if search_url.strip():
-        tools.append(WEB_SEARCH_TOOL)
-        handlers["web_search"] = partial(
-            web_search, _url=search_url.strip(), _timeout=timeout
+        specs.append(
+            ToolSpec.from_schema(
+                WEB_SEARCH_TOOL,
+                partial(web_search, _url=search_url.strip(), _timeout=timeout),
+            )
         )
     if fetch_url.strip():
-        tools.append(WEB_FETCH_TOOL)
-        handlers["web_fetch"] = partial(
-            web_fetch, _url=fetch_url.strip(), _timeout=timeout, _sink=sink
+        specs.append(
+            ToolSpec.from_schema(
+                WEB_FETCH_TOOL,
+                partial(web_fetch, _url=fetch_url.strip(), _timeout=timeout, _sink=sink),
+            )
         )
-    return tools, handlers
+    return ToolSet.of(*specs)

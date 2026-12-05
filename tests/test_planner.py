@@ -114,7 +114,7 @@ class RoutedPlanPathTests(unittest.TestCase):
             settings, plan_target=".task/plans/plan.md", task_root=self.storage
         )
 
-        agent.handlers["write_file"](path=".task/plans/plan.md", content="# plan\n")
+        (agent.handlers or {})["update_plan"](content="# plan\n")
 
         self.assertTrue((self.storage / "plans" / "plan.md").is_file())
         self.assertFalse((self.workspace / "plans").exists())
@@ -210,7 +210,7 @@ class PlannerAgentTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
 
-    def test_toolset_is_read_only_plus_write_file(self) -> None:
+    def test_toolset_is_read_only_plus_update_plan(self) -> None:
         agent = planner.build_planner(
             _settings(
                 llm_agent_dir=self.agent_dir,
@@ -223,8 +223,15 @@ class PlannerAgentTests(unittest.TestCase):
 
         self.assertEqual(names, list(planner.PLANNER_TOOL_NAMES))
         self.assertEqual(set(agent.handlers or {}), set(planner.PLANNER_TOOL_NAMES))
-        # Nothing destructive reaches the planner.
-        for forbidden in ("edit_file", "delete_path", "move_path", "create_directory"):
+        # Nothing destructive reaches the planner, and no generic write either.
+        for forbidden in (
+            "write_file",
+            "edit_file",
+            "delete_path",
+            "move_path",
+            "create_directory",
+            "exec_command",
+        ):
             self.assertNotIn(forbidden, agent.handlers or {})
 
     def test_web_tools_are_omitted_without_endpoints(self) -> None:
@@ -237,6 +244,35 @@ class PlannerAgentTests(unittest.TestCase):
         self.assertNotIn("web_fetch", names)
         self.assertEqual(set(agent.handlers or {}), set(names))
 
+    def test_deny_reaches_the_planner(self) -> None:
+        agent = planner.build_planner(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                web_search_url="http://s/search",
+                llm_agent_tool_deny="web_search,update_plan",
+            ),
+            plan_target="plans/p.md",
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("web_search", names)
+        self.assertNotIn("update_plan", names)
+        self.assertIn("read_file", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_only_cannot_widen_the_planner_policy(self) -> None:
+        agent = planner.build_planner(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_only="delete_path,read_file",
+            ),
+            plan_target="plans/p.md",
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        # delete_path is not in the planner's own policy, so requesting it adds nothing.
+        self.assertEqual(names, ["read_file"])
+
     def test_instructions_name_the_exact_plan_file(self) -> None:
         agent = planner.build_planner(
             _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
@@ -244,6 +280,25 @@ class PlannerAgentTests(unittest.TestCase):
         self.assertIn("plans/p.md", agent.instructions)
         self.assertIn("## Steps", agent.instructions)
         self.assertIn("do not execute the task", agent.instructions.lower())
+        self.assertIn("update_plan", agent.instructions)
+        self.assertNotIn("write_file", agent.instructions)
+
+    def test_update_plan_writes_the_plan_and_nothing_else(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+
+        handlers = agent.handlers or {}
+        self.assertIn("update_plan", handlers)
+        # There is no generic write, so the planner cannot create a stray file.
+        self.assertNotIn("write_file", handlers)
+        handlers["update_plan"](content="## Goal\n\nship it")
+
+        self.assertTrue((self.agent_dir / "plans" / "p.md").is_file())
+        self.assertEqual(
+            sorted(entry.name for entry in self.agent_dir.rglob("*") if entry.is_file()),
+            ["p.md"],
+        )
 
     def test_planner_budgets_are_separate_from_the_executor(self) -> None:
         agent = planner.build_planner(
@@ -398,6 +453,28 @@ class PlanInstructionsTests(unittest.TestCase):
 
         self.assertIn("may revise the plan", text)
         self.assertIn("never rewrite the state file", text)
+
+
+class PlannerPromptTests(unittest.TestCase):
+    def test_prompt_frames_the_goal_before_it(self) -> None:
+        goal = "Produce `schedule.csv` and execute your solver."
+
+        text = planner.planner_prompt(goal)
+
+        self.assertTrue(text.startswith(planner.PLANNER_PROMPT_PREAMBLE))
+        self.assertLess(text.index(planner.PLANNER_PROMPT_PREAMBLE), text.index(goal))
+
+    def test_prompt_keeps_the_goal_verbatim(self) -> None:
+        goal = "| ID | Task |\n|---|---|\n| A | Architecture |"
+
+        self.assertIn(goal, planner.planner_prompt(goal))
+
+    def test_prompt_without_a_goal_is_only_the_frame(self) -> None:
+        self.assertEqual(planner.planner_prompt("  \n\t"), planner.PLANNER_PROMPT_PREAMBLE)
+
+    def test_frame_says_the_instructions_are_not_for_the_planner(self) -> None:
+        self.assertIn("ONLY make a plan", planner.PLANNER_PROMPT_PREAMBLE)
+        self.assertIn("Do not start executing it", planner.PLANNER_PROMPT_PREAMBLE)
 
 
 if __name__ == "__main__":

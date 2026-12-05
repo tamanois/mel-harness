@@ -11,11 +11,13 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from functools import partial
 from pathlib import Path
 from stat import S_IMODE
 from typing import Any
 
 from tools.files.paths import MAX_READ_BYTES, MAX_WRITE_BYTES, PathSandbox
+from tools.spec import ToolSet, ToolSpec
 
 CHECKLIST_ITEM = re.compile(
     r"^(?P<indent>\s*)(?P<bullet>[-*])\s+\[(?P<mark>[ xX])\]\s*(?P<text>.*)$"
@@ -51,6 +53,11 @@ CHECKLIST_TOOL: dict[str, Any] = {
         },
     },
 }
+
+
+def checklist_tool(sandbox: PathSandbox) -> ToolSet:
+    """The checklist tool, bound to the sandbox holding the plan's state file."""
+    return ToolSet.of(ToolSpec.from_schema(CHECKLIST_TOOL, partial(tick_checklist_item, sandbox)))
 
 
 def tick_checklist_item(

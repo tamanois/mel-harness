@@ -22,25 +22,30 @@ from core.config import Settings
 from core.text import slug
 from tools.files import FileTools, operations
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
+from tools.files.plan import plan_tool
 from tools.files.router import TASK_PREFIX, RoutedSandbox
-from tools.web import GET_TIME_TOOL, get_time, web_toolset
+from tools.policy import ToolPolicy, apply_overrides, resolve
+from tools.web import clock_tool, web_tools
 
 LOGGER = logging.getLogger(__name__)
 
 PLAN_PREFIX = "plan"
 PLAN_TIMESTAMP_FORMAT = "%Y-%m-%d-%H%M"
 
-#: File tools the planner may call: read-only lookups plus ``write_file`` for the plan.
-PLANNER_FILE_TOOLS: tuple[str, ...] = (
+#: Every tool the planner may use, in the order they are offered: clock, web, files, plan.
+PLANNER_TOOL_NAMES: tuple[str, ...] = (
+    "get_time",
+    "web_search",
+    "web_fetch",
     "list_files",
     "search_names",
     "search_content",
     "read_file",
-    "write_file",
+    "update_plan",
 )
 
-#: Every tool name the planner session declares when both endpoints are configured.
-PLANNER_TOOL_NAMES: tuple[str, ...] = ("get_time", "web_search", "web_fetch", *PLANNER_FILE_TOOLS)
+#: Read-only: no edit, delete, move, shell, memory or investigation tools.
+PLANNER_POLICY = ToolPolicy(allow=frozenset(PLANNER_TOOL_NAMES))
 
 PLANNER_INSTRUCTIONS = """\
 You are a planning agent. You do not execute the task: you produce the plan another agent will follow.
@@ -64,18 +69,35 @@ What can go wrong, and how to detect it.
 ## Verification
 How to prove the task is done.
 
-Write the complete plan to {plan_path} with write_file, using that exact path and no other.
-If that file already exists, pass overwrite=true; never delete a file to make room for it.
-Then reply with the same plan as your final message: Markdown only, nothing before or after it.
+Persist complete plan with the update_plan tool. It takes no path: it always targets
+{plan_path}, and it is the only file you can write. ``mode="replace"`` creates the file if it is
+missing and replaces it whole, so send the entire document when you revise it; ``mode="append"``
+adds a section at the end. Then reply with the same plan as your final message: Markdown only,
+nothing before or after it.
 
 Rules:
 - Ordinary paths (`report.pdf`, `project/`, …) are the shared user workspace: read them freely.
-- Write only the plan, and write it under `.task/`, never into the shared workspace.
+- Your only write is `update_plan`, and it can reach nothing but the plan file; you cannot create
+  another file, so do not try.
 - Do not copy or move user files into `.task/`; never browse `.task/` for project data.
-- Do not start the work: no edits, no deletes, no write_file calls other than the plan.
+- Do not execute the plan: the plan is your only output.
 - Do not ask questions; record open points under Risks.
 - Be concrete. Another agent must be able to execute the steps line by line.
 """
+
+
+#: Prefix for the planner's user message: the goal is input to plan, not an order to execute.
+PLANNER_PROMPT_PREAMBLE = """\
+Below is the user's task request. ONLY make a plan (like described earlier) that will serve as a guide to accomplish it; Do not start executing it.
+"""
+
+
+def planner_prompt(goal: str) -> str:
+    """Frame the goal as planning input, so its instructions read as work to plan."""
+    body = goal.strip()
+    if not body:
+        return PLANNER_PROMPT_PREAMBLE
+    return f"{PLANNER_PROMPT_PREAMBLE}\n---\n\n{body}\n"
 
 
 @dataclass(slots=True)
@@ -156,34 +178,6 @@ def latest_plan(
         return None
     newest = max(candidates, key=lambda entry: (entry.stat().st_mtime, entry.name))
     return sandbox.relative(newest)
-
-
-def stray_plans(sandbox: PathSandbox, plan_target: str, *, since: float) -> list[str]:
-    """Plan files written during the run that are not the target it was given.
-
-    A small model sometimes ignores the requested path; surfaces that instead of
-    leaving two plans where one was expected.
-    """
-    folder, _, _ = plan_target.rpartition("/")
-    directory = folder or "."
-    lexical, _ = sandbox.resolve(directory)
-    if not lexical.is_dir():
-        return []
-
-    strays: list[str] = []
-    for entry in sorted(lexical.glob(f"{PLAN_PREFIX}-*.md")):
-        if not entry.is_file():
-            continue
-        try:
-            modified = entry.stat().st_mtime
-        except OSError:
-            continue
-        if modified < since:
-            continue
-        relative = sandbox.relative(entry)
-        if relative != plan_target:
-            strays.append(relative)
-    return strays
 
 
 def read_plan(sandbox: PathSandbox, plan_target: str) -> str:
@@ -332,18 +326,24 @@ def plan_instructions(plan_target: str, state_target: str) -> str:
 def build_planner(
     settings: Settings, *, plan_target: str, task_root: str | Path | None = None
 ) -> Agent:
-    """Read-only planning agent; ``write_file`` exists so it can save the plan itself."""
+    """Read-only planning agent whose single write, ``update_plan``, is the plan file."""
     file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
-    file_handlers = file_tools.handlers
-    web_tools, web_handlers = web_toolset(
-        settings.web_search_url, settings.web_fetch_url, timeout=settings.web_timeout
+    candidates = clock_tool().merge(
+        web_tools(
+            settings.web_search_url,
+            settings.web_fetch_url,
+            timeout=settings.web_timeout,
+        ),
+        file_tools.toolset(),
+        # The planner's only write: it takes no path and can only reach the plan file.
+        plan_tool(file_tools.sandbox, plan_target),
     )
-    handlers = {
-        "get_time": get_time,
-        **web_handlers,
-        **{name: file_handlers[name] for name in PLANNER_FILE_TOOLS},
-    }
-    tools = [GET_TIME_TOOL, *web_tools, *_file_schemas(file_tools.tools)]
+    policy = apply_overrides(
+        PLANNER_POLICY,
+        only=settings.llm_agent_tool_only,
+        deny=settings.llm_agent_tool_deny,
+    )
+    toolset = resolve(candidates, policy, label="planner")
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.llm_agent_plan_max_loop,
@@ -353,16 +353,6 @@ def build_planner(
         model_kwargs["temperature"] = settings.default_temperature
     return Agent(
         instructions=planner_instructions(plan_target),
-        tools=tools,
-        handlers=handlers,
+        toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
     )
-
-
-def _file_schemas(schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Only the file schemas the planner is allowed to call."""
-    return [
-        schema
-        for schema in schemas
-        if str((schema.get("function") or {}).get("name")) in PLANNER_FILE_TOOLS
-    ]

@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from tools.spec import ToolSet, ToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agents.memory import MemoryStore
@@ -45,6 +48,13 @@ INVESTIGATE_TOOL: dict[str, Any] = {
 
 _HEADING = re.compile(r"^#{1,6}\s*(?P<title>.+?)\s*$")
 _BULLET = re.compile(r"^\s*[-*]\s+(?P<text>.+?)\s*$")
+
+
+def investigate_tool(
+    runner: Callable[[str], "str | RunResult"], store: "MemoryStore"
+) -> ToolSet:
+    """The investigate tool, bound to its runner and the memory store findings land in."""
+    return ToolSet.of(ToolSpec.from_schema(INVESTIGATE_TOOL, partial(investigate, runner, store)))
 
 
 def investigate(
