@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master, dev]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Filter changed paths (skip non-code PRs)
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          token: ${{ github.token }}
+          base: ${{ github.event.pull_request.base.ref }}
+          filters: |
+            code:
+              - '*.py'
+              - 'requirements*.txt'
+              - '.python-version'
+              - 'tests/**/*.py'
+              - 'pyproject.toml'
+
+      - name: Show filter result
+        if: steps.filter.outputs.code != 'true'
+        run: |
+          echo "::notice::Only non-code files changed — tests/build will be skipped."
+          echo "Changed path groups:"
+          for f in ${{ join(steps.filter.outputs.changes, ' ') }}; do
+            echo "  $f = true"
+          done
+
+      - name: Skip workflow (no Python changes)
+        if: steps.filter.outputs.code != 'true'
+        run: |
+          echo "Skipping CI — only documentation/readme/gitignore/pr-comment files changed."
+          exit 0
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install --upgrade pip setuptools wheel
+          pip install -r requirements.txt
+
+      - name: Verify every Python file compiles (build check)
+        run: |
+          . .venv/bin/activate
+          echo "=== compileall — all .py files in the tree ==="
+          python -m compileall -q . 2>&1 || { echo "Compilation failed"; exit 1; }
+
+      - name: Run unit tests
+        run: |
+          . .venv/bin/activate
+          echo "=== unittest discover ==="
+          python -m unittest discover -s tests -v 2>&1
