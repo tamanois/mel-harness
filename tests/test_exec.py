@@ -16,6 +16,7 @@ from unittest import mock
 
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
+from core import prompt as prompt_io
 from core.config import Settings
 from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
@@ -152,7 +153,7 @@ class ExecHandlerTests(unittest.TestCase):
         stdin.isatty.return_value = True
         stdin.readline.return_value = "y\n"
         with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
-            authorization.select, "select", return_value=([stdin], [], [])
+            prompt_io.select, "select", return_value=([stdin], [], [])
         ), redirect_stdout(out):
             outcome = authorization.prompt_approval(
                 {

@@ -736,6 +736,29 @@ class PlanPhaseTests(unittest.TestCase):
         self.assertIsNotNone(plan)
         self.assertIn("# Plan", out.getvalue())
 
+    def test_plan_phase_refines_a_draft_with_answers(self) -> None:
+        session = self._session(file_text="# refined\n", answer="# refined\n")
+        base = planner.Plan(path="plans/p.md", text="# draft", state="plans/p.state.md")
+        answers = [planner.PlanAnswer("q", "JSON", "option", True)]
+
+        with self._patched(session), redirect_stdout(io.StringIO()):
+            _, plan = run_agent._plan_phase(
+                self._settings(),
+                "goal",
+                report_text=False,
+                target=base.path,
+                base=base,
+                answers=answers,
+            )
+
+        sent = session.send.call_args.args[0]
+        self.assertIn("User decisions", sent)
+        self.assertIn("JSON", sent)
+        self.assertIn("# draft", sent)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan.text, "# refined\n")
+
     def test_plan_status_comes_from_the_state_file(self) -> None:
         path = self.agent_dir / "plans" / "p.state.md"
         path.parent.mkdir(parents=True)
@@ -762,6 +785,298 @@ class PlanPhaseTests(unittest.TestCase):
             )
 
         self.assertEqual(out.getvalue(), "")
+
+
+class CollectAnswersTests(unittest.TestCase):
+    def _questions(self) -> list[planner.PlanQuestion]:
+        return [
+            planner.PlanQuestion(
+                question="Which format?",
+                options=(
+                    planner.PlanOption("Markdown", True),
+                    planner.PlanOption("JSON"),
+                ),
+            )
+        ]
+
+    def test_blank_accepts_the_recommended_option(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            answers = run_agent._collect_answers(self._questions(), input_fn=lambda _: "")
+
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0].answer, "Markdown")
+        self.assertEqual(answers[0].source, "recommended")
+        self.assertFalse(answers[0].changed)
+
+    def test_a_number_selects_that_option_and_marks_a_change(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            answers = run_agent._collect_answers(self._questions(), input_fn=lambda _: "2")
+
+        self.assertEqual(answers[0].answer, "JSON")
+        self.assertEqual(answers[0].source, "option")
+        self.assertTrue(answers[0].changed)
+
+    def test_equals_prefix_is_a_custom_answer(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            answers = run_agent._collect_answers(self._questions(), input_fn=lambda _: "=YAML")
+
+        self.assertEqual(answers[0].answer, "YAML")
+        self.assertEqual(answers[0].source, "custom")
+        self.assertTrue(answers[0].changed)
+
+    def test_free_text_is_a_custom_answer(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            answers = run_agent._collect_answers(self._questions(), input_fn=lambda _: "YAML")
+
+        self.assertEqual(answers[0].answer, "YAML")
+        self.assertTrue(answers[0].changed)
+
+    def test_eof_keeps_the_answers_already_given(self) -> None:
+        questions = self._questions() * 2
+        values = iter(["", EOFError()])
+
+        def fake_input(_: str) -> str:
+            value = next(values)
+            if isinstance(value, EOFError):
+                raise value
+            return value
+
+        with redirect_stdout(io.StringIO()):
+            answers = run_agent._collect_answers(questions, input_fn=fake_input)
+
+        self.assertEqual(len(answers), 1)
+
+    def test_a_timed_out_question_takes_the_recommended_option(self) -> None:
+        def timed_out(_: str) -> str:
+            raise TimeoutError
+
+        out = io.StringIO()
+        with self.assertLogs("agent.run", level="WARNING") as logs, redirect_stdout(out):
+            answers = run_agent._collect_answers(
+                self._questions(), timeout=30, input_fn=timed_out
+            )
+
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0].answer, "Markdown")
+        self.assertEqual(answers[0].source, "recommended")
+        self.assertFalse(answers[0].changed)
+        self.assertIn("within 30s", "\n".join(logs.output))
+        self.assertIn("Times out in 30s", out.getvalue())
+
+    def test_a_timed_out_question_is_followed_by_the_next_one(self) -> None:
+        values = iter([TimeoutError(), "2"])
+
+        def fake_input(_: str) -> str:
+            value = next(values)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        with redirect_stdout(io.StringIO()):
+            answers = run_agent._collect_answers(
+                self._questions() * 2, timeout=30, input_fn=fake_input
+            )
+
+        self.assertEqual([answer.answer for answer in answers], ["Markdown", "JSON"])
+        self.assertEqual(answers[0].source, "recommended")
+        self.assertEqual(answers[1].source, "option")
+
+    def test_the_reader_blocks_when_the_timeout_is_disabled(self) -> None:
+        self.assertIs(run_agent._prompt_reader(0), input)
+
+    def test_the_reader_blocks_when_stdin_cannot_be_polled(self) -> None:
+        with mock.patch.object(run_agent.prompt_io, "can_time_out", return_value=False):
+            self.assertIs(run_agent._prompt_reader(30), input)
+
+    def test_the_reader_reports_a_timeout_and_end_of_stream(self) -> None:
+        with mock.patch.object(run_agent.prompt_io, "can_time_out", return_value=True), \
+                redirect_stdout(io.StringIO()):
+            read = run_agent._prompt_reader(30)
+            with mock.patch.object(run_agent.prompt_io, "read_line", return_value=None):
+                with self.assertRaises(TimeoutError):
+                    read("> ")
+            with mock.patch.object(run_agent.prompt_io, "read_line", return_value=""):
+                with self.assertRaises(EOFError):
+                    read("> ")
+
+    def test_the_reader_returns_the_line_without_its_newline(self) -> None:
+        with mock.patch.object(run_agent.prompt_io, "can_time_out", return_value=True), \
+                mock.patch.object(
+                    run_agent.prompt_io, "read_line", return_value="=YAML\n"
+                ), redirect_stdout(io.StringIO()):
+            read = run_agent._prompt_reader(30)
+            self.assertEqual(read("> "), "=YAML")
+
+
+class InteractivePlanRefinementTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.goal = "build it"
+        self.draft = planner.Plan(path="plans/p.md", text="# draft")
+
+    def _question(self) -> planner.PlanQuestion:
+        return planner.PlanQuestion(
+            question="Which format?",
+            options=(planner.PlanOption("Markdown", True), planner.PlanOption("JSON")),
+        )
+
+    def _changed(self) -> planner.PlanAnswer:
+        return planner.PlanAnswer(
+            question="Which format?", answer="JSON", source="option", changed=True
+        )
+
+    def test_non_tty_skips_the_questionnaire(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = False
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(run_agent, "_generate_plan_questions") as generate, \
+                self.assertLogs("agent.run", level="WARNING") as logs, \
+                redirect_stderr(io.StringIO()):
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIsNone(result)
+        generate.assert_not_called()
+        self.assertIn("not a TTY", "\n".join(logs.output))
+
+    def test_no_questions_keep_the_draft_without_a_replan(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(run_agent, "_generate_plan_questions", return_value=[]), \
+                mock.patch.object(run_agent, "_plan_phase") as phase:
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIsNone(result)
+        phase.assert_not_called()
+
+    def test_all_recommended_answers_still_replan(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        answer = planner.PlanAnswer(
+            question="Which format?", answer="Markdown", source="recommended", changed=False
+        )
+        refined = planner.Plan(path=self.draft.path, text="# refined")
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(
+                    run_agent, "_generate_plan_questions", return_value=[self._question()]
+                ), \
+                mock.patch.object(run_agent, "_collect_answers", return_value=[answer]), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(mock.Mock(), refined)
+                ) as phase:
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIs(result, refined)
+        phase.assert_called_once()
+        self.assertEqual(phase.call_args.kwargs["answers"], [answer])
+
+    def test_the_configured_timeout_reaches_the_questionnaire(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(
+                    run_agent, "_generate_plan_questions", return_value=[self._question()]
+                ), \
+                mock.patch.object(
+                    run_agent, "_collect_answers", return_value=[]
+                ) as collect:
+            run_agent._interactive_plan_refinement(
+                _settings(llm_agent_plan_answer_timeout=45), self.goal, self.draft
+            )
+
+        self.assertEqual(collect.call_args.kwargs["timeout"], 45)
+
+    def test_no_answers_keep_the_draft(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(
+                    run_agent, "_generate_plan_questions", return_value=[self._question()]
+                ), \
+                mock.patch.object(run_agent, "_collect_answers", return_value=[]), \
+                mock.patch.object(run_agent, "_plan_phase") as phase:
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIsNone(result)
+        phase.assert_not_called()
+
+    def test_a_changed_answer_replans_the_same_file(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        refined = planner.Plan(path=self.draft.path, text="# refined")
+        answer = self._changed()
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(
+                    run_agent, "_generate_plan_questions", return_value=[self._question()]
+                ), \
+                mock.patch.object(run_agent, "_collect_answers", return_value=[answer]), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(mock.Mock(), refined)
+                ) as phase:
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIs(result, refined)
+        self.assertEqual(phase.call_args.kwargs["target"], self.draft.path)
+        self.assertEqual(phase.call_args.kwargs["base"], self.draft)
+        self.assertEqual(phase.call_args.kwargs["answers"], [answer])
+
+    def test_a_failed_replan_keeps_the_draft(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(
+                    run_agent, "_generate_plan_questions", return_value=[self._question()]
+                ), \
+                mock.patch.object(
+                    run_agent, "_collect_answers", return_value=[self._changed()]
+                ), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=(None, None)), \
+                self.assertLogs("agent.run", level="WARNING"), \
+                redirect_stderr(io.StringIO()):
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIsNone(result)
+
+    def test_generation_failure_keeps_the_draft(self) -> None:
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("sys.stdin", stdin), \
+                mock.patch.object(
+                    run_agent,
+                    "_generate_plan_questions",
+                    side_effect=ValueError("bad json"),
+                ), \
+                self.assertLogs("agent.run", level="WARNING"), \
+                redirect_stderr(io.StringIO()):
+            result = run_agent._interactive_plan_refinement(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertIsNone(result)
+
+    def test_generate_questions_uses_json_mode(self) -> None:
+        client = mock.Mock()
+        client.complete.return_value = mock.Mock(text='{"questions":[]}')
+        with mock.patch.object(run_agent, "LLMClient", return_value=client):
+            questions = run_agent._generate_plan_questions(
+                _settings(), self.goal, self.draft
+            )
+
+        self.assertEqual(questions, [])
+        self.assertEqual(
+            client.complete.call_args.kwargs["response_format"], {"type": "json_object"}
+        )
 
 
 class PlanModeDispatchTests(unittest.TestCase):
@@ -835,6 +1150,28 @@ class PlanModeDispatchTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
 
+    def test_only_mode_refines_before_stopping(self) -> None:
+        draft = planner.Plan(path=".task/plans/plan-x.md", text="# draft")
+        refined = planner.Plan(path=".task/plans/plan-x.md", text="# refined")
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# plan", elapsed_ms=500.0)
+        with mock.patch.object(run_agent, "build_session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, draft)
+                ), \
+                mock.patch.object(
+                    run_agent, "_interactive_plan_refinement", return_value=refined
+                ) as refine, \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(
+                self._settings("only", llm_agent_plan_interactive=True), {}
+            )
+
+        self.assertEqual(code, 0)
+        refine.assert_called_once()
+        build.assert_not_called()
+        self.assertIn("--resume --task-id", out.getvalue())
+
     def test_auto_mode_seeds_the_state_file_and_protects_it(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
@@ -867,6 +1204,33 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertIn(
             "total elapsed=2.5s (plan=500ms goal=1.0s reconcile=1.0s)", out.getvalue()
         )
+
+    def test_auto_mode_refines_before_seeding_the_state(self) -> None:
+        draft = planner.Plan(
+            path=".task/plans/plan-x.md", text="# draft\n\n## Steps\n1. old\n"
+        )
+        refined = planner.Plan(
+            path=".task/plans/plan-x.md", text="# refined\n\n## Steps\n1. new\n"
+        )
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# plan", elapsed_ms=500.0)
+        with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, draft)
+                ), \
+                mock.patch.object(
+                    run_agent, "_interactive_plan_refinement", return_value=refined
+                ) as refine, \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings("auto", llm_agent_plan_interactive=True), {}
+            )
+
+        self.assertEqual(code, 0)
+        refine.assert_called_once()
+        extra = build.call_args.kwargs["extra_instructions"]
+        self.assertIn("Progress: 0/1 done.", extra)
+        self.assertIn('Next: "new"', extra)
 
     def test_auto_mode_reconciles_the_open_plan_after_the_goal(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
@@ -933,6 +1297,20 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 2)
         build.assert_not_called()
         self.assertEqual(self.turns, [])
+
+    def test_existing_mode_does_not_ask_plan_questions(self) -> None:
+        plan = planner.Plan(path=".task/plans/plan-x.md", text="# plan")
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=plan), \
+                mock.patch.object(run_agent, "_interactive_plan_refinement") as refine, \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings("existing", llm_agent_plan_interactive=True), {}
+            )
+
+        self.assertEqual(code, 0)
+        refine.assert_not_called()
 
     def test_review_mode_replaces_the_reconcile_turn(self) -> None:
         review_run = RunResult(status=RunStatus.COMPLETED, text="reviewed", elapsed_ms=200.0)

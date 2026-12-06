@@ -262,6 +262,109 @@ class ReplanPromptTests(unittest.TestCase):
         self.assertIn("# plan", prompt)
 
 
+class QuestionPromptTests(unittest.TestCase):
+    def test_frames_the_goal_as_planning_input(self) -> None:
+        prompt = planner.question_prompt("do the thing", "# Plan\n\n## Steps\n1. go", 3)
+
+        self.assertIn("do the thing", prompt)
+        self.assertIn("# Plan", prompt)
+        self.assertIn("at most 3", prompt)
+        self.assertIn("do not execute the task", prompt.lower())
+        self.assertIn('"questions"', prompt)
+
+    def test_empty_inputs_are_rendered_explicitly(self) -> None:
+        prompt = planner.question_prompt("", "", 5)
+
+        self.assertIn("(no goal text)", prompt)
+        self.assertIn("(the plan file is empty)", prompt)
+
+
+class ParseQuestionsTests(unittest.TestCase):
+    def test_reads_question_options_and_recommended_flag(self) -> None:
+        raw = (
+            '{"questions":[{"question":"Which format?","options":'
+            '[{"text":"Markdown"},{"text":"JSON","recommended":true}]}]}'
+        )
+
+        questions = planner.parse_questions(raw, 5)
+
+        self.assertEqual(len(questions), 1)
+        self.assertEqual(questions[0].question, "Which format?")
+        self.assertEqual(
+            [option.text for option in questions[0].options], ["Markdown", "JSON"]
+        )
+        self.assertFalse(questions[0].options[0].recommended)
+        self.assertTrue(questions[0].options[1].recommended)
+
+    def test_defaults_the_first_option_to_recommended(self) -> None:
+        raw = '{"questions":[{"question":"q","options":[{"text":"a"},{"text":"b"}]}]}'
+
+        questions = planner.parse_questions(raw, 5)
+
+        self.assertTrue(questions[0].options[0].recommended)
+
+    def test_truncates_the_batch_to_the_cap(self) -> None:
+        raw = (
+            '{"questions":['
+            '{"question":"q1","options":[{"text":"a"}]},'
+            '{"question":"q2","options":[{"text":"b"}]}'
+            "]}"
+        )
+
+        self.assertEqual(len(planner.parse_questions(raw, 1)), 1)
+
+    def test_strips_a_markdown_fence(self) -> None:
+        raw = '```json\n{"questions":[{"question":"q","options":[{"text":"a"}]}]}\n```'
+
+        questions = planner.parse_questions(raw, 5)
+
+        self.assertEqual(len(questions), 1)
+
+    def test_missing_questions_list_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            planner.parse_questions("{}", 5)
+
+    def test_invalid_json_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            planner.parse_questions("not json", 5)
+
+    def test_drops_malformed_entries(self) -> None:
+        raw = (
+            '{"questions":['
+            '{"question":"","options":[{"text":"a"}]},'
+            '{"question":"no options","options":[]},'
+            '{"question":"good","options":[{"text":"x"}]}'
+            "]}"
+        )
+
+        questions = planner.parse_questions(raw, 5)
+
+        self.assertEqual([question.question for question in questions], ["good"])
+
+
+class RefinePromptTests(unittest.TestCase):
+    def test_includes_the_draft_and_the_answers(self) -> None:
+        answers = [
+            planner.PlanAnswer(
+                question="Which format?", answer="JSON", source="option", changed=True
+            )
+        ]
+
+        prompt = planner.refine_prompt("ship it", "# plan", answers)
+
+        self.assertIn("ship it", prompt)
+        self.assertIn("# plan", prompt)
+        self.assertIn("Which format?", prompt)
+        self.assertIn("JSON", prompt)
+        self.assertIn("update_plan", prompt)
+
+    def test_empty_goal_keeps_the_existing_goal(self) -> None:
+        prompt = planner.refine_prompt("", "# plan", [])
+
+        self.assertIn("goal is unchanged", prompt)
+        self.assertIn("(no answers)", prompt)
+
+
 class PlannerAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

@@ -149,7 +149,7 @@ A blank endpoint removes its tool from the agent, planner and sub-agent toolsets
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MAX_AGENT_LOOP` | `200` | Hard stop after this many assistant/model turns in one agent run |
+| `MAX_AGENT_LOOP` | `500` | Hard stop after this many assistant/model turns in one agent run |
 | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft cap per assistant turn: extra calls in that turn are rejected. No run-wide cap |
 | `MAX_CONSECUTIVE_TOOL_ERRORS` | `3` | Soft: inject a reminder after N failures within one assistant turn (resets each turn) |
 | `MAX_IDENTICAL_TOOL_CALLS` | `4` | Soft: block identical calls repeated within one assistant turn (resets each turn) |
@@ -209,9 +209,12 @@ Planner budgets are separate from the executor's, so a runaway planner cannot st
 | --- | --- | --- |
 | `LLM_AGENT_PLAN_MODE` | `off` | Planning phase: `off`, `only`, `auto` or `existing` (ignored on resume) |
 | `LLM_AGENT_REPLAN` | `false` | On resume: regenerate the plan from the existing plan, state, workspace and goal instead of reusing it |
+| `LLM_AGENT_PLAN_INTERACTIVE` | `false` | After drafting, ask up to N clarifying questions (recommended option or free text) and replan once with the answers |
+| `LLM_AGENT_PLAN_MAX_QUESTIONS` | `5` | Maximum questions one interactive plan refinement may ask |
+| `LLM_AGENT_PLAN_ANSWER_TIMEOUT` | `120` | Seconds to wait for each answer before taking the recommended option; `0` waits forever |
 | `LLM_AGENT_PLAN_DIR` | `plans` | Directory under this task's `.task/` storage holding plan files |
 | `LLM_AGENT_PLAN_FILE` | empty | Exact plan path (`.task/`-relative); pins which plan `existing` loads |
-| `LLM_AGENT_PLAN_MAX_LOOP` | `8` | Assistant turns the planner may take (separate budget) |
+| `LLM_AGENT_PLAN_MAX_LOOP` | `20` | Assistant turns the planner may take (separate budget) |
 | `LLM_AGENT_PLAN_MAX_CALLS` | `20` | Tool executions the planner may make per assistant turn (resets each turn; separate budget) |
 | `LLM_AGENT_PLANNER_MODEL` | empty → `MODEL_NAME` | Model used by the planner |
 | `LLM_AGENT_PLANNER_API_BASE` | empty → `API_BASE` | Base URL used by the planner |
@@ -245,7 +248,7 @@ investigated instead of failing.
 | `LLM_AGENT_TASK_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the task reviewer |
 | `LLM_AGENT_TASK_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the task reviewer |
 | `LLM_AGENT_TASK_REVIEWER_MAX_TOKENS` | `0` | Completion token cap for one review turn; `0` leaves the provider default (unlimited) and sends no `max_tokens` |
-| `LLM_AGENT_TASK_REVIEWER_MAX_LOOP` | `10` | Assistant turns one review may take; one extra no-tools turn then asks for the final assessment |
+| `LLM_AGENT_TASK_REVIEWER_MAX_LOOP` | `20` | Assistant turns one review may take; one extra no-tools turn then asks for the final assessment |
 | `LLM_AGENT_TASK_REVIEWER_MAX_CALLS` | `20` | Tool executions per assistant turn (resets each turn) |
 | `LLM_AGENT_TASK_REVIEWER_MAX_ROUNDS` | `1` | Fix rounds `fix` mode may run |
 
@@ -268,7 +271,7 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the security reviewer |
 | `LLM_AGENT_REVIEWER_READ_FILES` | `true` | Let the reviewer read files a command references (`read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
 | `LLM_AGENT_REVIEWER_JSON_FORMAT` | `true` | Send `response_format={"type": "json_object"}` on the reviewer's verdict turn; disable only for a provider that rejects `response_format` |
-| `LLM_AGENT_REVIEWER_MAX_TOKENS` | `2000` | Completion token cap for one review turn; the answer is a short JSON verdict |
+| `LLM_AGENT_REVIEWER_MAX_TOKENS` | `10000` | Completion token cap for one review turn; the answer is a short JSON verdict |
 | `LLM_AGENT_REVIEWER_MAX_LOOP` | `6` | Tool-using assistant turns one review may take; one extra no-tools turn then forces the JSON verdict |
 | `LLM_AGENT_REVIEWER_MAX_CALLS` | `3` | Tool calls one review may make per assistant turn |
 
@@ -280,12 +283,12 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_CONTEXT_RESERVE_TOKENS` | `4096` | Room kept for the answer (clamped to half the window) |
 | `LLM_CONTEXT_COMPACT_RATIO` | `0.75` | Compact once the estimated prompt reaches this fraction |
 | `LLM_CONTEXT_ELIDE_RATIO` | `0.6` | Elide only near the budget; below it the context is append-only |
-| `LLM_CONTEXT_KEEP_LAST` | `6` | Assistant turns kept verbatim when compacting |
+| `LLM_CONTEXT_KEEP_LAST` | `10` | Assistant turns kept verbatim when compacting |
 | `LLM_CONTEXT_SUMMARY` | `true` | Consolidate the elided turns into a checkpoint before replacing context |
-| `LLM_CONTEXT_SUMMARY_MAX_WORDS` | `500` | Word budget for that checkpoint |
+| `LLM_CONTEXT_SUMMARY_MAX_WORDS` | `1000` | Word budget for that checkpoint |
 | `LLM_CONTEXT_SUMMARY_MODEL` | empty → `MODEL_NAME` | Model used for the checkpoint |
-| `LLM_TOOL_RESULT_MAX_CHARS` | `16000` | Cap for one tool result (`0` disables) |
-| `LLM_TOOL_RESULT_KEEP_LAST` | `6` | Recent tool results always kept (recency floor) |
+| `LLM_TOOL_RESULT_MAX_CHARS` | `20000` | Cap for one tool result (`0` disables) |
+| `LLM_TOOL_RESULT_KEEP_LAST` | `20` | Recent tool results always kept (recency floor) |
 | `LLM_TOOL_RESULT_KEEP_BYTES` | `24000` | Byte budget for kept tool results (`0` disables elision) |
 | `LLM_TOOL_RESULT_DEDUPE` | `true` | Reuse the earlier result for a repeated read |
 
@@ -296,7 +299,7 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_EVIDENCE_DIR` | `evidence` | Persisted `web_fetch` payloads (readable as `.task/evidence/`) |
 | `LLM_AGENT_MEMORY_DIR` | `memory` | Findings store and its `working_memory.md` view (under the task runtime) |
 | `LLM_AGENT_JOURNAL_DIR` | `journal` | Append-only JSONL execution journal (under the task runtime; empty disables) |
-| `LLM_AGENT_SUBAGENT_MAX_LOOP` | `8` | Assistant turns a delegated investigation may take |
+| `LLM_AGENT_SUBAGENT_MAX_LOOP` | `20` | Assistant turns a delegated investigation may take |
 | `LLM_AGENT_SUBAGENT_MAX_CALLS` | `20` | Tool calls a delegated investigation may make per assistant turn (resets each turn) |
 
 > `MODEL_NAME` must carry a provider prefix (`openai/…`, `anthropic/…`) unless it is a name litellm
@@ -412,7 +415,7 @@ exceptions are returned to the model as `{"role": "tool", "content": "{\"error\"
 
 | Guard | Default | Per-call override | Behavior |
 | --- | --- | --- | --- |
-| `max_agent_loop` | `200` | ✅ | Hard stop after this many assistant/model turns. |
+| `max_agent_loop` | `500` | ✅ | Hard stop after this many assistant/model turns. |
 | `max_tool_calls_per_loop` | `25` | ✅ | Soft: calls past this limit **in the same turn** are rejected; the run itself is uncapped. |
 | `max_consecutive_tool_errors` | `3` | ✅ | Soft: inject a reminder with the last error, **within one turn**; resets each turn and on any success. |
 | `max_identical_tool_calls` | `4` | ✅ | Soft: block identical calls repeated **within one turn**; the count resets every turn. |
@@ -482,7 +485,7 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--resume` | `LLM_AGENT_RESUME` | `false` | Continue the most recent task, reusing its plan and state |
 | `--task-id` | `LLM_AGENT_TASK_ID` | empty | Continue that specific task (implies `--resume`) |
 | `--replan` | `LLM_AGENT_REPLAN` | `false` | On resume, regenerate the plan from the existing one |
-| `--max-agent-loop` | `MAX_AGENT_LOOP` | `200` | Hard maximum assistant/model turns |
+| `--max-agent-loop` | `MAX_AGENT_LOOP` | `500` | Hard maximum assistant/model turns |
 | `--max-tool-calls-per-loop` | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft per-turn cap on tool calls |
 | `--max-stagnant-rounds` | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool/result cycle |
 | `--llm-agent-max-seconds` | `LLM_AGENT_MAX_SECONDS` | unset | Wall-clock budget for the loop |
@@ -630,6 +633,20 @@ workspace and the goal as its base, rewrites the same plan file, and the state f
 (ticks of steps still in the plan are kept). `--replan` is ignored on a fresh task and in
 review-only mode.
 
+Set `LLM_AGENT_PLAN_INTERACTIVE=true` to let the planner ask up to
+`LLM_AGENT_PLAN_MAX_QUESTIONS` clarifying questions after it drafts a plan. Each question carries
+concrete proposed answers with one marked recommended; pressing Enter accepts it, a number picks
+another option, and `=text` is a free-form answer. A question left unanswered for
+`LLM_AGENT_PLAN_ANSWER_TIMEOUT` seconds takes the recommended option and the questionnaire moves
+on, so a walk-away cannot hang the run before the goal turn (set it to `0` to wait forever).
+Once the user answers, the same plan file is
+revised once with `update_plan(mode="replace")` and the state file is seeded from the final
+version. Accepting the recommendations still triggers the refinement, because a recommendation can
+differ from what the draft already chose. The step runs
+only when a planning phase authors or revises a plan (fresh `only`/`auto` or `--replan`), is skipped
+when stdin is not a TTY, and any questionnaire or refinement failure keeps the draft instead of
+failing the run.
+
 Plans are named `plan-YYYY-MM-DD-HHMM-<goal-slug>.md` inside `LLM_AGENT_PLAN_DIR` (`plans/` by
 default) in this task's `.task/` storage, so the date, the time and a few words of the goal identify
 them at a glance (the model reads them as `.task/plans/…`). Before the
@@ -728,7 +745,7 @@ so the answer stays shaped. Set
 `LLM_AGENT_REVIEWER_READ_FILES=false` to keep a single tool-less turn; `LLM_AGENT_REVIEWER_JSON_FORMAT=false`
 turns the grammar constraint off for a provider that rejects `response_format`. It can be pointed at
 its own model, endpoint, key and context window (`LLM_AGENT_REVIEWER_*`), falling back to the
-executor's configuration, and its completion cap is `LLM_AGENT_REVIEWER_MAX_TOKENS` (default 2000).
+executor's configuration, and its completion cap is `LLM_AGENT_REVIEWER_MAX_TOKENS` (default 10000).
 Because a reviewer is advisory, it is biased to MEDIUM when it cannot
 establish the effect of a command (for example a file it was unable or not allowed to read).
 

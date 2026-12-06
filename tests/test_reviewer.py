@@ -98,7 +98,7 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertEqual(
             agent.model_kwargs,
             {
-                "max_tokens": 2_000,
+                "max_tokens": 10_000,
                 "response_format": {"type": "json_object"},
             },
         )
@@ -138,10 +138,10 @@ class ReviewerAgentTests(unittest.TestCase):
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
 
-    def test_the_completion_cap_defaults_to_two_thousand(self) -> None:
+    def test_the_completion_cap_defaults_to_ten_thousand(self) -> None:
         agent = build_reviewer(_settings(), self.workspace)
 
-        self.assertEqual(agent.model_kwargs["max_tokens"], 2_000)
+        self.assertEqual(agent.model_kwargs["max_tokens"], 10_000)
 
     def test_deny_removes_read_file(self) -> None:
         agent = build_reviewer(_settings(llm_agent_tool_deny="read_file"), self.workspace)

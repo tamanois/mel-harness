@@ -96,7 +96,7 @@ class Settings(BaseSettings):
 
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
-        default=200,
+        default=500,
         ge=1,
         description="Hard stop after this many assistant/model turns in one agent run.",
     )
@@ -254,6 +254,25 @@ class Settings(BaseSettings):
         "plan, state, workspace and goal instead of reusing it. Ignored on a fresh task and in "
         "review-only mode.",
     )
+    llm_agent_plan_interactive: bool = Field(
+        default=False,
+        description="After the planner drafts or revises a plan, ask the user up to "
+        "llm_agent_plan_max_questions clarifying questions and replan once with the answers. "
+        "Only applies when a planning phase runs (plan mode only/auto or --replan); skipped "
+        "when stdin is not a TTY.",
+    )
+    llm_agent_plan_max_questions: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of clarifying questions one interactive plan refinement "
+        "may ask; the model's batch is truncated to this.",
+    )
+    llm_agent_plan_answer_timeout: int = Field(
+        default=120,
+        ge=0,
+        description="Seconds to wait for one answer to an interactive plan question before "
+        "accepting the recommended option; 0 waits indefinitely.",
+    )
     llm_agent_plan_dir: str = Field(
         default="plans",
         description="Directory (relative to this task's .task/ storage) the planner writes plan "
@@ -265,7 +284,7 @@ class Settings(BaseSettings):
         "generated name; pins which plan 'existing' mode loads.",
     )
     llm_agent_plan_max_loop: int = Field(
-        default=8,
+        default=20,
         ge=1,
         description="Assistant turns the planner may take; kept separate from max_agent_loop so a "
         "runaway planner cannot starve the executor.",
@@ -341,7 +360,7 @@ class Settings(BaseSettings):
         "provider default (unlimited) and sends no max_tokens at all.",
     )
     llm_agent_task_reviewer_max_loop: int = Field(
-        default=10,
+        default=20,
         ge=1,
         description="Tool-using assistant turns one task review may take when it reads "
         "files; one extra no-tools turn then asks it for its final assessment.",
@@ -424,7 +443,7 @@ class Settings(BaseSettings):
         "{'type': 'json_object'}; disable only for a provider that rejects it.",
     )
     llm_agent_reviewer_max_tokens: int = Field(
-        default=2_000,
+        default=10_000,
         ge=1,
         description="Completion token cap for one security-review turn; the answer is a "
         "short JSON verdict, so a chatty model cannot spend more than this.",
@@ -461,13 +480,13 @@ class Settings(BaseSettings):
     )
     llm_context_elide_ratio: float = Field(
         default=0.6,
-        gt=0.0,
+        ge=0.0,
         le=1.0,
         description="Elide old tool results only once the estimated prompt reaches this fraction of the "
         "budget; below it the context is append-only so the provider prefix cache stays valid.",
     )
     llm_context_keep_last: int = Field(
-        default=6,
+        default=10,
         ge=1,
         description="Assistant turns kept verbatim when the conversation is compacted.",
     )
@@ -476,7 +495,7 @@ class Settings(BaseSettings):
         description="Ask the model for a short summary of the elided turns before compacting.",
     )
     llm_context_summary_max_words: int = Field(
-        default=500,
+        default=1000,
         ge=50,
         le=2_000,
         description="Word budget for the compaction summary.",
@@ -486,12 +505,12 @@ class Settings(BaseSettings):
         description="Model used for the compaction summary; empty reuses model_name.",
     )
     llm_tool_result_max_chars: int = Field(
-        default=16_000,
+        default=20_000,
         ge=0,
         description="Cap for one tool result before it enters the transcript; 0 disables the cap.",
     )
     llm_tool_result_keep_last: int = Field(
-        default=6,
+        default=20,
         ge=1,
         description="Minimum number of most recent tool results always kept, even when they exceed the "
         "byte budget; older ones are elided.",
@@ -524,7 +543,7 @@ class Settings(BaseSettings):
         "journal is written. Empty disables journalling.",
     )
     llm_agent_subagent_max_loop: int = Field(
-        default=8,
+        default=20,
         ge=1,
         description="Assistant turns a delegated investigation may take; kept separate from the "
         "executor's max_agent_loop.",

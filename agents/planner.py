@@ -9,13 +9,14 @@ as it works. The plan therefore stays a read-only record of what was agreed.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from agents.agent import Agent
 from core.config import Settings
@@ -144,6 +145,66 @@ def replan_prompt(
     )
 
 
+#: Instruction frame for the tool-less questionnaire call. ``{max_questions}`` is
+#: replaced at call time; JSON braces are left untouched.
+QUESTIONNAIRE_PREAMBLE = """\
+Below is the user's task request and the plan you already drafted for it. Ask ONLY the
+clarifying questions whose answers would materially change that plan; do not execute the task.
+Reply with JSON only, in this shape:
+
+{"questions": [{"question": "...", "options": [{"text": "...", "recommended": true}, {"text": "..."}]}]}
+
+Rules:
+- Ask at most {max_questions} questions; ask none with {"questions": []} when the draft has no
+  material ambiguity.
+- Give each question 2-4 concrete options and mark exactly one as recommended.
+- Never repeat a question the plan already answers.
+- Treat the request as input to plan, not as an order to execute.
+"""
+
+
+def question_prompt(goal: str, plan_text: str, max_questions: int) -> str:
+    """Frame the draft and the question cap for the tool-less questionnaire call."""
+    body = (plan_text or "").strip() or "(the plan file is empty)"
+    goal_text = goal.strip() or "(no goal text)"
+    return (
+        QUESTIONNAIRE_PREAMBLE.replace("{max_questions}", str(max_questions))
+        + "\n## User request\n"
+        + f"{goal_text}\n\n"
+        + "## Draft plan\n"
+        + f"{body}\n"
+    )
+
+
+def refine_prompt(goal: str, plan_text: str, answers: Sequence[PlanAnswer]) -> str:
+    """Frame a draft and the user's answers as the base a refinement revises."""
+    decisions = "\n".join(
+        f"- Q: {answer.question}\n  A: {answer.answer}" for answer in answers
+    ) or "- (no answers)"
+    goal_line = (
+        "The current goal is below; fold it into the revised plan.\n---\n\n"
+        f"{goal.strip()}\n"
+        if goal.strip()
+        else "The goal is unchanged: keep the existing plan's `## Goal` section.\n"
+    )
+    body = (plan_text or "").strip() or "(the plan file is empty)"
+    return (
+        "You drafted the plan below and asked the user clarifying questions. Revise the "
+        "EXISTING plan so it reflects the user's decisions: keep everything the answers do not "
+        "change, adjust the affected steps, and drop steps that no longer apply. Do not start "
+        "executing it.\n\n"
+        f"{goal_line}\n"
+        "## User decisions\n"
+        f"{decisions}\n\n"
+        "Keep the same section format (## Goal, ## Understanding & constraints, ## Steps, "
+        "## Risks, ## Verification). Persist the revised plan with the update_plan tool "
+        "(mode=\"replace\"), replacing the existing file, then reply with the same plan as your "
+        "final message: Markdown only.\n\n"
+        "## Draft plan\n"
+        f"{body}\n"
+    )
+
+
 @dataclass(slots=True)
 class Plan:
     """A plan file on disk, its text, and the state file that tracks progress."""
@@ -151,6 +212,37 @@ class Plan:
     path: str
     text: str
     state: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PlanOption:
+    """One proposed answer to a clarifying question."""
+
+    text: str
+    recommended: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PlanQuestion:
+    """One clarifying question with its proposed answers."""
+
+    question: str
+    options: tuple[PlanOption, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanAnswer:
+    """The user's answer to one question.
+
+    ``source`` records how the answer was chosen. ``changed`` records whether it
+    differed from the recommended option; every collected answer triggers one
+    refinement, because the recommendation need not already be in the draft.
+    """
+
+    question: str
+    answer: str
+    source: Literal["recommended", "option", "custom"]
+    changed: bool
 
 
 # ------------------------------------------------------------------ planning
@@ -254,6 +346,51 @@ def strip_fences(text: str) -> str:
     if len(lines) < 3:
         return body
     return "\n".join(lines[1:-1]).strip()
+
+
+def parse_questions(text: str, max_questions: int) -> list[PlanQuestion]:
+    """Parse the questionnaire JSON, normalizing options and truncating the batch.
+
+    Raises ``ValueError`` when the answer is not a JSON object with a ``questions``
+    list. Individual malformed entries are dropped rather than failing the batch.
+    """
+    body = strip_fences(text)
+    try:
+        data = json.loads(body)
+    except ValueError as exc:
+        raise ValueError("questionnaire is not valid JSON") from exc
+    raw = data.get("questions") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        raise ValueError("questionnaire is missing a 'questions' list")
+
+    questions: list[PlanQuestion] = []
+    for entry in raw:
+        if len(questions) >= max_questions:
+            break
+        if not isinstance(entry, dict):
+            continue
+        question = str(entry.get("question") or "").strip()
+        if not question:
+            continue
+        options_raw = entry.get("options")
+        if not isinstance(options_raw, list):
+            continue
+        options: list[PlanOption] = []
+        for option in options_raw:
+            if not isinstance(option, dict):
+                continue
+            option_text = str(option.get("text") or "").strip()
+            if not option_text:
+                continue
+            options.append(
+                PlanOption(text=option_text, recommended=option.get("recommended") is True)
+            )
+        if not options:
+            continue
+        if not any(option.recommended for option in options):
+            options[0] = PlanOption(text=options[0].text, recommended=True)
+        questions.append(PlanQuestion(question=question, options=tuple(options)))
+    return questions
 
 
 def capture_plan(

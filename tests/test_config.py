@@ -227,8 +227,40 @@ class PlanningSettingsTests(unittest.TestCase):
         self.assertFalse(settings.llm_agent_replan)
         self.assertEqual(settings.llm_agent_plan_dir, "plans")
         self.assertEqual(settings.llm_agent_plan_file, "")
-        self.assertEqual(settings.llm_agent_plan_max_loop, 8)
+        self.assertEqual(settings.llm_agent_plan_max_loop, 20)
         self.assertEqual(settings.llm_agent_plan_max_calls, 20)
+
+    def test_interactive_plan_defaults_to_off(self) -> None:
+        settings = self._settings()
+
+        self.assertFalse(settings.llm_agent_plan_interactive)
+        self.assertEqual(settings.llm_agent_plan_max_questions, 5)
+        self.assertEqual(settings.llm_agent_plan_answer_timeout, 120)
+
+    def test_plan_answer_timeout_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-plan-answer-timeout", "0"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertEqual(settings.llm_agent_plan_answer_timeout, 0)
+
+    def test_interactive_plan_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=[
+                    "--llm-agent-plan-interactive=true",
+                    "--llm-agent-plan-max-questions",
+                    "3",
+                ],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertTrue(settings.llm_agent_plan_interactive)
+        self.assertEqual(settings.llm_agent_plan_max_questions, 3)
 
     def test_planner_overrides_default_to_empty(self) -> None:
         settings = self._settings()
@@ -430,7 +462,7 @@ class TaskReviewerSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_task_reviewer_context_tokens, 0)
         self.assertIsNone(settings.llm_agent_task_reviewer_thinking)
         self.assertEqual(settings.llm_agent_task_reviewer_max_tokens, 0)
-        self.assertEqual(settings.llm_agent_task_reviewer_max_loop, 10)
+        self.assertEqual(settings.llm_agent_task_reviewer_max_loop, 20)
         self.assertEqual(settings.llm_agent_task_reviewer_max_calls, 20)
         self.assertEqual(settings.llm_agent_task_reviewer_max_rounds, 1)
 
@@ -539,8 +571,8 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_context_reserve_tokens, 4_096)
         self.assertEqual(settings.llm_context_compact_ratio, 0.75)
         self.assertEqual(settings.llm_context_elide_ratio, 0.6)
-        self.assertEqual(settings.llm_context_keep_last, 6)
-        self.assertEqual(settings.llm_context_summary_max_words, 500)
+        self.assertEqual(settings.llm_context_keep_last, 10)
+        self.assertEqual(settings.llm_context_summary_max_words, 1000)
         self.assertEqual(settings.llm_context_summary_model, "")
 
     def test_the_summary_is_on_by_default(self) -> None:
@@ -549,8 +581,8 @@ class ContextSettingsTests(unittest.TestCase):
     def test_tool_result_defaults(self) -> None:
         settings = self._settings()
 
-        self.assertEqual(settings.llm_tool_result_max_chars, 16_000)
-        self.assertEqual(settings.llm_tool_result_keep_last, 6)
+        self.assertEqual(settings.llm_tool_result_max_chars, 20_000)
+        self.assertEqual(settings.llm_tool_result_keep_last, 20)
         self.assertEqual(settings.llm_tool_result_keep_bytes, 24_000)
         self.assertTrue(settings.llm_tool_result_dedupe)
 
@@ -560,7 +592,7 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_evidence_dir, "evidence")
         self.assertEqual(settings.llm_agent_memory_dir, "memory")
         self.assertEqual(settings.llm_agent_journal_dir, "journal")
-        self.assertEqual(settings.llm_agent_subagent_max_loop, 8)
+        self.assertEqual(settings.llm_agent_subagent_max_loop, 20)
         self.assertEqual(settings.llm_agent_subagent_max_calls, 20)
 
     def test_compact_ratio_must_be_a_fraction(self) -> None:

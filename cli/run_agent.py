@@ -38,6 +38,7 @@ from agents.memory import MemoryStore  # noqa: E402
 from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
+from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
 from core.config import (  # noqa: E402
     Settings,
@@ -45,6 +46,7 @@ from core.config import (  # noqa: E402
     reviewer_settings,
     task_reviewer_settings,
 )
+from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
 from core.text import shorten  # noqa: E402
@@ -663,6 +665,7 @@ def _plan_phase(
     task_root: str | Path | None = None,
     target: str | None = None,
     base: planner.Plan | None = None,
+    answers: Sequence[planner.PlanAnswer] | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -683,7 +686,9 @@ def _plan_phase(
             return None, None
 
     sandbox = _plan_sandbox(settings, task_root)
-    if base is not None:
+    if base is not None and answers is not None:
+        prompt = planner.refine_prompt(goal, base.text, answers)
+    elif base is not None:
         done, total, next_step = planner.plan_progress(sandbox, base.state)
         prompt = planner.replan_prompt(
             goal, base.text, done=done, total=total, next_step=next_step
@@ -712,6 +717,232 @@ def _plan_phase(
 
     print(f"plan saved to {plan.path}")
     return run, plan
+
+
+def _generate_plan_questions(
+    settings: Settings, goal: str, plan: planner.Plan
+) -> list[planner.PlanQuestion]:
+    """Ask the planner model for clarifying questions about a draft, as JSON."""
+    client = LLMClient(planner_settings(settings))
+    result = client.complete(
+        messages=[
+            {
+                "role": "user",
+                "content": planner.question_prompt(
+                    goal, plan.text, settings.llm_agent_plan_max_questions
+                ),
+            }
+        ],
+        response_format={"type": "json_object"},
+    )
+    return planner.parse_questions(
+        result.text or "", settings.llm_agent_plan_max_questions
+    )
+
+
+def _prompt_reader(timeout: int) -> Callable[[str], str]:
+    """Build an ``input()``-compatible reader that gives up after ``timeout`` seconds.
+
+    ``TimeoutError`` reports an expired wait and ``EOFError`` a closed stdin, so the
+    questionnaire can tell "the user walked away" from "stdin ended". A ``timeout`` of 0,
+    or a stdin that cannot be polled, blocks exactly like the builtin.
+    """
+    if timeout <= 0 or not prompt_io.can_time_out():
+        return input
+
+    def read(message: str) -> str:
+        print(message, end="", flush=True)
+        line = prompt_io.read_line(timeout)
+        if line is None:
+            raise TimeoutError
+        if not line:
+            raise EOFError
+        return line.removesuffix("\n").removesuffix("\r")
+
+    return read
+
+
+def _collect_answers(
+    questions: Sequence[planner.PlanQuestion],
+    *,
+    timeout: int = 0,
+    input_fn: Callable[[str], str] | None = None,
+) -> list[planner.PlanAnswer]:
+    """Prompt for one answer per question on stdin.
+
+    Blank accepts the recommended option, a valid option number selects it, and
+    ``=text`` (or any other non-empty text) is a custom answer. A question left
+    unanswered for ``timeout`` seconds also accepts the recommended option. EOF stops
+    the questionnaire and keeps the answers already given.
+    """
+    answers: list[planner.PlanAnswer] = []
+    total = len(questions)
+    ask = input_fn or _prompt_reader(timeout)
+    for position, question in enumerate(questions, start=1):
+        print(f"\nQ{position}/{total}: {question.question}")
+        recommended = next(
+            (
+                index
+                for index, option in enumerate(question.options, start=1)
+                if option.recommended
+            ),
+            1,
+        )
+        for index, option in enumerate(question.options, start=1):
+            marker = "  (recommended)" if index == recommended else ""
+            print(f"  {index}. {option.text}{marker}")
+        hint = (
+            "  Enter a number, press Enter for the recommended option, "
+            "or type = followed by your own answer."
+        )
+        if timeout > 0:
+            hint += f" Times out in {timeout}s and takes the recommended option."
+        print(hint)
+        try:
+            raw = ask("> ")
+        except TimeoutError:
+            chosen = question.options[recommended - 1]
+            LOGGER.warning(
+                "interactive plan: no answer to question %d/%d within %ds; "
+                "taking the recommended option",
+                position,
+                total,
+                timeout,
+            )
+            print(f"  timed out: taking the recommended option ({chosen.text})")
+            answers.append(
+                planner.PlanAnswer(
+                    question=question.question,
+                    answer=chosen.text,
+                    source="recommended",
+                    changed=False,
+                )
+            )
+            continue
+        except EOFError:
+            print()
+            break
+
+        value = raw.strip()
+        if not value:
+            chosen = question.options[recommended - 1]
+            answers.append(
+                planner.PlanAnswer(
+                    question=question.question,
+                    answer=chosen.text,
+                    source="recommended",
+                    changed=False,
+                )
+            )
+            continue
+        if value.startswith("="):
+            custom = value[1:].strip()
+            if custom:
+                answers.append(
+                    planner.PlanAnswer(
+                        question=question.question,
+                        answer=custom,
+                        source="custom",
+                        changed=True,
+                    )
+                )
+            else:
+                chosen = question.options[recommended - 1]
+                answers.append(
+                    planner.PlanAnswer(
+                        question=question.question,
+                        answer=chosen.text,
+                        source="recommended",
+                        changed=False,
+                    )
+                )
+            continue
+        if value.isdigit() and 1 <= int(value) <= len(question.options):
+            option = question.options[int(value) - 1]
+            answers.append(
+                planner.PlanAnswer(
+                    question=question.question,
+                    answer=option.text,
+                    source="option",
+                    changed=not option.recommended,
+                )
+            )
+            continue
+        answers.append(
+            planner.PlanAnswer(
+                question=question.question,
+                answer=value,
+                source="custom",
+                changed=True,
+            )
+        )
+    return answers
+
+
+def _interactive_plan_refinement(
+    settings: Settings,
+    goal: str,
+    plan: planner.Plan,
+    *,
+    task_root: str | Path | None = None,
+    report_text: bool = False,
+) -> planner.Plan | None:
+    """Ask up to N questions about the draft and replan once with the answers.
+
+    The questionnaire is client-side: the JSON batch and the user's replies never
+    enter the planner's transcript or the executor's payload. A non-TTY stdin, an
+    empty or malformed batch, no collected answers, or a failed replan keep the
+    draft, so interactive mode cannot fail an otherwise viable run. Any collected
+    answer triggers the refinement, even when it accepts the recommendation: the
+    recommendation can differ from what the draft already chose.
+    """
+    if not sys.stdin.isatty():
+        message = "interactive plan skipped: stdin is not a TTY"
+        LOGGER.warning(message)
+        print(f"warning: {message}", file=sys.stderr)
+        return None
+
+    LOGGER.info(
+        "interactive plan: asking up to %d questions",
+        settings.llm_agent_plan_max_questions,
+    )
+    try:
+        questions = _generate_plan_questions(settings, goal, plan)
+    except (LLMError, ValueError) as exc:
+        LOGGER.warning("interactive plan: question generation failed: %s", exc)
+        print(f"warning: no questions generated ({exc}); keeping the draft", file=sys.stderr)
+        return None
+
+    if not questions:
+        LOGGER.info("interactive plan: no questions; draft is final")
+        return None
+
+    answers = _collect_answers(
+        questions, timeout=settings.llm_agent_plan_answer_timeout
+    )
+    if not answers:
+        LOGGER.info("interactive plan: no answers collected; draft is final")
+        return None
+
+    LOGGER.info(
+        "interactive plan: refining the draft with %d answers (%d non-recommended)",
+        len(answers),
+        sum(1 for answer in answers if answer.changed),
+    )
+    _run, refined = _plan_phase(
+        settings,
+        goal,
+        report_text=report_text,
+        task_root=task_root,
+        target=plan.path,
+        base=plan,
+        answers=answers,
+    )
+    if refined is None:
+        LOGGER.warning("interactive plan refinement failed; keeping the draft")
+        print("warning: plan refinement failed; keeping the draft plan", file=sys.stderr)
+        return None
+    return refined
 
 
 def _load_existing_plan(
@@ -1106,6 +1337,14 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
                     # Planning failed: the existing plan is still valid, so keep it.
                     LOGGER.warning("replan failed; continuing with the existing plan")
                     plan = base
+                if workspace_settings.llm_agent_plan_interactive:
+                    plan = _interactive_plan_refinement(
+                        workspace_settings,
+                        goal,
+                        plan,
+                        task_root=layout.storage,
+                        report_text=mode == "only",
+                    ) or plan
                 if mode == "only":
                     print(
                         f"task {layout.task_id}; resume it later with: "
@@ -1165,6 +1404,14 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
             plan_run, plan = _plan_phase(
                 workspace_settings, goal, report_text=mode == "only", task_root=layout.storage
             )
+            if plan is not None and workspace_settings.llm_agent_plan_interactive:
+                plan = _interactive_plan_refinement(
+                    workspace_settings,
+                    goal,
+                    plan,
+                    task_root=layout.storage,
+                    report_text=mode == "only",
+                ) or plan
             if mode == "only":
                 if plan is None:
                     return 1

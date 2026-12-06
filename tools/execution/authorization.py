@@ -8,20 +8,20 @@ Four modes map one proposed command to a decision:
                   rejects RISKY; a reviewer failure falls back to asking the user.
 * ``dangerous`` - allow without asking.
 
-The user prompt is synchronous and bounded by an approval timeout. On POSIX it
-waits on stdin with :func:`select.select`; when stdin is not a terminal the
+The user prompt is synchronous and bounded by an approval timeout: it waits on
+stdin through :func:`core.prompt.read_line`. When stdin is not a terminal the
 decision is ``unavailable`` and the command is rejected, so an unattended run
 fails closed instead of hanging.
 """
 
 from __future__ import annotations
 
-import select
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from core.prompt import can_time_out, read_line
 from core.text import shorten
 
 Reviewer = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -105,21 +105,17 @@ def prompt_approval(request: dict[str, Any], timeout: int) -> str:
         interactive = sys.stdin.isatty()
     except (AttributeError, ValueError):
         interactive = False
-    if not interactive:
+    if not interactive or not can_time_out():
         return _UNAVAILABLE
 
     _print_request(request, timeout)
     try:
-        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        answer = read_line(timeout)
     except (OSError, ValueError):
         return _UNAVAILABLE
-    if not ready:
+    if answer is None:
         print()
         return _TIMEOUT
-    try:
-        answer = sys.stdin.readline()
-    except (OSError, ValueError):
-        return _UNAVAILABLE
     if not answer:
         return _DENIED
     return _APPROVED if answer.strip().lower() in {"y", "yes"} else _DENIED
