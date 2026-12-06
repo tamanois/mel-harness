@@ -20,7 +20,7 @@ from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
 from client.tool_loop import LoopProgress
 from core.config import Settings
 from tools import web as web_tools
-from tools.execution import EXEC_TOOL
+from tools.execution import EXEC_TOOL, JOB_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 from tools.files.paths import PathSandbox
@@ -46,7 +46,8 @@ class BuildAgentTests(unittest.TestCase):
                 llm_agent_dir=self.agent_dir,
                 web_search_url="http://searx.test/search",
                 web_fetch_url="http://crawler.test/fetch",
-            )
+            ),
+            runtime_root=Path(self._tmp.name),
         )
         self.assertIsNotNone(agent.tools)
         names = [tool["function"]["name"] for tool in agent.tools]
@@ -58,21 +59,32 @@ class BuildAgentTests(unittest.TestCase):
                 web_tools.WEB_FETCH_TOOL,
                 *TOOL_SCHEMAS,
                 EXEC_TOOL,
+                JOB_TOOL,
             ]
         ]
         self.assertEqual(names, expected)
         self.assertIn("exec_command", names)
+        self.assertIn("job", names)
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
-            _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled")
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled"),
+            runtime_root=Path(self._tmp.name),
         )
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
         self.assertNotIn("exec_command", names)
+        self.assertNotIn("job", names)
         self.assertNotIn("exec_command", agent.handlers or {})
+
+    def test_job_tool_is_omitted_without_a_task_runtime(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("exec_command", names)
+        self.assertNotIn("job", names)
 
     def test_unconfigured_web_tools_are_not_offered(self) -> None:
         agent = build_agent(_settings(llm_agent_dir=self.agent_dir))

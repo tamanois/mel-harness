@@ -14,11 +14,14 @@ EXEC_TOOL: dict[str, Any] = {
     "function": {
         "name": "exec_command",
         "description": (
-            "Run a shell command in the shared workspace. The command is subject to an "
-            "authorization policy: it may run, ask the user for approval, or be rejected. "
-            "Always give a short purpose so the reviewer and the user understand why it is "
-            "needed. If a command is denied, respect the decision instead of retrying it or "
-            "achieving the same effect another way."
+            "Run a shell command in the shared workspace and wait for it to finish. "
+            "Use this only for quick commands that finish in seconds (listings, version "
+            "checks, short scripts, short compiles). For long-running commands or servers "
+            "use the job tool instead. The command is subject to an authorization policy: "
+            "it may run, ask the user for approval, or be rejected. Always give a short "
+            "purpose so the reviewer and the user understand why it is needed. If a command "
+            "is denied, respect the decision instead of retrying it or achieving the same "
+            "effect another way."
         ),
         "parameters": {
             "type": "object",
@@ -70,7 +73,7 @@ def exec_command(
     ``_narration`` is the assistant's message for this turn: it is attached to the
     request so the approval prompt shows the model's own words next to the command.
     """
-    request = _validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
+    request = validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
     narration = (_narration() if _narration is not None else "").strip()
     if narration:
         request["narration"] = narration
@@ -82,7 +85,7 @@ def exec_command(
         approval_timeout=_approval_timeout,
     )
     if not decision.approved:
-        return _rejected(request, decision)
+        return rejected(request, decision)
 
     result = run_command(
         request["command"],
@@ -98,7 +101,7 @@ def exec_command(
     }
 
 
-def _validate_request(
+def validate_request(
     command: str,
     purpose: str,
     cwd: str,
@@ -135,7 +138,7 @@ def _validate_request(
     }
 
 
-def _rejected(request: dict[str, Any], decision: Decision) -> dict[str, Any]:
+def rejected(request: dict[str, Any], decision: Decision) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "status": "rejected",
         "reason": decision.reason,

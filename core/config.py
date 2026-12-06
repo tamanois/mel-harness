@@ -381,6 +381,12 @@ class Settings(BaseSettings):
         ge=0,
         description="Cap on captured stdout and stderr per command; 0 disables the cap.",
     )
+    llm_agent_exec_job_max_bytes: int = Field(
+        default=1_048_576,
+        ge=0,
+        description="Maximum bytes each background job keeps in its output log; older "
+        "bytes are dropped and reported in read results. 0 disables the cap.",
+    )
 
     # --- Security reviewer (agents/reviewer.py) ---------------------------
     llm_agent_reviewer_model: str = Field(

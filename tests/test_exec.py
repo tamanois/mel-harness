@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import io
 import os
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -16,13 +17,18 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core.config import Settings
-from tools.execution import EXEC_TOOL, exec_command, exec_tools
+from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
 from tools.files.paths import PathSandbox
 
 
-def _completed(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock:
-    return mock.Mock(returncode=code, stdout=stdout, stderr=stderr)
+def _popen(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock:
+    process = mock.Mock()
+    process.pid = 4321
+    process.returncode = code
+    process.communicate.return_value = (stdout, stderr)
+    process.poll.return_value = code
+    return process
 
 
 class ExecHandlerTests(unittest.TestCase):
@@ -66,8 +72,8 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_manual_approved_runs_the_command(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "run", return_value=_completed(b"hi\n")
-        ) as run:
+            executor.subprocess, "Popen", return_value=_popen(b"hi\n")
+        ) as popen:
             result = self._call(prompt=lambda request, timeout: "approved")
 
         self.assertEqual(result["status"], "completed")
@@ -75,16 +81,16 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(result["stdout"], "hi\n")
         self.assertFalse(result["truncated"])
         self.assertEqual(result["command"], "echo hi")
-        self.assertEqual(run.call_args.args[0], ["/bin/bash", "-c", "echo hi"])
-        self.assertEqual(run.call_args.kwargs["cwd"], str(self.root))
-        self.assertEqual(run.call_args.kwargs["timeout"], 10)
-        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(popen.call_args.args[0], ["/bin/bash", "-c", "echo hi"])
+        self.assertEqual(popen.call_args.kwargs["cwd"], str(self.root))
+        self.assertIs(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
     def test_manual_denied_does_not_execute(self) -> None:
-        with mock.patch.object(executor.subprocess, "run") as run:
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
             result = self._call(prompt=lambda request, timeout: "denied")
 
-        run.assert_not_called()
+        popen.assert_not_called()
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "user_denied")
         self.assertFalse(result["executed"])
@@ -170,7 +176,7 @@ class ExecHandlerTests(unittest.TestCase):
             raise AssertionError("SAFE commands must not ask the user")
 
         with mock.patch.object(
-            executor.subprocess, "run", return_value=_completed(b"ok")
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="review",
@@ -182,7 +188,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_review_medium_asks_the_user(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "run", return_value=_completed(b"ok")
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="review",
@@ -193,7 +199,7 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
 
     def test_review_risky_is_rejected_with_justification(self) -> None:
-        with mock.patch.object(executor.subprocess, "run") as run:
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
             result = self._call(
                 mode="review",
                 reviewer=lambda request: {
@@ -202,7 +208,7 @@ class ExecHandlerTests(unittest.TestCase):
                 },
             )
 
-        run.assert_not_called()
+        popen.assert_not_called()
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "security_review")
         self.assertEqual(result["risk"], "RISKY")
@@ -235,17 +241,17 @@ class ExecHandlerTests(unittest.TestCase):
             raise AssertionError("dangerous mode must not ask the user")
 
         with mock.patch.object(
-            executor.subprocess, "run", return_value=_completed(b"ok")
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
         ):
             result = self._call(mode="dangerous", prompt=prompt)
 
         self.assertEqual(result["status"], "completed")
 
     def test_disabled_mode_rejects(self) -> None:
-        with mock.patch.object(executor.subprocess, "run") as run:
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
             result = self._call(mode="disabled")
 
-        run.assert_not_called()
+        popen.assert_not_called()
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "execution_disabled")
 
@@ -276,19 +282,27 @@ class ExecHandlerTests(unittest.TestCase):
             self._call(command="echo \x00", prompt=lambda request, timeout: "approved")
 
     def test_execution_timeout_is_reported(self) -> None:
-        expired = subprocess.TimeoutExpired(
-            cmd=["/bin/bash", "-c", "sleep"], timeout=5, output=b"partial"
-        )
-        with mock.patch.object(executor.subprocess, "run", side_effect=expired):
+        process = mock.Mock()
+        process.pid = 4321
+        process.returncode = None
+        process.communicate.side_effect = [
+            subprocess.TimeoutExpired(cmd=["/bin/bash", "-c", "sleep"], timeout=5),
+            (b"partial", b""),
+        ]
+        with mock.patch.object(executor.subprocess, "Popen", return_value=process), \
+            mock.patch.object(executor.os, "getpgid", return_value=4321) as getpgid, \
+            mock.patch.object(executor.os, "killpg") as killpg:
             result = self._call(timeout=5, prompt=lambda request, timeout: "approved")
 
         self.assertEqual(result["status"], "timeout")
         self.assertEqual(result["timeout_seconds"], 5)
         self.assertEqual(result["stdout"], "partial")
+        getpgid.assert_called_once_with(4321)
+        killpg.assert_called_once_with(4321, signal.SIGKILL)
 
     def test_output_is_truncated(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "run", return_value=_completed(b"abcdefghij")
+            executor.subprocess, "Popen", return_value=_popen(b"abcdefghij")
         ):
             result = self._call(
                 prompt=lambda request, timeout: "approved", max_output_chars=5
@@ -299,7 +313,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_os_error_is_reported(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "run", side_effect=OSError("missing shell")
+            executor.subprocess, "Popen", side_effect=OSError("missing shell")
         ):
             result = self._call(prompt=lambda request, timeout: "approved")
 
@@ -346,6 +360,58 @@ class ToolsetTests(unittest.TestCase):
         self.assertEqual(parameters["required"], ["command", "purpose"])
         self.assertEqual(
             set(parameters["properties"]), {"command", "purpose", "cwd", "timeout"}
+        )
+
+    def test_job_tool_is_offered_with_a_registry(self) -> None:
+        registry = JobRegistry(Path(self._tmp.name))
+        toolset = exec_tools(
+            "manual",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            jobs=registry,
+        )
+
+        self.assertEqual(toolset.schemas, [EXEC_TOOL, JOB_TOOL])
+        self.assertEqual(set(toolset.handlers), {"exec_command", "job"})
+
+    def test_job_start_authorizes_but_read_and_stop_do_not(self) -> None:
+        registry = JobRegistry(Path(self._tmp.name))
+        toolset = exec_tools(
+            "manual",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            jobs=registry,
+            prompt=lambda request, timeout: "denied",
+        )
+
+        start = toolset.handlers["job"](action="start", command="echo hi", purpose="test")
+        self.assertEqual(start["status"], "rejected")
+        self.assertEqual(start["reason"], "user_denied")
+        # read/stop never reach the approval prompt: they fail on the registry instead.
+        with self.assertRaises(ValueError):
+            toolset.handlers["job"](action="read", job_id="nope")
+        with self.assertRaises(ValueError):
+            toolset.handlers["job"](action="stop", job_id="nope")
+
+    def test_job_schema_requires_only_action(self) -> None:
+        parameters = JOB_TOOL["function"]["parameters"]
+        self.assertEqual(parameters["required"], ["action"])
+        self.assertEqual(
+            set(parameters["properties"]),
+            {
+                "action",
+                "command",
+                "purpose",
+                "cwd",
+                "job_id",
+                "offset",
+                "wait_seconds",
+                "force",
+            },
         )
 
 

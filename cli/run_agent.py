@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import atexit
 import logging
 import posixpath
 import sys
@@ -47,7 +48,7 @@ from core.config import (  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
 from core.text import shorten  # noqa: E402
-from tools.execution import exec_tools  # noqa: E402
+from tools.execution import JobRegistry, exec_tools  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
@@ -70,7 +71,11 @@ DEFAULT_INSTRUCTIONS = (
     "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
     "write_file never replaces an existing file: read it and use edit_file for a targeted change, or pass overwrite=true when replacing the whole file is intended. "
     "Never delete a file you did not create unless you have read it and are sure it is obsolete. "
-    "When exec_command is available, use it only when a shell command is genuinely needed, and always state a short purpose. "
+    "When a shell command is genuinely needed, choose the right tool. exec_command is for quick "
+    "commands that finish in seconds (checks, listings, short scripts); it waits and returns the "
+    "result. The job tool is for anything long or server-like: start it, read new output with "
+    "wait_seconds, and stop it before your final answer. Never run a long or server command through "
+    "exec_command; it blocks and loses output. Always state a short purpose for every command. "
     "A rejected command is a decision, not an error: respect it and do not retry it or try to "
     "accomplish the same effect another way. "
     "Record durable findings, decisions and open questions with the memory tool as you learn them, "
@@ -227,6 +232,7 @@ def build_toolset(
     narration: Callable[[], str] | None = None,
     goal: str = "",
     with_exec: bool = True,
+    runtime_root: str | Path | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -250,6 +256,18 @@ def build_toolset(
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
     if with_exec and settings.llm_agent_exec_mode != "disabled":
+        registry = (
+            JobRegistry(
+                runtime_root,
+                max_log_bytes=settings.llm_agent_exec_job_max_bytes,
+            )
+            if runtime_root is not None
+            else None
+        )
+        if registry is not None:
+            # One CLI process runs one task; make sure a forgotten job cannot outlive it.
+            registry.cleanup_stale()
+            atexit.register(registry.stop_all)
         parts.append(
             exec_tools(
                 settings.llm_agent_exec_mode,
@@ -263,6 +281,7 @@ def build_toolset(
                     else None
                 ),
                 narration=narration,
+                jobs=registry,
             )
         )
     if memory_store is not None:
@@ -330,6 +349,7 @@ def build_agent(
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
     task_root: str | Path | None = None,
+    runtime_root: str | Path | None = None,
     goal: str = "",
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
@@ -356,6 +376,7 @@ def build_agent(
             state_target=state_target,
             narration=narration,
             goal=goal,
+            runtime_root=runtime_root,
         )
         policy = apply_overrides(
             EXECUTOR_POLICY,
@@ -396,6 +417,7 @@ def build_session(
     memory_store: MemoryStore | None = None,
     on_compaction: Callable[[str], None] | None = None,
     task_root: str | Path | None = None,
+    runtime_root: str | Path | None = None,
     goal: str = "",
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
@@ -413,6 +435,7 @@ def build_session(
             context_notes=context_notes,
             memory_store=memory_store,
             task_root=task_root,
+            runtime_root=runtime_root,
             goal=goal,
         ),
         on_loop=_print_loop if show_loop else None,
@@ -1126,6 +1149,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
                     on_compaction=compaction,
                     context_notes=tuple(notes),
                     task_root=layout.storage,
+                    runtime_root=layout.runtime,
                     goal=goal,
                 ),
                 goal,
@@ -1178,6 +1202,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
         memory_store=memory_store,
         on_compaction=compaction,
         task_root=layout.storage,
+        runtime_root=layout.runtime,
         goal=goal,
     )
     run = _turn(session, goal or CONTINUE_PROMPT, label="goal", fields=fields)
@@ -1283,6 +1308,7 @@ def _review_only(settings: Settings, fields: dict[str, Any]) -> int:
             ),
             memory_store=memory_store,
             task_root=layout.storage,
+            runtime_root=layout.runtime,
             goal="",
         )
 
@@ -1421,6 +1447,7 @@ def main() -> int:
                 memory_store=memory_store,
                 on_compaction=memory_store.record_checkpoint if memory_store else None,
                 task_root=layout.storage,
+                runtime_root=layout.runtime,
                 goal=goal,
             ),
             fields=fields,

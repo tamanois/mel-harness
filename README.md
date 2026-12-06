@@ -40,10 +40,13 @@ tokens for a whole agent turn.
   `write_file`, `edit_file`, `create_directory`, `delete_path` and `move_path` browse a persistent
   shared workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); the reserved
   `.task/` prefix reaches only this task's plans and evidence.
-- **Authorized command execution** — `exec_command` runs one shell command under a pluggable
-  policy: `manual` asks the user, `review` lets an independent reviewer auto-approve SAFE commands
-  and ask for MEDIUM ones (RISKY is rejected), `dangerous` runs everything, and `disabled` hides
-  the tool. Rejections and timeouts come back to the model as normal tool results.
+- **Authorized command execution** — `exec_command` runs one quick foreground shell command under
+  a pluggable policy: `manual` asks the user, `review` lets an independent reviewer auto-approve
+  SAFE commands and ask for MEDIUM ones (RISKY is rejected), `dangerous` runs everything, and
+  `disabled` hides the tool. A companion `job` tool starts a long-running or server-like command,
+  reads new output at a byte offset with `wait_seconds`, and stops it; jobs live under the task
+  runtime and are killed when the CLI process exits. Rejections and timeouts come back to the
+  model as normal tool results.
 - **Shared workspace, per-task state** — every run reuses the same workspace for user input and
   output, while plans, evidence, working memory, journal and checkpoints stay per-task. New runs
   start a fresh task; `--resume` continues the latest one and `--task-id <id>` continues a specific
@@ -257,6 +260,7 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_EXEC_TIMEOUT` | `60` | Maximum seconds one command may run |
 | `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` | `300` | Seconds to wait for user approval before rejecting |
 | `LLM_AGENT_EXEC_MAX_OUTPUT_CHARS` | `8000` | Cap on captured stdout/stderr (`0` disables) |
+| `LLM_AGENT_EXEC_JOB_MAX_BYTES` | `1048576` | Maximum bytes each background job keeps in its log (`0` disables); older bytes are reported as `dropped` |
 | `LLM_AGENT_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the security reviewer |
 | `LLM_AGENT_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the security reviewer |
 | `LLM_AGENT_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the security reviewer |
@@ -691,7 +695,19 @@ stdin is not a terminal (a VS Code task, CI, a piped run) there is nobody to ask
 rejects with `approval_unavailable` instead of hanging; use `review` or `dangerous` for unattended
 runs. Commands time out after `LLM_AGENT_EXEC_TIMEOUT` seconds (default 60), captured output is
 capped by `LLM_AGENT_EXEC_MAX_OUTPUT_CHARS`, and standard input is closed so a command cannot block
-on a prompt.
+on a prompt. The timeout kills the whole process group, and output captured before the kill is
+returned as `stdout`/`stderr` with `status="timeout"`, so a half-finished run can still be
+diagnosed.
+
+Long-running and server-like work goes through the companion `job` tool instead. The choice is
+deliberately small: `exec_command` is for commands that finish in seconds; `job(action=start)` is
+for anything uncertain, long or never-ending. `job(action=read, job_id=..., offset=...,
+wait_seconds=...)` blocks up to the wait (clamped to `LLM_AGENT_EXEC_TIMEOUT`) and returns early
+when the job writes or exits; `job(action=stop)` kills its process group. Only `start` goes through
+the security reviewer/approval path. Output is written to
+`tasks/<id>/runtime/jobs/<job_id>/stdout.log` rather than a pipe, and
+`LLM_AGENT_EXEC_JOB_MAX_BYTES` caps the retained log. `read` always returns `next_offset` and
+`elapsed_s`, so polling does not trip the stagnation guard.
 
 A rejection is a normal tool result, not an exception, so the model can adapt:
 
@@ -904,7 +920,8 @@ tools/
   demo_weather.py           # get_weather (offline demo tool)
   execution/                # authorized shell-command tool
     tool.py                 # exec_command schema + handler (validation + wiring)
-    executor.py             # run_command: subprocess, timeout, bounded output
+    jobs.py                 # job tool: start/read/stop a background command
+    executor.py             # run_command: process group, timeout, bounded output
     authorization.py        # mode dispatch and the timed user-approval prompt
   files/                    # sandboxed file tools
     schemas.py              # the nine tool schemas
