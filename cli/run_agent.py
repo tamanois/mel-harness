@@ -102,6 +102,7 @@ SUBAGENT_POLICY = ToolPolicy(
             "get_time",
             "web_search",
             "web_fetch",
+            "browser_fetch",
             "list_files",
             "search_names",
             "search_content",
@@ -170,7 +171,7 @@ def _warn_web_tools(settings: Settings) -> None:
 #: Read-only file tools a delegated investigation may use.
 SUBAGENT_INSTRUCTIONS = (
     "You are an investigation sub-agent. Answer the objective using only read-only tools: "
-    "list_files, search_names, search_content, read_file, web_search and web_fetch. "
+    "list_files, search_names, search_content, read_file, web_search, web_fetch and browser_fetch. "
     "Read the sources you need instead of guessing. Reply in short sections: '## Findings' as "
     "bullets, and '## Open questions' as bullets when something is unresolved. Cite the file path "
     "or evidence id for each finding. "

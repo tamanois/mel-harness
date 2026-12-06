@@ -93,6 +93,12 @@ class Settings(BaseSettings):
         gt=0,
         description="Timeout in seconds applied to web_search and web_fetch requests.",
     )
+    web_browser_timeout: float = Field(
+        default=60.0,
+        gt=0,
+        description="Timeout in seconds for browser_fetch requests. "
+        "Higher than web_timeout because a real browser takes longer to launch.",
+    )
 
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(

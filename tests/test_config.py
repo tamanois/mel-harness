@@ -160,6 +160,24 @@ class DemoFlagTests(unittest.TestCase):
         self.assertEqual(settings.web_fetch_url, "http://f/fetch")
         self.assertEqual(settings.web_timeout, 7.0)
 
+    def test_web_browser_timeout_default(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.web_browser_timeout, 60.0)
+
+    def test_web_browser_timeout_parses_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "API_KEY=none\nWEB_BROWSER_TIMEOUT=120\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.web_browser_timeout, 120.0)
+
     def test_resume_defaults_to_a_new_task(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")

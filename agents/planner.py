@@ -42,6 +42,7 @@ PLANNER_TOOL_NAMES: tuple[str, ...] = (
     "get_time",
     "web_search",
     "web_fetch",
+    "browser_fetch",
     "list_files",
     "search_names",
     "search_content",
