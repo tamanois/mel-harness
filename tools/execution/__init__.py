@@ -2,8 +2,8 @@
 
 Import the schema and handler from here, or :func:`exec_tools` to bind the
 authorization policy in one call. This package owns the tool, the executor and
-the authorization policy; the security reviewer is an Agent and lives in
-:mod:`agents.reviewer`.
+the authorization policy; the command reviewer is an Agent and lives in
+:mod:`agents.command_reviewer`.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import partial
 
-from tools.execution.authorization import Decision, Prompter, Reviewer, authorize, prompt_approval
+from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize, prompt_approval
 from tools.execution.executor import run_command
 from tools.execution.jobs import JOB_TOOL, JobRegistry, job_tool
 from tools.execution.tool import EXEC_TOOL, exec_command, rejected, validate_request
@@ -40,7 +40,7 @@ def exec_tools(
     default_timeout: int,
     approval_timeout: int,
     max_output_chars: int,
-    reviewer: Reviewer | None = None,
+    command_reviewer: CommandReviewer | None = None,
     prompt: Prompter | None = None,
     narration: Callable[[], str] | None = None,
     jobs: JobRegistry | None = None,
@@ -64,7 +64,7 @@ def exec_tools(
         _default_timeout=default_timeout,
         _approval_timeout=approval_timeout,
         _max_output_chars=max_output_chars,
-        _reviewer=reviewer,
+        _command_reviewer=command_reviewer,
         _prompt=prompt,
         _narration=narration,
     )
@@ -78,7 +78,7 @@ def exec_tools(
             _default_timeout=default_timeout,
             _approval_timeout=approval_timeout,
             _max_output_chars=max_output_chars,
-            _reviewer=reviewer,
+            _command_reviewer=command_reviewer,
             _prompt=prompt,
             _narration=narration,
         )

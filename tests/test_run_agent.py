@@ -195,6 +195,7 @@ class BuildAgentTests(unittest.TestCase):
                 "max_tool_calls_per_loop": 9,
                 "max_seconds": 1.5,
                 "temperature": 0.2,
+                "max_tokens": None,
             },
         )
 
@@ -208,7 +209,11 @@ class BuildAgentTests(unittest.TestCase):
         )
         self.assertEqual(
             agent.model_kwargs,
-            {"max_agent_loop": 200, "max_tool_calls_per_loop": 25},
+            {
+                "max_agent_loop": 200,
+                "max_tool_calls_per_loop": 25,
+                "max_tokens": None,
+            },
         )
 
     def test_instructions_default_and_override(self) -> None:
@@ -382,8 +387,8 @@ class SubagentPolicyTests(unittest.TestCase):
         )
 
 
-class ReviewerWiringTests(unittest.TestCase):
-    """The exec reviewer is built once per run from the shared workspace."""
+class CommandReviewerWiringTests(unittest.TestCase):
+    """The command reviewer is built once per run from the shared workspace."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -398,13 +403,17 @@ class ReviewerWiringTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                run_agent.reviewer_agent, "build_reviewer", return_value=sentinel
+                run_agent.command_reviewer_agent,
+                "build_command_reviewer",
+                return_value=sentinel,
             ) as build,
             mock.patch.object(
-                run_agent.reviewer_agent, "review", return_value={"risk": "SAFE"}
+                run_agent.command_reviewer_agent,
+                "review_command",
+                return_value={"risk": "SAFE"},
             ) as review,
         ):
-            reviewer = run_agent._reviewer(settings, "goal", file_tools)
+            reviewer = run_agent._command_reviewer(settings, "goal", file_tools)
             verdict = reviewer(request)
 
         self.assertEqual(verdict, {"risk": "SAFE"})
@@ -417,7 +426,7 @@ class ReviewerWiringTests(unittest.TestCase):
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
 
         with mock.patch.object(
-            run_agent, "_reviewer", return_value=lambda request: None
+            run_agent, "_command_reviewer", return_value=lambda request: None
         ) as reviewer:
             run_agent.build_toolset(settings, file_tools, evidence, goal="goal")
 
@@ -1673,7 +1682,7 @@ class ReviewOnlyTests(unittest.TestCase):
         return _settings(
             llm_agent_dir=self.agent_dir,
             llm_agent_workspace=self.workspace,
-            llm_agent_review_only=True,
+            llm_agent_task_review_only=True,
             **overrides,
         )
 
@@ -1930,13 +1939,13 @@ class TaskFlagTests(unittest.TestCase):
     def test_review_only_maps_to_the_settings_flag(self) -> None:
         self.assertEqual(
             run_agent._normalize_cli_flags(["x", "--review-only"]),
-            ["x", "--llm-agent-review-only=true"],
+            ["x", "--llm-agent-task-review-only=true"],
         )
 
     def test_review_only_equals_form_is_kept(self) -> None:
         self.assertEqual(
             run_agent._normalize_cli_flags(["x", "--review-only=false"]),
-            ["x", "--llm-agent-review-only=false"],
+            ["x", "--llm-agent-task-review-only=false"],
         )
 
     def test_review_only_parses_through_settings(self) -> None:
@@ -1944,7 +1953,7 @@ class TaskFlagTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = Settings(_cli_parse_args=argv[1:], _env_file=None, api_key="none")
 
-        self.assertTrue(settings.llm_agent_review_only)
+        self.assertTrue(settings.llm_agent_task_review_only)
         self.assertEqual(settings.llm_agent_task_id, "abc")
 
 
@@ -2121,6 +2130,49 @@ class WebConfigWarningTests(unittest.TestCase):
     def test_disabled_tools_are_not_reported(self) -> None:
         with self.assertNoLogs(run_agent.LOGGER, level="WARNING"):
             run_agent._warn_web_tools(_settings(llm_agent_tools=False))
+
+
+class AgentMaxTokensWiringTests(unittest.TestCase):
+    """Per-agent max-token settings map onto model_kwargs (0 -> unlimited)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def test_executor_sends_no_max_tokens_when_unset(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, default_max_tokens=999)
+        )
+
+        self.assertIsNone(agent.model_kwargs["max_tokens"])
+
+    def test_executor_sends_the_configured_max_tokens(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_max_tokens=1234)
+        )
+
+        self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
+
+    def test_subagent_sends_no_max_tokens_when_unset(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, default_max_tokens=999)
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+
+        agent = run_agent._subagent_agent(settings, file_tools, evidence)
+
+        self.assertIsNone(agent.model_kwargs["max_tokens"])
+
+    def test_subagent_sends_the_configured_max_tokens(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir, llm_agent_subagent_max_tokens=1234
+        )
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+
+        agent = run_agent._subagent_agent(settings, file_tools, evidence)
+
+        self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
 
 
 if __name__ == "__main__":

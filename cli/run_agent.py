@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
-from agents import reviewer as reviewer_agent  # noqa: E402
+from agents import command_reviewer as command_reviewer_agent  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.journal import Journal, read_journal  # noqa: E402
@@ -43,7 +43,7 @@ from core import run_log  # noqa: E402
 from core.config import (  # noqa: E402
     Settings,
     planner_settings,
-    reviewer_settings,
+    command_reviewer_settings,
     task_reviewer_settings,
 )
 from core.errors import LLMError  # noqa: E402
@@ -131,22 +131,22 @@ def _warn_exec_mode(settings: Settings) -> None:
     )
 
 
-def _reviewer(
+def _command_reviewer(
     settings: Settings, goal: str, file_tools: FileTools
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
-    """A reviewer callable backed by the security-reviewer Agent and its own client.
+    """A command-reviewer callable backed by its Agent and its own client.
 
     The agent is built once per run. It re-roots ``file_tools`` on the shared
     workspace, so a review can read what a command runs but never ``.task/`` storage.
     """
     client = LLMClient(
-        reviewer_settings(settings),
-        logger=logging.getLogger("agent.reviewer"),
+        command_reviewer_settings(settings),
+        logger=logging.getLogger("agent.command_reviewer"),
     )
-    agent = reviewer_agent.build_reviewer(settings, file_tools)
+    agent = command_reviewer_agent.build_command_reviewer(settings, file_tools)
 
     def run(request: dict[str, Any]) -> dict[str, Any] | None:
-        return reviewer_agent.review(agent, client, goal, request)
+        return command_reviewer_agent.review_command(agent, client, goal, request)
 
     return run
 
@@ -189,7 +189,7 @@ class _Narration:
     """The assistant's message for the current tool turn.
 
     Two wiring points need it: the console observer that records it, and the exec
-    handler that shows it in the security review and the approval prompt, so a
+    handler that shows it in the command review and the approval prompt, so a
     command is never judged without the model's stated intent next to it.
     """
 
@@ -277,8 +277,8 @@ def build_toolset(
                 default_timeout=settings.llm_agent_exec_timeout,
                 approval_timeout=settings.llm_agent_exec_approval_timeout,
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
-                reviewer=(
-                    _reviewer(settings, goal, file_tools)
+                command_reviewer=(
+                    _command_reviewer(settings, goal, file_tools)
                     if settings.llm_agent_exec_mode == "review"
                     else None
                 ),
@@ -321,6 +321,10 @@ def _subagent_agent(settings: Settings, file_tools: FileTools, evidence: Evidenc
     }
     if settings.default_temperature is not None:
         model_kwargs["temperature"] = settings.default_temperature
+    max_tokens = settings.llm_agent_subagent_max_tokens
+    # 0 means "send no max_tokens at all": an explicit None overrides any global
+    # DEFAULT_MAX_TOKENS and is dropped from the request by the client.
+    model_kwargs["max_tokens"] = max_tokens if max_tokens > 0 else None
     return Agent(
         instructions=SUBAGENT_INSTRUCTIONS,
         toolsets=(toolset,) if toolset else (),
@@ -399,6 +403,10 @@ def build_agent(
         model_kwargs["max_seconds"] = settings.llm_agent_max_seconds
     if settings.default_temperature is not None:
         model_kwargs["temperature"] = settings.default_temperature
+    max_tokens = settings.llm_agent_max_tokens
+    # 0 means "send no max_tokens at all": an explicit None overrides any global
+    # DEFAULT_MAX_TOKENS and is dropped from the request by the client.
+    model_kwargs["max_tokens"] = max_tokens if max_tokens > 0 else None
     return Agent(
         instructions=instructions,
         toolsets=(toolset,) if toolset else (),
@@ -1616,9 +1624,9 @@ def _normalize_cli_flags(argv: list[str]) -> list[str]:
         elif token == "--replan":
             out.append("--llm-agent-replan=true")
         elif token.startswith("--review-only="):
-            out.append("--llm-agent-review-only=" + token.split("=", 1)[1])
+            out.append("--llm-agent-task-review-only=" + token.split("=", 1)[1])
         elif token == "--review-only":
-            out.append("--llm-agent-review-only=true")
+            out.append("--llm-agent-task-review-only=true")
         elif token.startswith("--task-id="):
             out.append("--llm-agent-task-id=" + token.split("=", 1)[1])
         elif token == "--task-id":
@@ -1701,7 +1709,7 @@ def main() -> int:
             initial=goal_text,
         )
 
-    if settings.llm_agent_review_only:
+    if settings.llm_agent_task_review_only:
         return _review_only(settings, fields)
 
     if not (

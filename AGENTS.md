@@ -71,7 +71,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
 | `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
-| `agents/reviewer.py` | Security-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
+| `agents/command_reviewer.py` | Command-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_command_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
 | `agents/task_reviewer.py` | Post-run task-review Agent: read-only workspace/`.task/` verification (with the `investigate` sub-agent) plus the bound checklist tools; ticks proven work, unticks unsupported ticks, free-text assessment, and the executor feedback prompt used by `fix` mode |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
@@ -100,8 +100,8 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | Adding… | Goes in |
 | --- | --- |
 | A tool the model can call | `tools/` (`web.py` for network/clock, `tools/files/` for workspace I/O; schema in `schemas.py`, handler next to it). Export it as a `ToolSet` via `ToolSpec.from_schema`, never as a bare list/dict pair |
-| Command execution (policy, subprocess bounds) | `tools/execution/`; the reviewer Agent lives in `agents/reviewer.py` and the exec wiring stays in `cli/run_agent.py` |
-| A sub-agent (planner, reviewer, task reviewer, investigator) | `agents/` for the `Agent` definition and instructions; the model-facing tool and runtime wiring stay in `tools/` and `cli/` |
+| Command execution (policy, subprocess bounds) | `tools/execution/`; the command reviewer Agent lives in `agents/command_reviewer.py` and the exec wiring stays in `cli/run_agent.py` |
+| A sub-agent (planner, command reviewer, task reviewer, investigator) | `agents/` for the `Agent` definition and instructions; the model-facing tool and runtime wiring stay in `tools/` and `cli/` |
 | Provider behaviour (kwargs, normalization, a new client method) | `client/llm_client.py`; guard policy goes in `client/tool_loop.py` |
 | A setting | a field in `core/config.py` **and** a documented key in `.env.example` |
 | A CLI entry point | `cli/`, with `sys.path` bootstrapping like the existing scripts |
@@ -165,12 +165,12 @@ an entry between the shared workspace and `.task/`.
 
 **Command execution** (`LLM_AGENT_EXEC_MODE`, implemented in `tools/execution/`, wired by
 `cli/run_agent.py`) — `disabled` omits the tool; `manual` asks the user for every command; `review`
-runs the `agents/reviewer.py` Agent (no history; by default read-only `read_file` over the shared
-workspace, bounded by `llm_agent_reviewer_max_loop`/`_max_calls`, and
-no tools at all when `llm_agent_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
+runs the `agents/command_reviewer.py` Agent (no history; by default read-only `read_file` over the shared
+workspace, bounded by `llm_agent_command_reviewer_max_loop`/`_max_calls`, and
+no tools at all when `llm_agent_command_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
 and rejects RISKY; `dangerous` skips approval and logs a startup warning. The handler validates
 `command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
-still keeps host permissions, so this is authorization, not isolation. The reviewer judges the
+still keeps host permissions, so this is authorization, not isolation. The command reviewer judges the
 command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
 box also carries the assistant's message for that turn (`narration`), so the user sees the model's
 own words next to the command. Approval is synchronous on
@@ -178,20 +178,20 @@ stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s), an
 fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
-The reviewer logs `security review request` / `security review verdict` at INFO, and its own
-`LLMClient` request/response lines under the `agent.reviewer` logger. A review has exactly two
+The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
+`LLMClient` request/response lines under the `agent.command_reviewer` logger. A review has exactly two
 outcomes: an assistant turn that parses as a verdict (checked after every turn, so a verdict stops
 the loop even if the model also requested tools) or one forced answer. An answer without a verdict
 is not terminal: whether it arrives early or at the budget ceiling, one extra turn is sent with the
 tools withheld and `response_format={"type": "json_object"}`
-(`llm_agent_reviewer_json_format`), so the answer is shaped rather than prose; the loop ends after
+(`llm_agent_command_reviewer_json_format`), so the answer is shaped rather than prose; the loop ends after
 that turn, and a failed or unparseable review returns `None` and fails closed. Its toolset is
 re-rooted on the
 shared workspace, so a review can read what a command runs but never this task's `.task/` storage,
-and `llm_agent_tool_only`/`llm_agent_tool_deny` narrow it like any other agent. The reviewer and
+and `llm_agent_tool_only`/`llm_agent_tool_deny` narrow it like any other agent. The command reviewer and
 planner have their own model/api_base/api_key/context overrides
-(`llm_agent_reviewer_*`, `llm_agent_planner_context_tokens`, `llm_agent_*_thinking`) layered by
-`reviewer_settings()` / `planner_settings()`; empty values, a zero context size and an unset
+(`llm_agent_command_reviewer_*`, `llm_agent_planner_context_tokens`, `llm_agent_*_thinking`) layered by
+`command_reviewer_settings()` / `planner_settings()`; empty values, a zero context size and an unset
 thinking toggle fall back to the base config.
 
 **Web endpoints** — `web_search` and `web_fetch` receive their URL and timeout as keyword arguments
@@ -265,9 +265,9 @@ The library must stay silent when embedded — never call `configure_logging` fr
   the litellm payload, and a raising observer is logged at `WARNING` and ignored.
 - **Message callback**: `on_message(text, tool_names)` fires once per tool-calling turn, after the
   assistant message is appended and **before** any handler runs, with an empty text when the model
-  said nothing (so a caller never reuses an older message). It exists because a security review or
+  said nothing (so a caller never reuses an older message). It exists because a command review or
   a user approval can take seconds; the console prints the narration from it, and `exec_command`
-  attaches the same text to its request for the reviewer and the approval prompt. It is policy like
+  attaches the same text to its request for the command reviewer and the approval prompt. It is policy like
   `on_loop` (never in the payload; a raising observer logs `WARNING` and is ignored), and the final
   answer is deliberately not reported through it.
 - **Verdict stop and final turn**: `complete(validate_turn=..., final_turn=...)` adds two client-side
@@ -347,7 +347,7 @@ and the goal turn completed. `agents/task_reviewer.py::build_task_reviewer` acce
 `extra_toolsets` and gates them through `TASK_REVIEWER_POLICY`, so adding a capability (e.g. exec
 later) is one policy name plus the caller-supplied toolset.
 
-A **review-only run** (`llm_agent_review_only`, `--review-only`) skips the goal turn entirely: it
+A **review-only run** (`llm_agent_task_review_only`, `--review-only`) skips the goal turn entirely: it
 resumes the `--task-id` (or latest) task, loads its plan and state from disk, reads the task's
 journals through `agents/journal.py::read_journal` (every run it spans, oldest first, capped) for
 evidence, and runs the reviewer. `review` mode
@@ -442,7 +442,7 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `manual`/`review` exec approval needs a TTY (`sys.stdin.isatty()`); VS Code tasks, CI and piped
   runs reject with `approval_unavailable` by design. Use `review` or `dangerous` for unattended runs.
 - `exec_command` runs with the host user's permissions; confining `cwd` to the workspace is not a
-  sandbox. Treat the security reviewer as advisory and biased to MEDIUM when effects are unclear, even
+  sandbox. Treat the command reviewer as advisory and biased to MEDIUM when effects are unclear, even
   with the referenced script in front of it.
 - `LLMClient.complete()` accepts `system=` only with a string prompt; with a message list, prepend a
   `{"role": "system", "content": ...}` message instead, or it raises before the request is sent.

@@ -64,7 +64,7 @@ class ExecHandlerTests(unittest.TestCase):
             _default_timeout=default_timeout,
             _approval_timeout=approval_timeout,
             _max_output_chars=max_output_chars,
-            _reviewer=reviewer,
+            _command_reviewer=reviewer,
             _prompt=prompt,
             _narration=lambda: narration,
         )

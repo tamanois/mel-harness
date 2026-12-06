@@ -474,8 +474,22 @@ class PlannerAgentTests(unittest.TestCase):
         )
         self.assertEqual(
             agent.model_kwargs,
-            {"max_agent_loop": 3, "max_tool_calls_per_loop": 7},
+            {"max_agent_loop": 3, "max_tool_calls_per_loop": 7, "max_tokens": None},
         )
+
+    def test_max_tokens_is_none_when_unset_even_with_a_global_default(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir, default_max_tokens=999),
+            plan_target="plans/p.md",
+        )
+        self.assertIsNone(agent.model_kwargs["max_tokens"])
+
+    def test_max_tokens_is_forwarded_when_positive(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_planner_max_tokens=1234),
+            plan_target="plans/p.md",
+        )
+        self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
 
     def test_default_temperature_is_forwarded_when_set(self) -> None:
         agent = planner.build_planner(

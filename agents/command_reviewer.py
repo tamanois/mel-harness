@@ -1,15 +1,15 @@
-"""Security-review agent for proposed shell commands.
+"""Command-review agent for proposed shell commands.
 
-The reviewer is a fresh :class:`agents.agent.Agent` — no memory and no
+The command reviewer is a fresh :class:`agents.agent.Agent` — no memory and no
 conversation history — run through the same ``ChatSession`` / ``LLMClient`` path as
 the planner and the executor. Its instructions classify a proposed command as SAFE,
 MEDIUM or RISKY with a short justification; the user turn carries the run's goal, the
 command, its stated purpose and the working directory.
 
-By default the reviewer may read the files a command references (``read_file``) inside the shared workspace, so a verdict about
+By default the command reviewer may read the files a command references (``read_file``) inside the shared workspace, so a verdict about
 ``python3 solver.py`` can be based on the script itself. It never reaches this task's
-``.task/`` storage. With ``llm_agent_reviewer_read_files`` off it is the original
-single-turn, tool-less agent.
+``.task/`` storage. With ``llm_agent_command_reviewer_read_files`` off it is the
+original single-turn, tool-less agent.
 
 This is advisory, not a security boundary: the command still runs with the host
 process's permissions. A failed or unparseable review returns ``None`` so the
@@ -37,15 +37,15 @@ from tools.policy import ToolPolicy, apply_overrides, resolve
 
 VALID_RISKS = frozenset({"SAFE", "MEDIUM", "RISKY"})
 
-#: Every tool the reviewer may use; it can read the workspace, nothing else.
-REVIEWER_TOOL_NAMES: tuple[str, ...] = ("read_file",)
+#: Every tool the command reviewer may use; it can read the workspace, nothing else.
+COMMAND_REVIEWER_TOOL_NAMES: tuple[str, ...] = ("read_file",)
 
 #: Read-only: no edit, delete, move, shell, memory or investigation tools.
-REVIEWER_POLICY = ToolPolicy(allow=frozenset(REVIEWER_TOOL_NAMES))
+COMMAND_REVIEWER_POLICY = ToolPolicy(allow=frozenset(COMMAND_REVIEWER_TOOL_NAMES))
 LOGGER = logging.getLogger(run_log.RUN_LOGGER)
 
-REVIEWER_INSTRUCTIONS = (
-    "You are a command execution security reviewer. "
+COMMAND_REVIEWER_INSTRUCTIONS = (
+    "You are a command reviewer. "
     "Assess a command proposed by an autonomous agent before it runs on the user's machine. "
     "Weigh its foreseeable effects: data modification or deletion, system changes, network "
     "access, credential exposure, privilege escalation and execution of external code. "
@@ -64,23 +64,23 @@ REVIEWER_INSTRUCTIONS = (
 )
 
 #: Provider-side grammar constraint for the verdict turn: JSON only. The risk
-#: enum stays in the prompt and ``parse_review`` still validates it, so a loose
-#: object is rejected rather than trusted.
-REVIEWER_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+#: enum stays in the prompt and ``parse_command_review`` still validates it, so
+#: a loose object is rejected rather than trusted.
+COMMAND_REVIEWER_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
 
 
 def _has_verdict(text: str) -> bool:
     """Client-side stop condition: does one assistant turn already carry a verdict?"""
-    return parse_review(text) is not None
+    return parse_command_review(text) is not None
 
 
-def build_reviewer(settings: Settings, workspace: FileTools | str | Path) -> Agent:
-    """The security-review Agent: instructions plus read-only workspace file tools.
+def build_command_reviewer(settings: Settings, workspace: FileTools | str | Path) -> Agent:
+    """The command-review Agent: instructions plus read-only workspace file tools.
 
     ``workspace`` is re-rooted to a single sandbox, so the reviewer can read the
     shared workspace the command runs in but never this task's ``.task/`` storage.
-    With ``llm_agent_reviewer_read_files`` off the Agent is tool-less and a review is
-    one plain chat turn, exactly as before the file tools existed.
+    With ``llm_agent_command_reviewer_read_files`` off the Agent is tool-less and a
+    review is one plain chat turn, exactly as before the file tools existed.
 
     Two stop conditions shape a reviewing loop: ``validate_turn`` ends it as soon as
     a turn parses as a verdict, and ``final_turn`` sends one extra turn with the
@@ -88,38 +88,38 @@ def build_reviewer(settings: Settings, workspace: FileTools | str | Path) -> Age
     answer instead of prose.
     """
     json_format = (
-        {"response_format": REVIEWER_RESPONSE_FORMAT}
-        if settings.llm_agent_reviewer_json_format
+        {"response_format": COMMAND_REVIEWER_RESPONSE_FORMAT}
+        if settings.llm_agent_command_reviewer_json_format
         else {}
     )
-    max_tokens = settings.llm_agent_reviewer_max_tokens
-    if not settings.llm_agent_reviewer_read_files:
+    max_tokens = settings.llm_agent_command_reviewer_max_tokens
+    if not settings.llm_agent_command_reviewer_read_files:
         return Agent(
-            instructions=REVIEWER_INSTRUCTIONS,
+            instructions=COMMAND_REVIEWER_INSTRUCTIONS,
             model_kwargs={"max_tokens": max_tokens, **json_format},
         )
 
     root = workspace.root if isinstance(workspace, FileTools) else workspace
     policy = apply_overrides(
-        REVIEWER_POLICY,
+        COMMAND_REVIEWER_POLICY,
         only=settings.llm_agent_tool_only,
         deny=settings.llm_agent_tool_deny,
     )
-    toolset = resolve(FileTools(root).toolset(), policy, label="reviewer")
+    toolset = resolve(FileTools(root).toolset(), policy, label="command-reviewer")
     if not toolset:
         # Every tool was denied: keep the single-turn grammar path instead of
         # installing loop hooks that require handlers.
         return Agent(
-            instructions=REVIEWER_INSTRUCTIONS,
+            instructions=COMMAND_REVIEWER_INSTRUCTIONS,
             model_kwargs={"max_tokens": max_tokens, **json_format},
         )
     return Agent(
-        instructions=REVIEWER_INSTRUCTIONS,
+        instructions=COMMAND_REVIEWER_INSTRUCTIONS,
         toolsets=(toolset,),
         model_kwargs={
             "max_tokens": max_tokens,
-            "max_agent_loop": settings.llm_agent_reviewer_max_loop,
-            "max_tool_calls_per_loop": settings.llm_agent_reviewer_max_calls,
+            "max_agent_loop": settings.llm_agent_command_reviewer_max_loop,
+            "max_tool_calls_per_loop": settings.llm_agent_command_reviewer_max_calls,
             "validate_turn": _has_verdict,
             "final_turn": FinalTurn(payload={**json_format, "thinking": False}),
         },
@@ -127,7 +127,7 @@ def build_reviewer(settings: Settings, workspace: FileTools | str | Path) -> Age
 
 
 #: Appended to the prompt only when the reviewer can actually read files.
-REVIEWER_FILES_HINT = (
+COMMAND_REVIEWER_FILES_HINT = (
     "Referenced files:\n"
     "The read_file tool takes paths relative to the shared "
     "workspace root; the working directory above is relative to that same root, so a bare file "
@@ -139,23 +139,23 @@ REVIEWER_FILES_HINT = (
 
 #: The contract the model obeys when it is the last thing in the user turn,
 #: even with thinking disabled; keep it short and imperative.
-REVIEWER_OUTPUT_CONTRACT = (
+COMMAND_REVIEWER_OUTPUT_CONTRACT = (
     "When you give your verdict, answer with one JSON object and nothing else —\n"
     "no prose, no code fences, no explanation around it:\n"
     '{"risk": "SAFE" | "MEDIUM" | "RISKY", "justification": "at most 30 words"}\n'
 )
 
 
-def build_review_prompt(
+def build_command_review_prompt(
     goal: str, request: dict[str, Any], *, read_files: bool = False
 ) -> str:
-    """The user turn handed to the reviewer agent.
+    """The user turn handed to the command reviewer agent.
 
     The request's ``narration`` is deliberately not included: it is the assistant's message
     to the user, shown in the approval prompt, while the reviewer judges the command from
     the required per-call ``purpose`` and, when allowed, the files it executes.
     """
-    files = REVIEWER_FILES_HINT if read_files else ""
+    files = COMMAND_REVIEWER_FILES_HINT if read_files else ""
     return (
         f"User goal:\n{goal.strip() or '(not provided)'}\n\n"
         f"Proposed command:\n{request.get('command', '')}\n\n"
@@ -163,23 +163,23 @@ def build_review_prompt(
         f"Working directory:\n{request.get('cwd', '.')}\n\n"
         f"Operating system:\n{platform.system()}\n\n"
         f"{files}"
-        f"{REVIEWER_OUTPUT_CONTRACT}"
+        f"{COMMAND_REVIEWER_OUTPUT_CONTRACT}"
     )
 
 
-def review(
+def review_command(
     agent: Agent, client: LLMClient, goal: str, request: dict[str, Any]
 ) -> dict[str, str] | None:
     """Run one fresh review and return ``{risk, justification}`` or ``None``.
 
-    A fresh :class:`ChatSession` per review keeps the reviewer isolated from the
-    executor's history; ``agent`` is built once per run by the wiring. The loop
+    A fresh :class:`ChatSession` per review keeps the command reviewer isolated from
+    the executor's history; ``agent`` is built once per run by the wiring. The loop
     stops on the first turn that parses as a verdict or, at the ceiling, on the
     forced JSON turn. Any transport failure or non-completed turn is logged and
     returns ``None``; the caller decides whether to ask the user or reject.
     """
     LOGGER.info(
-        "security review request command=%r purpose=%r cwd=%r",
+        "command review request command=%r purpose=%r cwd=%r",
         shorten(str(request.get("command", ""))),
         shorten(str(request.get("purpose", ""))),
         request.get("cwd", "."),
@@ -187,11 +187,11 @@ def review(
     started = time.perf_counter()
     try:
         run = ChatSession(client, agent).send(
-            build_review_prompt(goal, request, read_files=agent.handlers is not None)
+            build_command_review_prompt(goal, request, read_files=agent.handlers is not None)
         )
     except Exception as exc:  # noqa: BLE001 - reviewer failure must not abort the run
         LOGGER.warning(
-            "security reviewer failed after %.0f ms: %s",
+            "command reviewer failed after %.0f ms: %s",
             (time.perf_counter() - started) * 1000,
             exc,
         )
@@ -200,16 +200,16 @@ def review(
     elapsed_ms = (time.perf_counter() - started) * 1000
     if run.status is not RunStatus.COMPLETED:
         LOGGER.warning(
-            "security reviewer failed after %.0f ms: %s",
+            "command reviewer failed after %.0f ms: %s",
             elapsed_ms,
             run.error or run.status.value,
         )
         return None
 
-    verdict = parse_review(run.text or "")
+    verdict = parse_command_review(run.text or "")
     if verdict is None:
         LOGGER.warning(
-            "security reviewer returned no verdict after %.0f ms in %d turn(s): %r",
+            "command reviewer returned no verdict after %.0f ms in %d turn(s): %r",
             elapsed_ms,
             run.iterations,
             shorten(run.text or ""),
@@ -217,7 +217,7 @@ def review(
         return None
 
     LOGGER.info(
-        "security review verdict risk=%s justification=%r in %.0f ms turns=%d (tokens=%s)",
+        "command review verdict risk=%s justification=%r in %.0f ms turns=%d (tokens=%s)",
         verdict["risk"],
         verdict["justification"],
         elapsed_ms,
@@ -227,8 +227,8 @@ def review(
     return verdict
 
 
-def parse_review(text: str) -> dict[str, str] | None:
-    """Parse the reviewer's answer, tolerating fences, prose and reasoning.
+def parse_command_review(text: str) -> dict[str, str] | None:
+    """Parse the command reviewer's answer, tolerating fences, prose and reasoning.
 
     Every ``{`` is decoded rather than slicing first-brace to last-brace: a model
     that quotes the expected schema while thinking otherwise leaves the real

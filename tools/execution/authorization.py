@@ -4,8 +4,8 @@ Four modes map one proposed command to a decision:
 
 * ``disabled``  - reject (the tool should not even be offered).
 * ``manual``    - ask the user, every time.
-* ``review``    - a security reviewer auto-approves SAFE, asks for MEDIUM and
-                  rejects RISKY; a reviewer failure falls back to asking the user.
+* ``review``    - a command reviewer auto-approves SAFE, asks for MEDIUM and
+                  rejects RISKY; a command reviewer failure falls back to asking the user.
 * ``dangerous`` - allow without asking.
 
 The user prompt is synchronous and bounded by an approval timeout: it waits on
@@ -24,7 +24,7 @@ from typing import Any
 from core.prompt import can_time_out, read_line
 from core.text import shorten
 
-Reviewer = Callable[[dict[str, Any]], dict[str, Any] | None]
+CommandReviewer = Callable[[dict[str, Any]], dict[str, Any] | None]
 Prompter = Callable[[dict[str, Any], int], str]
 
 _APPROVED = "approved"
@@ -48,7 +48,7 @@ def authorize(
     request: dict[str, Any],
     mode: str,
     *,
-    reviewer: Reviewer | None = None,
+    command_reviewer: CommandReviewer | None = None,
     prompt: Prompter | None = None,
     approval_timeout: int = 300,
 ) -> Decision:
@@ -59,10 +59,10 @@ def authorize(
         return Decision(False, "execution_disabled")
 
     if mode == "review":
-        assessment = reviewer(request) if reviewer is not None else None
+        assessment = command_reviewer(request) if command_reviewer is not None else None
         if assessment is None:
-            # A broken reviewer must never approve: fall back to asking the user,
-            # and report the reviewer failure when nobody is available to ask.
+            # A broken command reviewer must never approve: fall back to asking the user,
+            # and report the command reviewer failure when nobody is available to ask.
             decision = _ask(request, prompt, approval_timeout)
             if not decision.approved and decision.reason == "approval_unavailable":
                 return Decision(False, "review_unavailable")

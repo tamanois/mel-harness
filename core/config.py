@@ -237,6 +237,12 @@ class Settings(BaseSettings):
         default=None,
         description="Wall-clock budget (seconds) for the agent tool loop; empty uses the guard default.",
     )
+    llm_agent_max_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Completion token cap for one executor turn; 0 sends no max_tokens "
+        "(unlimited) and overrides any global DEFAULT_MAX_TOKENS.",
+    )
     llm_agent_verbose_loop: bool = Field(
         default=False,
         description="Print one metrics line plus the assistant message after every agent loop.",
@@ -316,9 +322,15 @@ class Settings(BaseSettings):
         default=None,
         description="Thinking toggle for the planner; None reuses enable_thinking.",
     )
+    llm_agent_planner_max_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Completion token cap for one planner turn; 0 sends no max_tokens "
+        "(unlimited) and overrides any global DEFAULT_MAX_TOKENS.",
+    )
 
     # --- Task reviewer (agents/task_reviewer.py) --------------------------
-    llm_agent_review_only: bool = Field(
+    llm_agent_task_review_only: bool = Field(
         default=False,
         description="Run only the task reviewer against an already-executed task "
         "(--task-id, else the latest) and skip the goal turn.",
@@ -382,7 +394,7 @@ class Settings(BaseSettings):
     llm_agent_exec_mode: ExecMode = Field(
         default="manual",
         description="Authorization policy for exec_command: 'disabled' hides the tool, "
-        "'manual' asks the user for every command, 'review' lets a security reviewer "
+        "'manual' asks the user for every command, 'review' lets a command reviewer "
         "auto-approve SAFE commands and asks for MEDIUM ones, 'dangerous' runs everything.",
     )
     llm_agent_exec_timeout: int = Field(
@@ -407,57 +419,57 @@ class Settings(BaseSettings):
         "bytes are dropped and reported in read results. 0 disables the cap.",
     )
 
-    # --- Security reviewer (agents/reviewer.py) ---------------------------
-    llm_agent_reviewer_model: str = Field(
+    # --- Command reviewer (agents/command_reviewer.py) --------------------
+    llm_agent_command_reviewer_model: str = Field(
         default="",
-        description="Model for the exec security reviewer; empty reuses model_name.",
+        description="Model for the command reviewer; empty reuses model_name.",
     )
-    llm_agent_reviewer_api_base: str = Field(
+    llm_agent_command_reviewer_api_base: str = Field(
         default="",
-        description="Base URL for the exec security reviewer; empty reuses api_base/llm_host.",
+        description="Base URL for the command reviewer; empty reuses api_base/llm_host.",
     )
-    llm_agent_reviewer_api_key: SecretStr = Field(
+    llm_agent_command_reviewer_api_key: SecretStr = Field(
         default=SecretStr(""),
-        description="API key for the exec security reviewer; empty reuses api_key.",
+        description="API key for the command reviewer; empty reuses api_key.",
     )
-    llm_agent_reviewer_context_tokens: int = Field(
+    llm_agent_command_reviewer_context_tokens: int = Field(
         default=0,
         ge=0,
-        description="Context window in tokens for the exec security reviewer; "
+        description="Context window in tokens for the command reviewer; "
         "0 reuses llm_context_tokens.",
     )
-    llm_agent_reviewer_thinking: bool | None = Field(
+    llm_agent_command_reviewer_thinking: bool | None = Field(
         default=None,
-        description="Thinking toggle for the exec security reviewer; "
+        description="Thinking toggle for the command reviewer; "
         "None reuses enable_thinking.",
     )
-    llm_agent_reviewer_read_files: bool = Field(
+    llm_agent_command_reviewer_read_files: bool = Field(
         default=True,
-        description="Let the exec security reviewer inspect files a command references "
+        description="Let the command reviewer inspect files a command references "
         "(read_file inside the shared workspace); false keeps the "
         "reviewer a single tool-less turn.",
     )
-    llm_agent_reviewer_json_format: bool = Field(
+    llm_agent_command_reviewer_json_format: bool = Field(
         default=True,
-        description="Constrain the reviewer's answer with response_format "
+        description="Constrain the command reviewer's answer with response_format "
         "{'type': 'json_object'}; disable only for a provider that rejects it.",
     )
-    llm_agent_reviewer_max_tokens: int = Field(
+    llm_agent_command_reviewer_max_tokens: int = Field(
         default=10_000,
         ge=1,
-        description="Completion token cap for one security-review turn; the answer is a "
+        description="Completion token cap for one command-review turn; the answer is a "
         "short JSON verdict, so a chatty model cannot spend more than this.",
     )
-    llm_agent_reviewer_max_loop: int = Field(
+    llm_agent_command_reviewer_max_loop: int = Field(
         default=6,
         ge=1,
-        description="Tool-using assistant turns one security review may take when it reads "
+        description="Tool-using assistant turns one command review may take when it reads "
         "files; one extra no-tools turn then forces the JSON verdict.",
     )
-    llm_agent_reviewer_max_calls: int = Field(
+    llm_agent_command_reviewer_max_calls: int = Field(
         default=3,
         ge=1,
-        description="Tool executions one security review may make per assistant turn "
+        description="Tool executions one command review may make per assistant turn "
         "(the cap resets each turn).",
     )
 
@@ -554,6 +566,12 @@ class Settings(BaseSettings):
         description="Tool executions a delegated investigation may make per assistant turn "
         "(the cap resets each turn); kept separate from max_tool_calls_per_loop.",
     )
+    llm_agent_subagent_max_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Completion token cap for one sub-agent turn; 0 sends no max_tokens "
+        "(unlimited) and overrides any global DEFAULT_MAX_TOKENS.",
+    )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------
     llm_prompt: str | None = Field(
@@ -582,8 +600,8 @@ def _layer_model_overrides(
     """Copy of ``settings`` with non-empty per-agent overrides layered on top.
 
     Empty strings, a zero context size and an unset thinking toggle mean "reuse the
-    base configuration", so an unset planner or reviewer model transparently falls
-    back to the executor's configuration. ``model_copy`` is used rather than a
+    base configuration", so an unset planner or command reviewer model transparently
+    falls back to the executor's configuration. ``model_copy`` is used rather than a
     second ``Settings()`` so ``cli_parse_args`` does not consume ``sys.argv`` twice.
     """
     updates: dict[str, Any] = {}
@@ -615,15 +633,15 @@ def planner_settings(settings: Settings) -> Settings:
     )
 
 
-def reviewer_settings(settings: Settings) -> Settings:
-    """Copy of ``settings`` with the security-reviewer overrides layered on top."""
+def command_reviewer_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the command-reviewer overrides layered on top."""
     return _layer_model_overrides(
         settings,
-        model=settings.llm_agent_reviewer_model,
-        api_base=settings.llm_agent_reviewer_api_base,
-        api_key=settings.llm_agent_reviewer_api_key,
-        context_tokens=settings.llm_agent_reviewer_context_tokens,
-        thinking=settings.llm_agent_reviewer_thinking,
+        model=settings.llm_agent_command_reviewer_model,
+        api_base=settings.llm_agent_command_reviewer_api_base,
+        api_key=settings.llm_agent_command_reviewer_api_key,
+        context_tokens=settings.llm_agent_command_reviewer_context_tokens,
+        thinking=settings.llm_agent_command_reviewer_thinking,
     )
 
 

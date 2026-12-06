@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from tools.execution.authorization import Decision, Reviewer, Prompter, authorize
+from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize
 from tools.execution.executor import run_command
 from tools.files.paths import PathSandbox
 
@@ -19,7 +19,7 @@ EXEC_TOOL: dict[str, Any] = {
             "checks, short scripts, short compiles). For long-running commands or servers "
             "use the job tool instead. The command is subject to an authorization policy: "
             "it may run, ask the user for approval, or be rejected. Always give a short "
-            "purpose so the reviewer and the user understand why it is needed. If a command "
+            "purpose so the command reviewer and the user understand why it is needed. If a command "
             "is denied, respect the decision instead of retrying it or achieving the same "
             "effect another way."
         ),
@@ -62,7 +62,7 @@ def exec_command(
     _default_timeout: int,
     _approval_timeout: int,
     _max_output_chars: int,
-    _reviewer: Reviewer | None = None,
+    _command_reviewer: CommandReviewer | None = None,
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
@@ -80,7 +80,7 @@ def exec_command(
     decision = authorize(
         request,
         _mode,
-        reviewer=_reviewer,
+        command_reviewer=_command_reviewer,
         prompt=_prompt,
         approval_timeout=_approval_timeout,
     )

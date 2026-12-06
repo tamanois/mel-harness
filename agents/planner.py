@@ -618,6 +618,10 @@ def build_planner(
     }
     if settings.default_temperature is not None:
         model_kwargs["temperature"] = settings.default_temperature
+    max_tokens = settings.llm_agent_planner_max_tokens
+    # 0 means "send no max_tokens at all": an explicit None overrides any global
+    # DEFAULT_MAX_TOKENS and is dropped from the request by the client.
+    model_kwargs["max_tokens"] = max_tokens if max_tokens > 0 else None
     return Agent(
         instructions=planner_instructions(plan_target),
         toolsets=(toolset,) if toolset else (),

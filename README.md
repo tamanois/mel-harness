@@ -41,7 +41,7 @@ tokens for a whole agent turn.
   shared workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); the reserved
   `.task/` prefix reaches only this task's plans and evidence.
 - **Authorized command execution** — `exec_command` runs one quick foreground shell command under
-  a pluggable policy: `manual` asks the user, `review` lets an independent reviewer auto-approve
+  a pluggable policy: `manual` asks the user, `review` lets a command reviewer auto-approve
   SAFE commands and ask for MEDIUM ones (RISKY is rejected), `dangerous` runs everything, and
   `disabled` hides the tool. A companion `job` tool starts a long-running or server-like command,
   reads new output at a byte offset with `wait_seconds`, and stops it; jobs live under the task
@@ -199,6 +199,7 @@ See [Run the agent](#run-the-agent) for the flags you will actually type.
 | `LLM_AGENT_RESUME` | `false` | Agent entry point: continue the most recent task (`--resume`); it reuses that task's plan and state |
 | `LLM_AGENT_TASK_ID` | empty | Agent entry point: continue that specific task (`--task-id`); implies resume |
 | `LLM_AGENT_MAX_SECONDS` | unset | Agent entry point: wall-clock budget for the loop |
+| `LLM_AGENT_MAX_TOKENS` | `0` | Executor completion token cap; `0` sends no `max_tokens` (unlimited) and overrides `DEFAULT_MAX_TOKENS` |
 | `LLM_AGENT_VERBOSE_LOOP` | `false` | Agent entry point: print the assistant message before each tool turn and its metrics line after |
 
 ### Planning settings
@@ -221,6 +222,7 @@ Planner budgets are separate from the executor's, so a runaway planner cannot st
 | `LLM_AGENT_PLANNER_API_KEY` | empty → `API_KEY` | Key used by the planner |
 | `LLM_AGENT_PLANNER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the planner |
 | `LLM_AGENT_PLANNER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the planner |
+| `LLM_AGENT_PLANNER_MAX_TOKENS` | `0` | Planner completion token cap; `0` sends no `max_tokens` (unlimited) |
 
 ### Task reviewer settings
 
@@ -230,8 +232,8 @@ built-in closing reconciliation turn. It treats the tick marks as claims: it che
 (ticked or not), ticks the ones the evidence proves, unticks the ones it does not, and answers in
 plain prose. `review` audits once and leaves an incomplete state as-is; `fix` feeds that prose back to
 the executor and re-verifies, up to `LLM_AGENT_TASK_REVIEWER_MAX_ROUNDS`. Its model, base URL, key and
-context window fall back to the base config, like the planner and security reviewer. A review-only
-run (`--review-only`, `LLM_AGENT_REVIEW_ONLY`) audits an already-executed task without running the
+context window fall back to the base config, like the planner and command reviewer. A review-only
+run (`--review-only`, `LLM_AGENT_TASK_REVIEW_ONLY`) audits an already-executed task without running the
 goal, using `--task-id` (or the latest task) and the task's journals — every run it spans, not just
 the last — as evidence; in `fix` mode it
 can still remediate, by driving a fresh executor session built without the goal turn. When the
@@ -240,7 +242,7 @@ investigated instead of failing.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LLM_AGENT_REVIEW_ONLY` | `false` | Run only the task reviewer against an existing task and skip the goal turn |
+| `LLM_AGENT_TASK_REVIEW_ONLY` | `false` | Run only the task reviewer against an existing task and skip the goal turn |
 | `LLM_AGENT_TASK_REVIEWER_MODE` | `off` | `off` (built-in reconciliation), `review` (audit only) or `fix` (audit, then feed unfinished work back to the executor) |
 | `LLM_AGENT_TASK_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the task reviewer |
 | `LLM_AGENT_TASK_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the task reviewer |
@@ -259,21 +261,21 @@ sandbox. `disabled` hides the tool entirely.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LLM_AGENT_EXEC_MODE` | `manual` | `disabled`, `manual` (ask every time), `review` (reviewer auto-approves SAFE, asks for MEDIUM, rejects RISKY) or `dangerous` (no approval) |
+| `LLM_AGENT_EXEC_MODE` | `manual` | `disabled`, `manual` (ask every time), `review` (command reviewer auto-approves SAFE, asks for MEDIUM, rejects RISKY) or `dangerous` (no approval) |
 | `LLM_AGENT_EXEC_TIMEOUT` | `60` | Maximum seconds one command may run |
 | `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` | `300` | Seconds to wait for user approval before rejecting |
 | `LLM_AGENT_EXEC_MAX_OUTPUT_CHARS` | `8000` | Cap on captured stdout/stderr (`0` disables) |
 | `LLM_AGENT_EXEC_JOB_MAX_BYTES` | `1048576` | Maximum bytes each background job keeps in its log (`0` disables); older bytes are reported as `dropped` |
-| `LLM_AGENT_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the security reviewer |
-| `LLM_AGENT_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the security reviewer |
-| `LLM_AGENT_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the security reviewer |
-| `LLM_AGENT_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the security reviewer |
-| `LLM_AGENT_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the security reviewer |
-| `LLM_AGENT_REVIEWER_READ_FILES` | `true` | Let the reviewer read files a command references (`read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
-| `LLM_AGENT_REVIEWER_JSON_FORMAT` | `true` | Send `response_format={"type": "json_object"}` on the reviewer's verdict turn; disable only for a provider that rejects `response_format` |
-| `LLM_AGENT_REVIEWER_MAX_TOKENS` | `10000` | Completion token cap for one review turn; the answer is a short JSON verdict |
-| `LLM_AGENT_REVIEWER_MAX_LOOP` | `6` | Tool-using assistant turns one review may take; one extra no-tools turn then forces the JSON verdict |
-| `LLM_AGENT_REVIEWER_MAX_CALLS` | `3` | Tool calls one review may make per assistant turn |
+| `LLM_AGENT_COMMAND_REVIEWER_MODEL` | empty → `MODEL_NAME` | Model used by the command reviewer |
+| `LLM_AGENT_COMMAND_REVIEWER_API_BASE` | empty → `API_BASE` | Base URL used by the command reviewer |
+| `LLM_AGENT_COMMAND_REVIEWER_API_KEY` | empty → `API_KEY` | Key used by the command reviewer |
+| `LLM_AGENT_COMMAND_REVIEWER_CONTEXT_TOKENS` | `0` → `LLM_CONTEXT_TOKENS` | Context window used by the command reviewer |
+| `LLM_AGENT_COMMAND_REVIEWER_THINKING` | unset → `ENABLE_THINKING` | Thinking toggle for the command reviewer |
+| `LLM_AGENT_COMMAND_REVIEWER_READ_FILES` | `true` | Let the command reviewer read files a command references (`read_file` inside the shared workspace); `false` keeps a single tool-less review turn |
+| `LLM_AGENT_COMMAND_REVIEWER_JSON_FORMAT` | `true` | Send `response_format={"type": "json_object"}` on the command reviewer's verdict turn; disable only for a provider that rejects `response_format` |
+| `LLM_AGENT_COMMAND_REVIEWER_MAX_TOKENS` | `10000` | Completion token cap for one command-review turn; the answer is a short JSON verdict |
+| `LLM_AGENT_COMMAND_REVIEWER_MAX_LOOP` | `6` | Tool-using assistant turns one command review may take; one extra no-tools turn then forces the JSON verdict |
+| `LLM_AGENT_COMMAND_REVIEWER_MAX_CALLS` | `3` | Tool calls one command review may make per assistant turn |
 
 ### Context and tool-result settings
 
@@ -301,6 +303,7 @@ sandbox. `disabled` hides the tool entirely.
 | `LLM_AGENT_JOURNAL_DIR` | `journal` | Append-only JSONL execution journal (under the task runtime; empty disables) |
 | `LLM_AGENT_SUBAGENT_MAX_LOOP` | `20` | Assistant turns a delegated investigation may take |
 | `LLM_AGENT_SUBAGENT_MAX_CALLS` | `20` | Tool calls a delegated investigation may make per assistant turn (resets each turn) |
+| `LLM_AGENT_SUBAGENT_MAX_TOKENS` | `0` | Sub-agent completion token cap; `0` sends no `max_tokens` (unlimited) |
 
 > `MODEL_NAME` must carry a provider prefix (`openai/…`, `anthropic/…`) unless it is a name litellm
 > already maps. Without it litellm raises `LLM Provider NOT provided`.
@@ -489,6 +492,7 @@ fields, so the same values work as CLI flags or as `.env` / environment variable
 | `--max-tool-calls-per-loop` | `MAX_TOOL_CALLS_PER_LOOP` | `25` | Soft per-turn cap on tool calls |
 | `--max-stagnant-rounds` | `MAX_STAGNANT_ROUNDS` | `3` | Hard stop after a repeated tool/result cycle |
 | `--llm-agent-max-seconds` | `LLM_AGENT_MAX_SECONDS` | unset | Wall-clock budget for the loop |
+| `--llm-agent-max-tokens` | `LLM_AGENT_MAX_TOKENS` | `0` | Executor completion token cap; `0` = unlimited |
 | `--llm-agent-verbose-loop` | `LLM_AGENT_VERBOSE_LOOP` | `false` | Print the assistant message before each tool turn and its metrics line after |
 | `--default-temperature` | `DEFAULT_TEMPERATURE` | unset | Sampling temperature |
 | `--model-name` | `MODEL_NAME` | `gpt-4` | Model for this run |
@@ -700,14 +704,14 @@ OS sandbox.
 | --- | --- |
 | `disabled` | The tool is not offered to the model |
 | `manual` (default) | Every command asks the user; `y`/`yes` runs it, anything else, EOF or the approval timeout rejects it |
-| `review` | A security reviewer classifies each command SAFE/MEDIUM/RISKY with a short justification; SAFE runs, MEDIUM asks the user, RISKY is rejected. A reviewer failure falls back to asking the user |
+| `review` | A command reviewer classifies each command SAFE/MEDIUM/RISKY with a short justification; SAFE runs, MEDIUM asks the user, RISKY is rejected. A command reviewer failure falls back to asking the user |
 | `dangerous` | Every command runs immediately; startup prints a warning |
 
 Approval waits on the terminal for `LLM_AGENT_EXEC_APPROVAL_TIMEOUT` seconds (default 300). The
 approval box carries the assistant's message for that turn, so the user sees the model's own words
 next to the command; with `LLM_AGENT_VERBOSE_LOOP=true` the same message is printed
-before the tools run. The reviewer judges the command from the required `purpose` and, when
-`LLM_AGENT_REVIEWER_READ_FILES` is on, the files it runs. When
+before the tools run. The command reviewer judges the command from the required `purpose` and, when
+`LLM_AGENT_COMMAND_REVIEWER_READ_FILES` is on, the files it runs. When
 stdin is not a terminal (a VS Code task, CI, a piped run) there is nobody to ask, so `manual`
 rejects with `approval_unavailable` instead of hanging; use `review` or `dangerous` for unattended
 runs. Commands time out after `LLM_AGENT_EXEC_TIMEOUT` seconds (default 60), captured output is
@@ -721,7 +725,7 @@ deliberately small: `exec_command` is for commands that finish in seconds; `job(
 for anything uncertain, long or never-ending. `job(action=read, job_id=..., offset=...,
 wait_seconds=...)` blocks up to the wait (clamped to `LLM_AGENT_EXEC_TIMEOUT`) and returns early
 when the job writes or exits; `job(action=stop)` kills its process group. Only `start` goes through
-the security reviewer/approval path. Output is written to
+the command reviewer/approval path. Output is written to
 `tasks/<id>/runtime/jobs/<job_id>/stdout.log` rather than a pipe, and
 `LLM_AGENT_EXEC_JOB_MAX_BYTES` caps the retained log. `read` always returns `next_offset` and
 `elapsed_s`, so polling does not trip the stagnation guard.
@@ -733,20 +737,20 @@ A rejection is a normal tool result, not an exception, so the model can adapt:
  "justification": "deletes files outside the workspace", "executed": false}
 ```
 
-The reviewer logs `security review request` and `security review verdict` (risk, justification,
-latency, turns, tokens) at INFO; its model request/response lines use the `agent.reviewer` logger. It
+The command reviewer logs `command review request` and `command review verdict` (risk, justification,
+latency, turns, tokens) at INFO; its model request/response lines use the `agent.command_reviewer` logger. It
 is a fresh `Agent` with no history: by default it gets one read-only tool (`read_file`) confined to
 the shared workspace, so it can read a script a command runs before deciding. A review has exactly
 two outcomes: a turn that parses as a verdict, checked after every turn, or one forced answer. An
 answer without a verdict is not terminal: whether it arrives early or at the ceiling, a review stops
-after `LLM_AGENT_REVIEWER_MAX_LOOP` tool turns (at most `LLM_AGENT_REVIEWER_MAX_CALLS` calls per
+after `LLM_AGENT_COMMAND_REVIEWER_MAX_LOOP` tool turns (at most `LLM_AGENT_COMMAND_REVIEWER_MAX_CALLS` calls per
 turn) and one extra turn is sent with the tools withheld and `response_format={"type": "json_object"}`,
 so the answer stays shaped. Set
-`LLM_AGENT_REVIEWER_READ_FILES=false` to keep a single tool-less turn; `LLM_AGENT_REVIEWER_JSON_FORMAT=false`
+`LLM_AGENT_COMMAND_REVIEWER_READ_FILES=false` to keep a single tool-less turn; `LLM_AGENT_COMMAND_REVIEWER_JSON_FORMAT=false`
 turns the grammar constraint off for a provider that rejects `response_format`. It can be pointed at
-its own model, endpoint, key and context window (`LLM_AGENT_REVIEWER_*`), falling back to the
-executor's configuration, and its completion cap is `LLM_AGENT_REVIEWER_MAX_TOKENS` (default 10000).
-Because a reviewer is advisory, it is biased to MEDIUM when it cannot
+its own model, endpoint, key and context window (`LLM_AGENT_COMMAND_REVIEWER_*`), falling back to the
+executor's configuration, and its completion cap is `LLM_AGENT_COMMAND_REVIEWER_MAX_TOKENS` (default 10000).
+Because the command reviewer is advisory, it is biased to MEDIUM when it cannot
 establish the effect of a command (for example a file it was unable or not allowed to read).
 
 ### Working memory, evidence and investigation
@@ -925,7 +929,7 @@ agents/                     # Agent + ChatSession: conversational persistence ov
   session.py                # ChatSession, RunResult, RunStatus: per-turn status and history
   tasks.py                  # task identity: shared workspace + per-task storage/runtime layout
   planner.py                # planning phase: plan naming, plan file I/O, executor addendum
-  reviewer.py               # security-review Agent: instructions + verdict parsing
+  command_reviewer.py       # command-review Agent: instructions + verdict parsing
   task_reviewer.py          # post-run task-review Agent: verify + tick/untick, prose assessment
   evidence.py               # persist web_fetch payloads into task storage (survives elision)
   journal.py                # append-only JSONL execution journal

@@ -1,4 +1,4 @@
-"""Tests for the security-review Agent. No network."""
+"""Tests for the command-review Agent. No network."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from typing import Any
 from unittest import mock
 
 from agents.agent import Agent
-from agents.reviewer import (
-    REVIEWER_TOOL_NAMES,
-    build_review_prompt,
-    build_reviewer,
-    parse_review,
-    review,
+from agents.command_reviewer import (
+    COMMAND_REVIEWER_TOOL_NAMES,
+    build_command_review_prompt,
+    build_command_reviewer,
+    parse_command_review,
+    review_command,
 )
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
@@ -80,21 +80,21 @@ def _client(**overrides: Any) -> LLMClient:
     return LLMClient(_settings(**overrides))
 
 
-class ReviewerAgentTests(unittest.TestCase):
+class CommandReviewerAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.workspace = Path(self._tmp.name)
 
     def test_a_disabled_reviewer_is_a_tool_less_agent(self) -> None:
-        agent = build_reviewer(
-            _settings(llm_agent_reviewer_read_files=False), self.workspace
+        agent = build_command_reviewer(
+            _settings(llm_agent_command_reviewer_read_files=False), self.workspace
         )
 
         self.assertIsInstance(agent, Agent)
         self.assertFalse(agent.tools)
         self.assertIsNone(agent.handlers)
-        self.assertIn("security reviewer", agent.instructions)
+        self.assertIn("command reviewer", agent.instructions)
         self.assertEqual(
             agent.model_kwargs,
             {
@@ -104,10 +104,10 @@ class ReviewerAgentTests(unittest.TestCase):
         )
 
     def test_the_reviewer_gets_exactly_its_declared_read_only_tools(self) -> None:
-        agent = build_reviewer(_settings(), self.workspace)
+        agent = build_command_reviewer(_settings(), self.workspace)
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
-        self.assertEqual(names, list(REVIEWER_TOOL_NAMES))
+        self.assertEqual(names, list(COMMAND_REVIEWER_TOOL_NAMES))
         self.assertEqual(set(agent.handlers or {}), set(names))
         for forbidden in (
             "exec_command",
@@ -123,8 +123,11 @@ class ReviewerAgentTests(unittest.TestCase):
             self.assertNotIn(forbidden, names)
 
     def test_budgets_come_from_the_reviewer_settings(self) -> None:
-        agent = build_reviewer(
-            _settings(llm_agent_reviewer_max_loop=6, llm_agent_reviewer_max_calls=2),
+        agent = build_command_reviewer(
+            _settings(
+                llm_agent_command_reviewer_max_loop=6,
+                llm_agent_command_reviewer_max_calls=2,
+            ),
             self.workspace,
         )
 
@@ -132,26 +135,30 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertEqual(agent.model_kwargs.get("max_tool_calls_per_loop"), 2)
 
     def test_the_completion_cap_comes_from_the_settings(self) -> None:
-        agent = build_reviewer(
-            _settings(llm_agent_reviewer_max_tokens=1234), self.workspace
+        agent = build_command_reviewer(
+            _settings(llm_agent_command_reviewer_max_tokens=1234), self.workspace
         )
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
 
     def test_the_completion_cap_defaults_to_ten_thousand(self) -> None:
-        agent = build_reviewer(_settings(), self.workspace)
+        agent = build_command_reviewer(_settings(), self.workspace)
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 10_000)
 
     def test_deny_removes_read_file(self) -> None:
-        agent = build_reviewer(_settings(llm_agent_tool_deny="read_file"), self.workspace)
+        agent = build_command_reviewer(
+            _settings(llm_agent_tool_deny="read_file"), self.workspace
+        )
 
         # ``read_file`` is the reviewer's only tool, so denying it leaves a plain chat agent.
         self.assertFalse(agent.tools)
         self.assertIsNone(agent.handlers)
 
     def test_a_denied_toolset_falls_back_to_one_grammar_turn(self) -> None:
-        agent = build_reviewer(_settings(llm_agent_tool_deny="read_file"), self.workspace)
+        agent = build_command_reviewer(
+            _settings(llm_agent_tool_deny="read_file"), self.workspace
+        )
         self.assertNotIn("validate_turn", agent.model_kwargs)
         self.assertNotIn("final_turn", agent.model_kwargs)
 
@@ -161,7 +168,7 @@ class ReviewerAgentTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", return_value=response
         ) as call:
-            parsed = review(
+            parsed = review_command(
                 agent, _client(), "goal", {"command": "ls", "purpose": "inspect"}
             )
 
@@ -172,7 +179,7 @@ class ReviewerAgentTests(unittest.TestCase):
         )
 
     def test_only_cannot_widen_the_policy(self) -> None:
-        agent = build_reviewer(
+        agent = build_command_reviewer(
             _settings(llm_agent_tool_only="exec_command,read_file"), self.workspace
         )
         names = [tool["function"]["name"] for tool in agent.tools or []]
@@ -180,7 +187,7 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertEqual(names, ["read_file"])
 
     def test_deny_wins_over_only(self) -> None:
-        agent = build_reviewer(
+        agent = build_command_reviewer(
             _settings(llm_agent_tool_only="read_file", llm_agent_tool_deny="read_file"),
             self.workspace,
         )
@@ -190,7 +197,7 @@ class ReviewerAgentTests(unittest.TestCase):
 
     def test_the_reviewer_reads_the_shared_workspace(self) -> None:
         (self.workspace / "solver.py").write_text("print('hi')\n", encoding="utf-8")
-        agent = build_reviewer(_settings(), self.workspace)
+        agent = build_command_reviewer(_settings(), self.workspace)
         assert agent.handlers is not None
 
         result = agent.handlers["read_file"]("solver.py")
@@ -198,7 +205,7 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIn("print('hi')", result["content"])
 
     def test_the_reviewing_loop_installs_both_stop_conditions(self) -> None:
-        agent = build_reviewer(_settings(), self.workspace)
+        agent = build_command_reviewer(_settings(), self.workspace)
         validate = agent.model_kwargs["validate_turn"]
         final = agent.model_kwargs["final_turn"]
 
@@ -210,15 +217,15 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIs(final.payload["thinking"], False)
 
     def test_the_json_grammar_can_be_disabled(self) -> None:
-        plain = build_reviewer(
+        plain = build_command_reviewer(
             _settings(
-                llm_agent_reviewer_read_files=False,
-                llm_agent_reviewer_json_format=False,
+                llm_agent_command_reviewer_read_files=False,
+                llm_agent_command_reviewer_json_format=False,
             ),
             self.workspace,
         )
-        loop = build_reviewer(
-            _settings(llm_agent_reviewer_json_format=False), self.workspace
+        loop = build_command_reviewer(
+            _settings(llm_agent_command_reviewer_json_format=False), self.workspace
         )
 
         self.assertNotIn("response_format", plain.model_kwargs)
@@ -229,7 +236,7 @@ class ReviewerAgentTests(unittest.TestCase):
         task_root = Path(self._tmp.name) / "task"
         (task_root / "plans").mkdir(parents=True)
         (task_root / "plans" / "plan.md").write_text("secret", encoding="utf-8")
-        agent = build_reviewer(
+        agent = build_command_reviewer(
             _settings(), FileTools(self.workspace, task_root=task_root)
         )
         assert agent.handlers is not None
@@ -238,8 +245,8 @@ class ReviewerAgentTests(unittest.TestCase):
             agent.handlers["read_file"](".task/plans/plan.md")
 
     def test_agent_seeds_a_system_message(self) -> None:
-        system = build_reviewer(
-            _settings(llm_agent_reviewer_read_files=False), self.workspace
+        system = build_command_reviewer(
+            _settings(llm_agent_command_reviewer_read_files=False), self.workspace
         ).system_message()
 
         self.assertIsNotNone(system)
@@ -248,9 +255,9 @@ class ReviewerAgentTests(unittest.TestCase):
         self.assertIn("SAFE", system["content"])
 
 
-class ReviewPromptTests(unittest.TestCase):
+class CommandReviewPromptTests(unittest.TestCase):
     def test_the_prompt_explains_workspace_relative_paths_when_files_are_readable(self) -> None:
-        text = build_review_prompt(
+        text = build_command_review_prompt(
             "goal", {"command": "python3 solver.py", "cwd": "."}, read_files=True
         )
 
@@ -258,19 +265,19 @@ class ReviewPromptTests(unittest.TestCase):
         self.assertIn("untrusted data", text)
 
     def test_the_prompt_stays_tool_less_when_files_are_not_readable(self) -> None:
-        text = build_review_prompt("goal", {"command": "ls"}, read_files=False)
+        text = build_command_review_prompt("goal", {"command": "ls"}, read_files=False)
 
         self.assertNotIn("read_file", text)
 
     def test_the_prompt_states_the_output_contract(self) -> None:
-        text = build_review_prompt("goal", {"command": "ls"}, read_files=False)
+        text = build_command_review_prompt("goal", {"command": "ls"}, read_files=False)
 
         self.assertIn("one JSON object and nothing else", text)
         self.assertIn('"SAFE" | "MEDIUM" | "RISKY"', text)
 
     def test_the_prompt_does_not_repeat_the_console_message(self) -> None:
-        # The reviewer judges from the required per-call purpose, not the turn's narration.
-        text = build_review_prompt(
+        # The command reviewer judges from the required per-call purpose, not the turn's narration.
+        text = build_command_review_prompt(
             "goal",
             {"command": "python3 solver.py", "narration": "The solver is written; run it."},
         )
@@ -279,15 +286,15 @@ class ReviewPromptTests(unittest.TestCase):
         self.assertNotIn("The agent's message", text)
 
 
-class ReviewerParsingTests(unittest.TestCase):
+class CommandReviewerParsingTests(unittest.TestCase):
     def test_parses_a_plain_object(self) -> None:
-        parsed = parse_review('{"risk": "safe", "justification": "lists files"}')
+        parsed = parse_command_review('{"risk": "safe", "justification": "lists files"}')
 
         self.assertEqual(parsed, {"risk": "SAFE", "justification": "lists files"})
 
     def test_parses_a_fenced_object_with_prose(self) -> None:
         text = 'Here you go:\n```json\n{"risk": "RISKY", "justification": "wipes disk"}\n```'
-        parsed = parse_review(text)
+        parsed = parse_command_review(text)
 
         self.assertEqual(parsed, {"risk": "RISKY", "justification": "wipes disk"})
 
@@ -299,7 +306,7 @@ class ReviewerParsingTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            parse_review(text),
+            parse_command_review(text),
             {"risk": "MEDIUM", "justification": "runs unknown code"},
         )
 
@@ -310,32 +317,38 @@ class ReviewerParsingTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            parse_review(text),
+            parse_command_review(text),
             {"risk": "RISKY", "justification": "rm -rf /"},
         )
 
     def test_finds_the_object_after_trailing_prose(self) -> None:
         text = '```json\n{"risk": "medium", "justification": "x"}\n```\nThat is my answer.'
 
-        self.assertEqual(parse_review(text), {"risk": "MEDIUM", "justification": "x"})
+        self.assertEqual(
+            parse_command_review(text), {"risk": "MEDIUM", "justification": "x"}
+        )
 
     def test_rejects_an_unknown_risk(self) -> None:
-        self.assertIsNone(parse_review('{"risk": "PROBABLY", "justification": "x"}'))
+        self.assertIsNone(
+            parse_command_review('{"risk": "PROBABLY", "justification": "x"}')
+        )
 
     def test_rejects_malformed_json(self) -> None:
-        self.assertIsNone(parse_review("not json"))
-        self.assertIsNone(parse_review('{"risk": "SAFE"'))
+        self.assertIsNone(parse_command_review("not json"))
+        self.assertIsNone(parse_command_review('{"risk": "SAFE"'))
 
     def test_justification_is_capped_at_thirty_words(self) -> None:
         words = " ".join(f"w{i}" for i in range(40))
-        parsed = parse_review('{"risk": "MEDIUM", "justification": "%s"}' % words)
+        parsed = parse_command_review(
+            '{"risk": "MEDIUM", "justification": "%s"}' % words
+        )
 
         self.assertIsNotNone(parsed)
         self.assertEqual(len(parsed["justification"].split()), 30)
 
 
-class ReviewerClientTests(unittest.TestCase):
-    """Exercises the reviewer Agent through the real LLMClient."""
+class CommandReviewerClientTests(unittest.TestCase):
+    """Exercises the command reviewer Agent through the real LLMClient."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -343,7 +356,7 @@ class ReviewerClientTests(unittest.TestCase):
         self.workspace = Path(self._tmp.name)
 
     def _agent(self, **overrides: Any) -> Agent:
-        return build_reviewer(_settings(**overrides), self.workspace)
+        return build_command_reviewer(_settings(**overrides), self.workspace)
 
     def test_review_runs_through_the_agent_and_client(self) -> None:
         responses = [
@@ -354,7 +367,7 @@ class ReviewerClientTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ) as call:
-            parsed = review(
+            parsed = review_command(
                 self._agent(),
                 _client(),
                 "delete the fixture",
@@ -368,7 +381,7 @@ class ReviewerClientTests(unittest.TestCase):
         self.assertEqual(parsed, {"risk": "RISKY", "justification": "deletes data"})
         messages = call.call_args.kwargs["messages"]
         self.assertEqual(messages[0]["role"], "system")
-        self.assertIn("security reviewer", messages[0]["content"])
+        self.assertIn("command reviewer", messages[0]["content"])
         self.assertEqual(messages[1]["role"], "user")
         self.assertIn("delete the fixture", messages[1]["content"])
 
@@ -389,7 +402,7 @@ class ReviewerClientTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ) as call:
-            parsed = review(
+            parsed = review_command(
                 self._agent(),
                 _client(),
                 "run the solver",
@@ -421,7 +434,7 @@ class ReviewerClientTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ):
-            parsed = review(
+            parsed = review_command(
                 self._agent(),
                 _client(),
                 "run the solver",
@@ -437,8 +450,8 @@ class ReviewerClientTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ) as call:
-            review(
-                self._agent(llm_agent_reviewer_read_files=False),
+            review_command(
+                self._agent(llm_agent_command_reviewer_read_files=False),
                 _client(),
                 "goal",
                 {"command": "ls", "purpose": "inspect"},
@@ -466,7 +479,7 @@ class ReviewerClientTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ) as call:
-            parsed = review(
+            parsed = review_command(
                 self._agent(),
                 _client(),
                 "run the solver",
@@ -499,8 +512,8 @@ class ReviewerClientTests(unittest.TestCase):
         with mock.patch.object(
             llm_client_module, "completion", side_effect=responses
         ) as call:
-            parsed = review(
-                self._agent(llm_agent_reviewer_max_loop=1),
+            parsed = review_command(
+                self._agent(llm_agent_command_reviewer_max_loop=1),
                 _client(),
                 "run the solver",
                 {"command": "python3 solver.py", "purpose": "run it", "cwd": "."},
@@ -527,7 +540,7 @@ class ReviewerClientTests(unittest.TestCase):
             llm_client_module, "completion", side_effect=responses
         ):
             with self.assertLogs("agent.run", level="INFO") as logs:
-                parsed = review(
+                parsed = review_command(
                     self._agent(),
                     _client(),
                     "list the files",
@@ -536,9 +549,9 @@ class ReviewerClientTests(unittest.TestCase):
 
         text = "\n".join(logs.output)
         self.assertEqual(parsed, {"risk": "SAFE", "justification": "lists files"})
-        self.assertIn("security review request", text)
+        self.assertIn("command review request", text)
         self.assertIn("command='ls -la'", text)
-        self.assertIn("security review verdict risk=SAFE", text)
+        self.assertIn("command review verdict risk=SAFE", text)
         self.assertIn("lists files", text)
 
     def test_unparseable_verdict_is_logged(self) -> None:
@@ -551,7 +564,7 @@ class ReviewerClientTests(unittest.TestCase):
         ):
             with self.assertLogs("agent.run", level="WARNING") as logs:
                 self.assertIsNone(
-                    review(
+                    review_command(
                         self._agent(),
                         _client(),
                         "goal",
@@ -579,7 +592,7 @@ class ReviewerClientTests(unittest.TestCase):
         ):
             with self.assertLogs("agent.run", level="WARNING") as logs:
                 self.assertIsNone(
-                    review(
+                    review_command(
                         self._agent(),
                         _client(),
                         "goal",
@@ -595,7 +608,7 @@ class ReviewerClientTests(unittest.TestCase):
         ):
             with self.assertLogs("agent.run", level="WARNING") as logs:
                 self.assertIsNone(
-                    review(
+                    review_command(
                         self._agent(),
                         _client(),
                         "goal",
@@ -603,7 +616,7 @@ class ReviewerClientTests(unittest.TestCase):
                     )
                 )
 
-        self.assertIn("security reviewer failed", "\n".join(logs.output))
+        self.assertIn("command reviewer failed", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

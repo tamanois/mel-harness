@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tools.execution.authorization import Prompter, Reviewer, authorize
+from tools.execution.authorization import CommandReviewer, Prompter, authorize
 from tools.execution.executor import SHELL
 from tools.execution.tool import rejected, validate_request
 from tools.files.paths import PathSandbox
@@ -342,7 +342,7 @@ def job_tool(
     _default_timeout: int,
     _approval_timeout: int,
     _max_output_chars: int,
-    _reviewer: Reviewer | None = None,
+    _command_reviewer: CommandReviewer | None = None,
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
@@ -350,7 +350,7 @@ def job_tool(
 
     Only ``start`` is authorized: it launches a process that outlives the turn.
     ``read`` and ``stop`` operate on a job this run already started, so they never
-    ask the reviewer or the user again.
+    ask the command reviewer or the user again.
     """
     if action == "start":
         request = validate_request(command, purpose, cwd, None, _sandbox, _default_timeout)
@@ -360,7 +360,7 @@ def job_tool(
         decision = authorize(
             request,
             _mode,
-            reviewer=_reviewer,
+            command_reviewer=_command_reviewer,
             prompt=_prompt,
             approval_timeout=_approval_timeout,
         )
