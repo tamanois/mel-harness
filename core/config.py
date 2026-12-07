@@ -105,7 +105,8 @@ class Settings(BaseSettings):
         default="",
         description="Command that launches a Playwright MCP server exposing the browser_* "
         "tools (navigate, snapshot, click, type, screenshot, ...). Empty removes them. "
-        "Set to 'npx --yes @playwright/mcp@latest' (requires Node.js) to enable.",
+        "Set to 'npx --yes @playwright/mcp@latest --browser chromium' (requires Node.js) "
+        "to enable.",
     )
     browser_headless: bool = Field(
         default=True,
