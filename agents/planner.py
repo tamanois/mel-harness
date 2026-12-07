@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agents.agent import Agent
-from core.config import Settings
+from client.llm_client import LLMClient
+from core.config import Settings, vision_settings
 from core.text import slug
 from tools.files import FileTools, operations
 from tools.files.checklist import checklist_items, checklist_progress, checklist_text
@@ -27,6 +28,7 @@ from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
 from tools.files.plan import plan_tool
 from tools.files.router import TASK_PREFIX, RoutedSandbox
 from tools.policy import ToolPolicy, apply_overrides, resolve
+from tools.vision import vision_tool
 from tools.web import clock_tool, web_tools
 
 LOGGER = logging.getLogger(__name__)
@@ -47,6 +49,7 @@ PLANNER_TOOL_NAMES: tuple[str, ...] = (
     "search_names",
     "search_content",
     "read_file",
+    "describe_image",
     "update_plan",
 )
 
@@ -63,7 +66,8 @@ Understand the task before writing anything:
 - Weigh the implications and consequences of each step: what it creates, changes or breaks.
 - Prefer the simplest approach that is still correct: clarity first, then efficiency, then brevity.
 - Accuracy beats completeness. Never invent file names, APIs or facts: inspect the workspace with the
-  read-only tools, and use the web tools for facts you cannot verify locally.
+  read-only tools, and use the web tools for facts you cannot verify locally. Use describe_image to
+  inspect an image (workspace path, .task/ path or http(s) URL) when the plan depends on its contents.
 
 Then write a detailed, executable plan in Markdown with exactly these sections:
 ## Goal
@@ -603,6 +607,12 @@ def build_planner(
             timeout=settings.web_timeout,
         ),
         file_tools.toolset(),
+        vision_tool(
+            LLMClient(vision_settings(settings), logger=logging.getLogger("agent.vision")),
+            file_tools.sandbox,
+            max_tokens=settings.llm_agent_vision_max_tokens or None,
+            max_images=settings.llm_agent_vision_max_images,
+        ),
         # The planner's only write: it takes no path and can only reach the plan file.
         plan_tool(file_tools.sandbox, plan_target),
     )

@@ -80,6 +80,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
+| `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |

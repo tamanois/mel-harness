@@ -45,6 +45,7 @@ from core.config import (  # noqa: E402
     planner_settings,
     command_reviewer_settings,
     task_reviewer_settings,
+    vision_settings,
 )
 from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
@@ -59,6 +60,7 @@ from tools.investigate import investigate_tool  # noqa: E402
 from tools.memory import memory_tool  # noqa: E402
 from tools.policy import ToolPolicy, apply_overrides, resolve  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
+from tools.vision import vision_tool  # noqa: E402
 from tools.web import clock_tool, web_tools  # noqa: E402
 
 DEFAULT_INSTRUCTIONS = (
@@ -67,6 +69,7 @@ DEFAULT_INSTRUCTIONS = (
     "When asked for actual information or that you may not know, look on the web with the web_search and web_fetch tools when they are available. "
     "When getting result from web search, never answer directly from the search results, fetch the content of the at least top two results before summarizing. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
+    "When an image must be inspected, call describe_image with its workspace or .task/ path, or an http(s) URL, and the purpose; it uses a dedicated vision model and returns a description. "
     "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
     "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are unsure, call list_files('.task/evidence') first and copy the returned name. "
     "Use search_names/search_content to locate files or information before opening files; search_names accepts match='glob' (e.g. '*.md') and search_content accepts include='*.md' to narrow the scan. "
@@ -150,6 +153,19 @@ def _command_reviewer(
         return command_reviewer_agent.review_command(agent, client, goal, request)
 
     return run
+
+
+def _vision_toolset(
+    settings: Settings, sandbox: PathSandbox | RoutedSandbox
+) -> ToolSet:
+    """The describe_image tool, backed by its own vision client."""
+    max_tokens = settings.llm_agent_vision_max_tokens or None
+    return vision_tool(
+        LLMClient(vision_settings(settings), logger=logging.getLogger("agent.vision")),
+        sandbox,
+        max_tokens=max_tokens,
+        max_images=settings.llm_agent_vision_max_images,
+    )
 
 
 def _warn_web_tools(settings: Settings) -> None:
@@ -255,6 +271,7 @@ def build_toolset(
             sink=evidence.persist,
         ),
         file_tools.toolset(),
+        _vision_toolset(settings, file_tools.sandbox),
     ]
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
@@ -1090,7 +1107,7 @@ def _task_review(
         return []
 
     file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
-    extras: list[ToolSet] = []
+    extras: list[ToolSet] = [_vision_toolset(settings, file_tools.sandbox)]
     if memory_store is not None:
         evidence = EvidenceSink(
             file_tools.task_sandbox or file_tools.sandbox,

@@ -479,6 +479,41 @@ class Settings(BaseSettings):
         "(the cap resets each turn).",
     )
 
+    # --- Vision reviewer (tools/vision.py) --------------------------------
+    llm_agent_vision_model: str = Field(
+        default="",
+        description="Model for the describe_image tool; empty reuses model_name.",
+    )
+    llm_agent_vision_api_base: str = Field(
+        default="",
+        description="Base URL for the describe_image tool; empty reuses api_base/llm_host.",
+    )
+    llm_agent_vision_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the describe_image tool; empty reuses api_key.",
+    )
+    llm_agent_vision_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the describe_image tool; "
+        "0 reuses llm_context_tokens.",
+    )
+    llm_agent_vision_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the describe_image tool; None reuses enable_thinking.",
+    )
+    llm_agent_vision_max_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Completion token cap for one describe_image turn; 0 sends no max_tokens "
+        "(unlimited) and overrides any global DEFAULT_MAX_TOKENS.",
+    )
+    llm_agent_vision_max_images: int = Field(
+        default=10,
+        ge=1,
+        description="Maximum number of images one describe_image call may inspect.",
+    )
+
     # --- Context handling ------------------------------------------------
     llm_context_tokens: int = Field(
         default=131_072,
@@ -660,5 +695,17 @@ def task_reviewer_settings(settings: Settings) -> Settings:
         api_key=settings.llm_agent_task_reviewer_api_key,
         context_tokens=settings.llm_agent_task_reviewer_context_tokens,
         thinking=settings.llm_agent_task_reviewer_thinking,
+    )
+
+
+def vision_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the describe_image overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_agent_vision_model,
+        api_base=settings.llm_agent_vision_api_base,
+        api_key=settings.llm_agent_vision_api_key,
+        context_tokens=settings.llm_agent_vision_context_tokens,
+        thinking=settings.llm_agent_vision_thinking,
     )
 

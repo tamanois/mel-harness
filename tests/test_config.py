@@ -20,6 +20,7 @@ from core.config import (
     command_reviewer_settings,
     planner_settings,
     task_reviewer_settings,
+    vision_settings,
 )
 
 EXAMPLE = Path(__file__).resolve().parent.parent / ".env.example"
@@ -546,6 +547,80 @@ class TaskReviewerSettingsTests(unittest.TestCase):
         )
 
         task_reviewer_settings(settings)
+
+        self.assertEqual(settings.model_name, "test-model")
+        self.assertEqual(settings.llm_context_tokens, 131_072)
+
+
+class VisionSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_vision_overrides_default_to_empty(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_vision_model, "")
+        self.assertEqual(settings.llm_agent_vision_api_base, "")
+        self.assertEqual(settings.llm_agent_vision_api_key.get_secret_value(), "")
+        self.assertEqual(settings.llm_agent_vision_context_tokens, 0)
+        self.assertIsNone(settings.llm_agent_vision_thinking)
+        self.assertEqual(settings.llm_agent_vision_max_tokens, 0)
+        self.assertEqual(settings.llm_agent_vision_max_images, 10)
+
+    def test_vision_settings_fall_back_to_the_base_config(self) -> None:
+        settings = self._settings(
+            api_base="http://base/v1",
+            api_key=SecretStr("base-key"),
+            llm_context_tokens=65_536,
+            enable_thinking=True,
+        )
+
+        config = vision_settings(settings)
+
+        self.assertEqual(config.model_name, "test-model")
+        self.assertEqual(config.api_base, "http://base/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+        self.assertEqual(config.llm_context_tokens, 65_536)
+        self.assertTrue(config.enable_thinking)
+
+    def test_vision_settings_apply_every_override(self) -> None:
+        settings = self._settings(
+            llm_agent_vision_model="openai/vision",
+            llm_agent_vision_api_base="http://vision/v1",
+            llm_agent_vision_api_key="vision-key",
+            llm_agent_vision_context_tokens=16_000,
+            llm_agent_vision_thinking=False,
+        )
+
+        config = vision_settings(settings)
+
+        self.assertEqual(config.model_name, "openai/vision")
+        self.assertEqual(config.api_base, "http://vision/v1")
+        self.assertIsInstance(config.api_key, SecretStr)
+        self.assertEqual(config.api_key.get_secret_value(), "vision-key")
+        self.assertEqual(config.llm_context_tokens, 16_000)
+        self.assertFalse(config.enable_thinking)
+
+    def test_vision_blank_overrides_keep_the_base_key(self) -> None:
+        settings = self._settings(
+            api_key=SecretStr("base-key"),
+            llm_agent_vision_api_key="   ",
+        )
+
+        config = vision_settings(settings)
+
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+
+    def test_vision_overrides_do_not_mutate_the_base_settings(self) -> None:
+        settings = self._settings(
+            llm_agent_vision_model="openai/vision",
+            llm_agent_vision_context_tokens=8_000,
+        )
+
+        vision_settings(settings)
 
         self.assertEqual(settings.model_name, "test-model")
         self.assertEqual(settings.llm_context_tokens, 131_072)

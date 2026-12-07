@@ -36,6 +36,7 @@ TASK_REVIEWER_TOOL_NAMES: tuple[str, ...] = (
     "tick_checklist_item",
     "checklist_status",
     "investigate",
+    "describe_image",
 )
 
 #: Read-only investigation plus the two bound checklist tools: no work-file writes.
@@ -47,8 +48,8 @@ TASK_REVIEWER_INSTRUCTIONS = (
     "You never create, edit, move or delete a work file: the only thing you may change is the plan "
     "checklist. "
     "You have read-only file tools for the shared workspace and this task's plan storage, the bound "
-    "checklist tools for the plan's state file, and the investigate tool for a focused read-only "
-    "deep dive. "
+    "checklist tools for the plan's state file, the investigate tool for a focused read-only "
+    "deep dive, and describe_image for inspecting an image the evidence refers to. "
     "Read the plan, then call checklist_status() to list every step with its index and tick state. "
     "The tick marks are the executor's claims, not proof: verify every step, ticked or unticked, "
     "against the run evidence and the workspace. Untick a step whose evidence is missing or wrong "

@@ -218,6 +218,9 @@ Useful behaviours:
   `disabled` hides the tool.
 - **Working memory.** `web_fetch` persists payloads as evidence, the `memory` tool records findings,
   and `investigate` delegates a narrow question to a read-only sub-agent.
+- **Vision.** `describe_image` sends workspace/.task paths or http(s) URLs to a dedicated vision
+  model and returns a description; set `LLM_AGENT_VISION_MODEL`, `_API_BASE`, `_CONTEXT_TOKENS`
+  and `_THINKING` to point it at a different endpoint.
 
 These are summarized here. `AGENTS.md` documents the internals — planning, review, context
 compaction, the file sandbox and command execution — in detail.
