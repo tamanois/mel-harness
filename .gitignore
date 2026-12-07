@@ -75,3 +75,4 @@ pyvenv.cfg
 agent_dir/
 .agent-dir
 tmp
+.playwright-mcp/
