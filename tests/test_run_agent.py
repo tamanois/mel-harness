@@ -25,6 +25,7 @@ from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 from tools.files.paths import PathSandbox
 from tools.spec import ToolSet
+from tools.vision import DESCRIBE_IMAGE_TOOL
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -59,12 +60,14 @@ class BuildAgentTests(unittest.TestCase):
                 web_tools.WEB_FETCH_TOOL,
                 web_tools.BROWSER_FETCH_TOOL,
                 *TOOL_SCHEMAS,
+                DESCRIBE_IMAGE_TOOL,
                 EXEC_TOOL,
                 JOB_TOOL,
             ]
         ]
         self.assertEqual(names, expected)
         self.assertIn("exec_command", names)
+        self.assertIn("describe_image", names)
         self.assertIn("job", names)
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
@@ -95,6 +98,25 @@ class BuildAgentTests(unittest.TestCase):
         self.assertNotIn("web_fetch", names)
         self.assertIn("get_time", names)
         self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_vision_tool_is_offered_by_default(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("describe_image", names)
+        self.assertIn("describe_image", agent.handlers or {})
+
+    def test_vision_tool_can_be_denied(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_deny="describe_image",
+            )
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("describe_image", names)
+        self.assertNotIn("describe_image", agent.handlers or {})
 
     def test_web_handlers_use_the_configured_endpoint(self) -> None:
         agent = build_agent(
@@ -292,7 +314,7 @@ class BuildAgentTests(unittest.TestCase):
         blocked = (
             "exec_command,memory,investigate,get_time,web_search,web_fetch,browser_fetch,list_files,"
             "search_names,search_content,read_file,write_file,edit_file,create_directory,"
-            "delete_path,move_path"
+            "delete_path,move_path,describe_image"
         )
         agent = build_agent(
             _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_deny=blocked)

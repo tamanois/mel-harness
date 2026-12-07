@@ -35,6 +35,19 @@ def _investigate_toolset() -> ToolSet:
     return ToolSet.of(ToolSpec.from_schema(schema, lambda **_: {}))
 
 
+def _vision_toolset() -> ToolSet:
+    """A stand-in for the wiring-built describe_image toolset."""
+    schema = {
+        "type": "function",
+        "function": {
+            "name": "describe_image",
+            "description": "ask a vision model about an image",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+    return ToolSet.of(ToolSpec.from_schema(schema, lambda **_: {}))
+
+
 class _SettingsCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -107,6 +120,18 @@ class TaskReviewerBuildTests(_SettingsCase):
 
         self.assertIn("investigate", names)
         self.assertIn("investigate", agent.handlers or {})
+
+    def test_a_caller_toolset_adds_describe_image(self) -> None:
+        agent = build_task_reviewer(
+            self._settings(),
+            plan_target=".task/plans/plan.md",
+            state_target=".task/plans/plan.state.md",
+            extra_toolsets=(_vision_toolset(),),
+        )
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertIn("describe_image", names)
+        self.assertIn("describe_image", agent.handlers or {})
 
     def test_the_declared_names_match_the_policy(self) -> None:
         # Adding a capability means adding its name here and passing its toolset.

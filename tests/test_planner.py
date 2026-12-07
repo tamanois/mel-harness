@@ -395,6 +395,14 @@ class PlannerAgentTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, agent.handlers or {})
 
+    def test_vision_tool_is_offered_with_a_handler(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+
+        self.assertIn("describe_image", agent.handlers or {})
+        self.assertIn("describe_image", [tool["function"]["name"] for tool in agent.tools or []])
+
     def test_web_tools_are_omitted_without_endpoints(self) -> None:
         agent = planner.build_planner(
             _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
