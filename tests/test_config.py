@@ -724,5 +724,39 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(self._settings(llm_tool_result_max_chars=0).llm_tool_result_max_chars, 0)
 
 
+class BrowserSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_browser_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.browser_mcp_command, "npx --yes @playwright/mcp@latest")
+        self.assertTrue(settings.browser_headless)
+        self.assertEqual(settings.browser_timeout, 120.0)
+
+    def test_browser_settings_parse_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "API_KEY=none\nBROWSER_MCP_COMMAND=node /opt/mcp/cli.js\n"
+                "BROWSER_HEADLESS=false\nBROWSER_TIMEOUT=30\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.browser_mcp_command, "node /opt/mcp/cli.js")
+        self.assertFalse(settings.browser_headless)
+        self.assertEqual(settings.browser_timeout, 30.0)
+
+    def test_browser_timeout_must_be_positive(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(browser_timeout=0)
+
+
 if __name__ == "__main__":
     unittest.main()

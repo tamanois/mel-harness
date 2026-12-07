@@ -100,6 +100,23 @@ class Settings(BaseSettings):
         "Higher than web_timeout because a real browser takes longer to launch.",
     )
 
+    # --- Browser tools (tools/browser.py) ----------------------------------
+    browser_mcp_command: str = Field(
+        default="npx --yes @playwright/mcp@latest",
+        description="Command that launches a Playwright MCP server exposing the browser_* "
+        "tools (navigate, snapshot, click, type, screenshot, ...). Empty removes them. "
+        "Requires Node.js and npx; the package is downloaded on first use.",
+    )
+    browser_headless: bool = Field(
+        default=True,
+        description="Run the browser headless; False shows a window (needs a display server).",
+    )
+    browser_timeout: float = Field(
+        default=120.0,
+        gt=0,
+        description="Seconds one browser tool call may take before it is aborted.",
+    )
+
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
         default=500,
