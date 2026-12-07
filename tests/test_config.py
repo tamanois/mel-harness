@@ -734,7 +734,7 @@ class BrowserSettingsTests(unittest.TestCase):
     def test_browser_defaults(self) -> None:
         settings = self._settings()
 
-        self.assertEqual(settings.browser_mcp_command, "npx --yes @playwright/mcp@latest")
+        self.assertEqual(settings.browser_mcp_command, "")
         self.assertTrue(settings.browser_headless)
         self.assertEqual(settings.browser_timeout, 120.0)
 
