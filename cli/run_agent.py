@@ -23,6 +23,7 @@ import logging
 import posixpath
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
 from core.text import shorten  # noqa: E402
+from tools.browser import browser_tools  # noqa: E402
 from tools.execution import JobRegistry, exec_tools  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
@@ -251,6 +253,7 @@ def build_toolset(
     narration: Callable[[], str] | None = None,
     goal: str = "",
     with_exec: bool = True,
+    with_browser: bool = True,
     runtime_root: str | Path | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
@@ -273,6 +276,17 @@ def build_toolset(
         file_tools.toolset(),
         _vision_toolset(settings, file_tools.sandbox),
     ]
+    if with_browser:
+        # Discover the Playwright MCP server's browser tools; a missing server
+        # degrades to an empty set rather than failing the run.
+        parts.append(
+            browser_tools(
+                settings.browser_mcp_command,
+                headless=settings.browser_headless,
+                timeout=settings.browser_timeout,
+                sink=partial(evidence.persist_bytes, "screenshot", ext="png"),
+            )
+        )
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
     if with_exec and settings.llm_agent_exec_mode != "disabled":
@@ -325,7 +339,7 @@ def build_toolset(
 
 def _subagent_agent(settings: Settings, file_tools: FileTools, evidence: EvidenceSink) -> Agent:
     """A fresh read-only agent for one delegated investigation."""
-    candidates = build_toolset(settings, file_tools, evidence, with_exec=False)
+    candidates = build_toolset(settings, file_tools, evidence, with_exec=False, with_browser=False)
     policy = apply_overrides(
         SUBAGENT_POLICY,
         only=settings.llm_agent_tool_only,

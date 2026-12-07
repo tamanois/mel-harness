@@ -72,6 +72,39 @@ class BuildAgentTests(unittest.TestCase):
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
 
+    def test_browser_tools_are_offered_when_the_command_is_set(self) -> None:
+        from tools.spec import ToolSpec
+
+        fake = ToolSet.of(
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_navigate",
+                        "description": "Navigate to a URL",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+        )
+        with mock.patch.object(run_agent, "browser_tools", return_value=fake) as browser:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@latest",
+                )
+            )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("browser_navigate", names)
+        self.assertIn("browser_navigate", agent.handlers or {})
+        # The wiring forwards the configured command, headless flag and timeout.
+        self.assertEqual(browser.call_args.args[0], "npx --yes @playwright/mcp@latest")
+        self.assertTrue(browser.call_args.kwargs["headless"])
+        self.assertEqual(browser.call_args.kwargs["timeout"], 120.0)
+        self.assertIsNotNone(browser.call_args.kwargs["sink"])
+
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
             _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled"),
