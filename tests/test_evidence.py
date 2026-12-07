@@ -57,6 +57,15 @@ class EvidenceSinkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sink.persist("fetch", "x" * (MAX_WRITE_BYTES + 1))
 
+    def test_persist_bytes_writes_binary_and_returns_a_relative_path(self) -> None:
+        relative = self.sink.persist_bytes("screenshot", b"\x89PNG\r\n", "png")
+
+        self.assertTrue(relative.startswith("evidence/screenshot-"))
+        self.assertTrue(relative.endswith(".png"))
+        self.assertEqual(
+            (Path(self._tmp.name) / relative).read_bytes(), b"\x89PNG\r\n"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
