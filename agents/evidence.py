@@ -8,15 +8,25 @@ re-read it later instead of paying for the page again.
 from __future__ import annotations
 
 import hashlib
+from typing import TYPE_CHECKING
 
 from tools.files.operations import atomic_write_bytes
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from tools.files.router import RoutedSandbox
 
 
 class EvidenceSink:
     """Write tool payloads into a directory under the agent workspace root."""
 
-    def __init__(self, sandbox: PathSandbox, directory: str, *, logical_prefix: str = "") -> None:
+    def __init__(
+        self,
+        sandbox: PathSandbox | RoutedSandbox,
+        directory: str,
+        *,
+        logical_prefix: str = "",
+    ) -> None:
         self.sandbox = sandbox
         self.directory = directory.strip()
         # Prefix added to the returned path so the model sees the logical location

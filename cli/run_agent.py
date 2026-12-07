@@ -52,7 +52,7 @@ from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
 from core.text import shorten  # noqa: E402
-from tools.browser import browser_tools  # noqa: E402
+from tools.browser import browser_explore_tool, browser_tools  # noqa: E402
 from tools.execution import JobRegistry, exec_tools  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
@@ -93,25 +93,46 @@ DEFAULT_INSTRUCTIONS = (
 #: The executor may use every tool this run built.
 EXECUTOR_POLICY = ToolPolicy()
 
-#: Added to the executor's instructions only when the browser tools are offered.
-#: A snapshot is structural; it cannot show layout, styling or rendering faults,
-#: so verification must include a real screenshot the vision model has looked at.
-BROWSER_INSTRUCTIONS = (
-    "When you use the browser tools, do not verify a page from browser_snapshot alone: "
-    "the accessibility snapshot omits layout, styling, images and rendering faults. "
-    "After you navigate, and again after any action that can change what the user sees "
-    "(click, form fill, submit, tab change), call browser_take_screenshot and then call "
-    "describe_image on the returned screenshot path to check layout, overlapping or "
-    "clipped text, broken images, error banners and blank areas. Only claim a page works "
-    "after inspecting a screenshot of its final state; if browser_take_screenshot or "
-    "describe_image fails, say verification was not possible instead of assuming success."
+#: Added to the executor when the browser_explore tool is offered. Exploration is
+#: delegated so raw snapshots and screenshots never enter the executor's transcript.
+BROWSER_DELEGATION_INSTRUCTIONS = (
+    "For browsing, interacting with, or verifying a website or UI, call browser_explore "
+    "with the objective and the starting URL. It drives a real browser in a sub-agent and "
+    "returns a report with screenshot paths; do not claim visual verification from a fetch "
+    "or an accessibility snapshot alone."
 )
 
-#: Marker names that prove the MCP browser server is actually offered. The separate
-#: single-shot ``browser_fetch`` tool also starts with ``browser_``, so a prefix test
-#: would wrongly inject the screenshot rule when only ``browser_fetch`` is present.
-BROWSER_MCP_MARKERS = frozenset(
-    {"browser_navigate", "browser_snapshot", "browser_take_screenshot"}
+#: The browser sub-agent: same freedom as a user, but it must prove what it saw.
+BROWSER_SUBAGENT_INSTRUCTIONS = (
+    "You are a browser exploration sub-agent. Drive the browser like a real user: navigate, "
+    "click, fill and scroll as the objective requires. "
+    "Do not verify a page from browser_snapshot alone: the accessibility snapshot omits "
+    "layout, styling, images and rendering faults. After you navigate, and again after any "
+    "action that can change what the user sees, call browser_take_screenshot and then call "
+    "describe_image on the returned screenshot path to check layout, overlapping or clipped "
+    "text, broken images, error banners and blank areas. If browser_take_screenshot or "
+    "describe_image fails, say visual verification was not possible instead of assuming success. "
+    "Do not edit files or run shell commands. "
+    "Reply in short sections: '## Findings' as bullets, '## Issues' as bullets, "
+    "'## Screenshots' as the .task/evidence paths you inspected, and '## Verdict' as one line "
+    "(pass, fail or inconclusive). Cite the URL for each finding."
+)
+
+#: A browser explorer may use every browser_* tool (dynamic names), the vision reviewer and
+#: file reads; it may not write, run shell, touch memory or recurse into investigate.
+BROWSER_SUBAGENT_POLICY = ToolPolicy(
+    deny=frozenset(
+        {
+            "write_file",
+            "edit_file",
+            "create_directory",
+            "delete_path",
+            "move_path",
+            "memory",
+            "investigate",
+            "browser_fetch",
+        }
+    )
 )
 
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
@@ -274,7 +295,6 @@ def build_toolset(
     narration: Callable[[], str] | None = None,
     goal: str = "",
     with_exec: bool = True,
-    with_browser: bool = True,
     runtime_root: str | Path | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
@@ -297,17 +317,6 @@ def build_toolset(
         file_tools.toolset(),
         _vision_toolset(settings, file_tools.sandbox),
     ]
-    if with_browser:
-        # Discover the Playwright MCP server's browser tools; a missing server
-        # degrades to an empty set rather than failing the run.
-        parts.append(
-            browser_tools(
-                settings.browser_mcp_command,
-                headless=settings.browser_headless,
-                timeout=settings.browser_timeout,
-                sink=partial(evidence.persist_bytes, "screenshot", ext="png"),
-            )
-        )
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
     if with_exec and settings.llm_agent_exec_mode != "disabled":
@@ -360,7 +369,7 @@ def build_toolset(
 
 def _subagent_agent(settings: Settings, file_tools: FileTools, evidence: EvidenceSink) -> Agent:
     """A fresh read-only agent for one delegated investigation."""
-    candidates = build_toolset(settings, file_tools, evidence, with_exec=False, with_browser=False)
+    candidates = build_toolset(settings, file_tools, evidence, with_exec=False)
     policy = apply_overrides(
         SUBAGENT_POLICY,
         only=settings.llm_agent_tool_only,
@@ -393,6 +402,53 @@ def _investigator(
 
     def run(prompt: str) -> RunResult:
         # A fresh session per investigation keeps the parent context isolated.
+        return ChatSession(LLMClient(settings), agent).send(prompt)
+
+    return run
+
+
+def _browser_subagent_agent(
+    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+) -> Agent:
+    """A fresh browser-driving sub-agent: MCP browser tools, vision, read-only files."""
+    candidates = build_toolset(settings, file_tools, evidence, with_exec=False).merge(
+        browser_tools(
+            settings.browser_mcp_command,
+            headless=settings.browser_headless,
+            timeout=settings.browser_timeout,
+            sink=partial(evidence.persist_bytes, "screenshot", ext="png"),
+        )
+    )
+    policy = apply_overrides(
+        BROWSER_SUBAGENT_POLICY,
+        only=settings.llm_agent_tool_only,
+        deny=settings.llm_agent_tool_deny,
+    )
+    toolset = resolve(candidates, policy, label="browser_subagent")
+
+    model_kwargs: dict[str, Any] = {
+        "max_agent_loop": settings.llm_agent_subagent_max_loop,
+        "max_tool_calls_per_loop": settings.llm_agent_subagent_max_calls,
+    }
+    if settings.default_temperature is not None:
+        model_kwargs["temperature"] = settings.default_temperature
+    max_tokens = settings.llm_agent_subagent_max_tokens
+    model_kwargs["max_tokens"] = max_tokens if max_tokens > 0 else None
+    return Agent(
+        instructions=BROWSER_SUBAGENT_INSTRUCTIONS,
+        toolsets=(toolset,) if toolset else (),
+        model_kwargs=model_kwargs,
+    )
+
+
+def _browser_explorer(
+    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+) -> Callable[[str], RunResult]:
+    """A runner that explores with a fresh browser sub-agent and returns its report."""
+    agent = _browser_subagent_agent(settings, file_tools, evidence)
+
+    def run(prompt: str) -> RunResult:
+        # A fresh session per exploration keeps the executor's context small.
         return ChatSession(LLMClient(settings), agent).send(prompt)
 
     return run
@@ -437,6 +493,10 @@ def build_agent(
             goal=goal,
             runtime_root=runtime_root,
         )
+        if settings.browser_mcp_command.strip():
+            candidates = candidates.merge(
+                browser_explore_tool(_browser_explorer(settings, file_tools, evidence))
+            )
         policy = apply_overrides(
             EXECUTOR_POLICY,
             only=settings.llm_agent_tool_only,
@@ -445,8 +505,8 @@ def build_agent(
         toolset = resolve(candidates, policy, label="executor")
 
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
-    if toolset is not None and BROWSER_MCP_MARKERS & set(toolset.names):
-        instructions = f"{instructions}\n\n{BROWSER_INSTRUCTIONS}"
+    if toolset is not None and "browser_explore" in toolset.names:
+        instructions = f"{instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
     if extra_instructions:
         instructions = f"{instructions}\n\n{extra_instructions}"
 

@@ -24,7 +24,7 @@ from tools.execution import EXEC_TOOL, JOB_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 from tools.files.paths import PathSandbox
-from tools.spec import ToolSet
+from tools.spec import ToolSet, ToolSpec
 from tools.vision import DESCRIBE_IMAGE_TOOL
 
 
@@ -72,56 +72,8 @@ class BuildAgentTests(unittest.TestCase):
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
 
-    def test_browser_tools_are_offered_when_the_command_is_set(self) -> None:
-        from tools.spec import ToolSpec
-
-        fake = ToolSet.of(
-            ToolSpec.from_schema(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "browser_navigate",
-                        "description": "Navigate to a URL",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                },
-                lambda **kwargs: {},
-            )
-        )
-        with mock.patch.object(run_agent, "browser_tools", return_value=fake) as browser:
-            agent = build_agent(
-                _settings(
-                    llm_agent_dir=self.agent_dir,
-                    browser_mcp_command="npx --yes @playwright/mcp@latest",
-                )
-            )
-
-        names = [tool["function"]["name"] for tool in agent.tools or []]
-        self.assertIn("browser_navigate", names)
-        self.assertIn("browser_navigate", agent.handlers or {})
-        # The wiring forwards the configured command, headless flag and timeout.
-        self.assertEqual(browser.call_args.args[0], "npx --yes @playwright/mcp@latest")
-        self.assertTrue(browser.call_args.kwargs["headless"])
-        self.assertEqual(browser.call_args.kwargs["timeout"], 120.0)
-        self.assertIsNotNone(browser.call_args.kwargs["sink"])
-
-    def test_browser_tools_add_screenshot_verification_guidance(self) -> None:
-        from tools.spec import ToolSpec
-
-        fake = ToolSet.of(
-            ToolSpec.from_schema(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "browser_navigate",
-                        "description": "Navigate",
-                        "parameters": {"type": "object", "properties": {}},
-                    },
-                },
-                lambda **kwargs: {},
-            )
-        )
-        with mock.patch.object(run_agent, "browser_tools", return_value=fake):
+    def test_browser_explore_is_offered_when_the_command_is_set(self) -> None:
+        with mock.patch.object(run_agent, "browser_tools", return_value=ToolSet()):
             agent = build_agent(
                 _settings(
                     llm_agent_dir=self.agent_dir,
@@ -129,14 +81,36 @@ class BuildAgentTests(unittest.TestCase):
                 )
             )
 
-        self.assertIn("browser_take_screenshot", agent.instructions)
-        self.assertIn("describe_image", agent.instructions)
-        self.assertIn("browser_snapshot alone", agent.instructions)
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("browser_explore", names)
+        self.assertNotIn("browser_navigate", names)
+        self.assertIn("browser_explore", agent.handlers or {})
 
-    def test_screenshot_guidance_is_absent_without_browser_tools(self) -> None:
+    def test_the_executor_delegates_and_the_subagent_owns_the_screenshot_rule(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+        )
+        with mock.patch.object(run_agent, "browser_tools", return_value=ToolSet()):
+            agent = build_agent(settings)
+            file_tools = FileTools(settings.llm_agent_dir)
+            evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+            subagent = run_agent._browser_subagent_agent(settings, file_tools, evidence)
+
+        # The executor delegates and does not carry the raw browser workflow.
+        self.assertIn("browser_explore", agent.instructions)
+        self.assertNotIn("browser_take_screenshot", agent.instructions)
+        # The sub-agent owns navigate -> screenshot -> describe_image.
+        self.assertIn("browser_take_screenshot", subagent.instructions)
+        self.assertIn("describe_image", subagent.instructions)
+        self.assertIn("browser_snapshot alone", subagent.instructions)
+
+    def test_no_browser_explore_without_a_command(self) -> None:
         agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
 
-        self.assertNotIn("browser_take_screenshot", agent.instructions)
+        self.assertNotIn("browser_explore", agent.instructions)
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
@@ -474,6 +448,43 @@ class SubagentPolicyTests(unittest.TestCase):
         self.assertEqual(
             set(run_agent.SUBAGENT_POLICY.allow or ()) - set(candidates.names), set()
         )
+
+    def test_browser_subagent_gets_browser_and_vision_but_no_writes(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+        )
+        fake = ToolSet.of(
+            *[
+                ToolSpec.from_schema(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "description": "",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    },
+                    lambda **kwargs: {},
+                )
+                for name in ("browser_navigate", "browser_take_screenshot")
+            ]
+        )
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        with mock.patch.object(run_agent, "browser_tools", return_value=fake):
+            agent = run_agent._browser_subagent_agent(settings, file_tools, evidence)
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        for wanted in (
+            "browser_navigate",
+            "browser_take_screenshot",
+            "read_file",
+            "describe_image",
+        ):
+            self.assertIn(wanted, names)
+        for forbidden in ("write_file", "edit_file", "browser_fetch", "exec_command"):
+            self.assertNotIn(forbidden, names)
 
 
 class CommandReviewerWiringTests(unittest.TestCase):
