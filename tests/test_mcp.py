@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 import unittest
 from unittest import mock
 
@@ -30,6 +31,9 @@ class _ScriptedPipe:
 
 
 class _FakeProcess:
+    # Declared but deliberately unset: the no-pid fallback relies on AttributeError.
+    pid: int
+
     def __init__(self, stdout_lines: list[str]) -> None:
         self.stdout = _ScriptedPipe(stdout_lines)
         self.stdin = _ScriptedPipe([])
@@ -145,6 +149,20 @@ class McpClientTests(unittest.TestCase):
         client.close()
 
         self.assertTrue(proc.terminated)
+
+    def test_close_signals_the_process_group_when_a_pid_exists(self) -> None:
+        proc, client = _spawn([json.dumps(INIT_OK)])
+        proc.pid = 4242
+
+        with mock.patch("tools.mcp.os.getpgid", return_value=4242) as getpgid, mock.patch(
+            "tools.mcp.os.killpg"
+        ) as killpg:
+            client.close()
+
+        getpgid.assert_called_once_with(4242)
+        killpg.assert_called_once_with(4242, signal.SIGTERM)
+        # The group signal handled it; the direct terminate() fallback stays unused.
+        self.assertFalse(proc.terminated)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,9 @@ browser toolset. Deliberately no asyncio (repository rule 1).
 from __future__ import annotations
 
 import json
+import os
 import select
+import signal
 import subprocess
 from collections.abc import Sequence
 from typing import Any
@@ -34,6 +36,7 @@ class McpClient:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            start_new_session=True,
         )
         self._initialize()
 
@@ -96,11 +99,27 @@ class McpClient:
             raise McpError(f"tools/call {name} failed: {result['error']}")
         return result.get("result", {})
 
+    def _signal_group(self, sig: int) -> bool:
+        """Signal the child's whole process group; False when it cannot be resolved.
+
+        The browser is a grandchild of ``npx`` -> node -> Chromium, so terminating
+        only the direct child can leave browsers behind. Signalling the group (the
+        child is a session leader via ``start_new_session=True``) reaps them too.
+        """
+        try:
+            os.killpg(os.getpgid(self._proc.pid), sig)
+            return True
+        except (AttributeError, OSError):
+            return False
+
     def close(self) -> None:
-        """Terminate the server subprocess."""
-        if self._proc.poll() is None:
+        """Terminate the server subprocess and every browser process it spawned."""
+        if self._proc.poll() is not None:
+            return
+        if not self._signal_group(signal.SIGTERM):
             self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+        try:
+            self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            if not self._signal_group(signal.SIGKILL):
                 self._proc.kill()
