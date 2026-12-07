@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import unittest
 
-from tools.browser import browser_tools
+from agents.session import RunResult, RunStatus
+from tools.browser import BROWSER_EXPLORE_TOOL, browser_explore_tool, browser_tools
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake"
 
@@ -149,6 +150,74 @@ class BrowserToolsTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "failed")
         self.assertIn("crash", result["error"])
+
+
+class BrowserExploreTests(unittest.TestCase):
+    def test_schema_name_and_required_fields(self) -> None:
+        function = BROWSER_EXPLORE_TOOL["function"]
+
+        self.assertEqual(function["name"], "browser_explore")
+        self.assertEqual(function["parameters"]["required"], ["objective"])
+
+    def test_tool_binds_the_runner(self) -> None:
+        toolset = browser_explore_tool(lambda prompt: "done")
+
+        self.assertEqual(toolset.names, ("browser_explore",))
+        self.assertEqual(set(toolset.handlers), {"browser_explore"})
+
+    def test_handler_returns_the_report(self) -> None:
+        prompts: list[str] = []
+
+        def runner(prompt: str) -> RunResult:
+            prompts.append(prompt)
+            return RunResult(
+                status=RunStatus.COMPLETED,
+                text="## Findings\n- heading renders",
+                iterations=3,
+                tool_calls_made=4,
+            )
+
+        handler = browser_explore_tool(runner).handlers["browser_explore"]
+        result = handler(objective="verify the heading")
+
+        self.assertEqual(result["report"], "## Findings\n- heading renders")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["tool_calls"], 4)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(prompts, ["verify the heading"])
+
+    def test_url_prefixes_the_prompt(self) -> None:
+        prompts: list[str] = []
+
+        def runner(prompt: str) -> RunResult:
+            prompts.append(prompt)
+            return RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        browser_explore_tool(runner).handlers["browser_explore"](
+            objective="check the layout", url="https://example.com"
+        )
+
+        self.assertEqual(prompts, ["Start at https://example.com\n\ncheck the layout"])
+
+    def test_blank_objective_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            browser_explore_tool(lambda prompt: "x").handlers["browser_explore"](
+                objective="   "
+            )
+
+    def test_a_failed_subagent_is_marked_truncated(self) -> None:
+        def runner(prompt: str) -> RunResult:
+            return RunResult(
+                status=RunStatus.FAILED, text="", stop_reason="max_agent_loop"
+            )
+
+        result = browser_explore_tool(runner).handlers["browser_explore"](
+            objective="check it"
+        )
+
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["stop_reason"], "max_agent_loop")
+        self.assertIn("hint", result)
 
 
 if __name__ == "__main__":

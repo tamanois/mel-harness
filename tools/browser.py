@@ -125,3 +125,76 @@ def _persist_images(
             continue
         paths.append(sink(base64.b64decode(data)))
     return paths
+
+
+BROWSER_EXPLORE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "browser_explore",
+        "description": (
+            "Delegate a browser exploration to a sub-agent that drives a real browser "
+            "(navigate, click, fill, screenshot) and verifies what it sees with a vision "
+            "model. Use it to test or verify a site or UI. Only the structured report and "
+            "screenshot paths come back, so the caller's context stays small."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "objective": {
+                    "type": "string",
+                    "description": "What to verify or extract, including the checks to perform.",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Optional starting URL to open before the exploration.",
+                },
+            },
+            "required": ["objective"],
+        },
+    },
+}
+
+
+def browser_explore(
+    runner: Callable[[str], Any],
+    objective: str,
+    url: str = "",
+    *,
+    _max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Run the browser sub-agent on ``objective`` and return its report."""
+    objective = (objective or "").strip()
+    if not objective:
+        raise ValueError("browser_explore requires a non-empty objective")
+    prompt = objective
+    if (url or "").strip():
+        prompt = f"Start at {url.strip()}\n\n{objective}"
+
+    result = runner(prompt)  # a RunResult from the sub-agent session
+    text = str(getattr(result, "text", None) or "").strip()
+    if _max_chars is not None:
+        text = text[:_max_chars]
+    status = getattr(getattr(result, "status", None), "value", None)
+    stop_reason = getattr(result, "stop_reason", None)
+    truncated = status not in (None, "completed") or stop_reason is not None
+    out: dict[str, Any] = {
+        "report": text,
+        "status": status,
+        "stop_reason": stop_reason,
+        "iterations": int(getattr(result, "iterations", 0) or 0),
+        "tool_calls": int(getattr(result, "tool_calls_made", 0) or 0),
+        "truncated": truncated,
+    }
+    if truncated:
+        out["hint"] = (
+            "The browser sub-agent stopped before finishing; narrow the objective, raise "
+            "its budget, or run a smaller check."
+        )
+    return out
+
+
+def browser_explore_tool(runner: Callable[[str], Any]) -> ToolSet:
+    """The ``browser_explore`` tool, bound to its sub-agent runner."""
+    return ToolSet.of(
+        ToolSpec.from_schema(BROWSER_EXPLORE_TOOL, partial(browser_explore, runner))
+    )
