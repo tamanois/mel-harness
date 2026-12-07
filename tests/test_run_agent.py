@@ -105,6 +105,39 @@ class BuildAgentTests(unittest.TestCase):
         self.assertEqual(browser.call_args.kwargs["timeout"], 120.0)
         self.assertIsNotNone(browser.call_args.kwargs["sink"])
 
+    def test_browser_tools_add_screenshot_verification_guidance(self) -> None:
+        from tools.spec import ToolSpec
+
+        fake = ToolSet.of(
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_navigate",
+                        "description": "Navigate",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+        )
+        with mock.patch.object(run_agent, "browser_tools", return_value=fake):
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+                )
+            )
+
+        self.assertIn("browser_take_screenshot", agent.instructions)
+        self.assertIn("describe_image", agent.instructions)
+        self.assertIn("browser_snapshot alone", agent.instructions)
+
+    def test_screenshot_guidance_is_absent_without_browser_tools(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
+
+        self.assertNotIn("browser_take_screenshot", agent.instructions)
+
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
             _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled"),

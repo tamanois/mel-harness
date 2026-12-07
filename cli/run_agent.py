@@ -93,6 +93,27 @@ DEFAULT_INSTRUCTIONS = (
 #: The executor may use every tool this run built.
 EXECUTOR_POLICY = ToolPolicy()
 
+#: Added to the executor's instructions only when the browser tools are offered.
+#: A snapshot is structural; it cannot show layout, styling or rendering faults,
+#: so verification must include a real screenshot the vision model has looked at.
+BROWSER_INSTRUCTIONS = (
+    "When you use the browser tools, do not verify a page from browser_snapshot alone: "
+    "the accessibility snapshot omits layout, styling, images and rendering faults. "
+    "After you navigate, and again after any action that can change what the user sees "
+    "(click, form fill, submit, tab change), call browser_take_screenshot and then call "
+    "describe_image on the returned screenshot path to check layout, overlapping or "
+    "clipped text, broken images, error banners and blank areas. Only claim a page works "
+    "after inspecting a screenshot of its final state; if browser_take_screenshot or "
+    "describe_image fails, say verification was not possible instead of assuming success."
+)
+
+#: Marker names that prove the MCP browser server is actually offered. The separate
+#: single-shot ``browser_fetch`` tool also starts with ``browser_``, so a prefix test
+#: would wrongly inject the screenshot rule when only ``browser_fetch`` is present.
+BROWSER_MCP_MARKERS = frozenset(
+    {"browser_navigate", "browser_snapshot", "browser_take_screenshot"}
+)
+
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
 #: already carries the progress and next step, so this only points the executor back at it.
 CONTINUE_PROMPT = (
@@ -424,6 +445,8 @@ def build_agent(
         toolset = resolve(candidates, policy, label="executor")
 
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
+    if toolset is not None and BROWSER_MCP_MARKERS & set(toolset.names):
+        instructions = f"{instructions}\n\n{BROWSER_INSTRUCTIONS}"
     if extra_instructions:
         instructions = f"{instructions}\n\n{extra_instructions}"
 
