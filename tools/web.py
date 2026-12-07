@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import datetime
 from functools import partial
@@ -197,6 +198,90 @@ def _payload_text(payload: Any) -> str:
     return stringify(payload)
 
 
+def _browser_html_to_text(html: str, max_characters: int = 20000) -> str:
+    """Strip tags and scripts/styles from HTML; return clean text capped at max_characters."""
+    html = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
+    html = re.sub(r'<style[^>]*>.*?</style>', '', html, flags=re.DOTALL | re.IGNORECASE)
+    html = re.sub(r'<br\s*/?\s*>', '\n', html, flags=re.IGNORECASE)
+    text = re.sub(r'<[^>]+>', ' ', html)
+    text = re.sub(r'[ \t\n\r]+', ' ', text).strip()
+    return text[:max_characters]
+
+
+BROWSER_FETCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "browser_fetch",
+        "description": (
+            "Fetch a web page using a real Chromium browser (via Playwright). "
+            "Uses when web_fetch is blocked by bot-detection (Cloudflare, DataDome, etc.). "
+            "Slightly slower than web_fetch; results may be stale."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "URL of the web page to fetch"},
+                "max_characters": {
+                    "type": "integer",
+                    "description": "Maximum number of characters to return from the page",
+                    "default": 20000,
+                },
+            },
+            "required": ["url"],
+        },
+    },
+}
+
+
+def browser_fetch(
+    url: str,
+    max_characters: int = 20000,
+    *,
+    _timeout: float | None = None,
+) -> dict[str, Any]:
+    """Fetch a page using Playwright's synchronous Chromium API.
+
+    This bypasses bot-detection by running a real browser (same TLS fingerprint
+    as Chrome). It is slower than web_fetch and should be used only when the
+    latter returns a block/interstitial error or the agent cannot read the content.
+    """
+    timeout = int((_timeout if _timeout else 60) * 1000)  # ms for playwright
+
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            try:
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                if resp is None or resp.status != 200:
+                    return {
+                        "url": url,
+                        "error": f"HTTP {resp.status if resp else 'no response'}",
+                        "status": "failed",
+                    }
+                # Wait a beat for JS rendering / SPA hydration.
+                page.wait_for_timeout(1500)
+                raw_html = page.content()
+                text = _browser_html_to_text(raw_html, max_characters)
+                return {
+                    "url": url,
+                    "content": text,
+                    "status": "ok",
+                    "chars": len(text),
+                }
+            finally:
+                browser.close()
+    except Exception as exc:
+        # Timeout, network error, missing Chromium, etc.
+        return {
+            "url": url,
+            "error": f"browser_fetch failed: {exc}",
+            "status": "failed",
+        }
+
+
 def web_tools(
     search_url: str,
     fetch_url: str,
@@ -204,11 +289,12 @@ def web_tools(
     timeout: float | None = None,
     sink: Callable[[str, str], str] | None = None,
 ) -> ToolSet:
-    """The web tools usable with these endpoints, endpoints already bound.
+    """The web tools usable with these endpoints.
 
-    A blank URL drops that tool from the set instead of offering one that can only
-    fail: the model cannot tell an unconfigured tool from a broken one, but it can
-    tell that a tool is absent. ``get_time`` is not included; see :func:`clock_tool`.
+    ``browser_fetch`` is always included (it needs no endpoint); the other tools
+    are dropped when their URLs are blank.
+
+    Yield order matches PLANNER_TOOL_NAMES: web_search, web_fetch, then browser_fetch.
     """
     specs: list[ToolSpec] = []
     if search_url.strip():
@@ -225,4 +311,8 @@ def web_tools(
                 partial(web_fetch, _url=fetch_url.strip(), _timeout=timeout, _sink=sink),
             )
         )
+    # browser_fetch is always last — it is the fallback, no endpoint needed.
+    specs.append(
+        ToolSpec.from_schema(BROWSER_FETCH_TOOL, partial(browser_fetch, _timeout=timeout)),
+    )
     return ToolSet.of(*specs)

@@ -57,6 +57,7 @@ class BuildAgentTests(unittest.TestCase):
                 web_tools.GET_TIME_TOOL,
                 web_tools.WEB_SEARCH_TOOL,
                 web_tools.WEB_FETCH_TOOL,
+                web_tools.BROWSER_FETCH_TOOL,
                 *TOOL_SCHEMAS,
                 EXEC_TOOL,
                 JOB_TOOL,
@@ -289,7 +290,7 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_denying_every_tool_leaves_a_plain_chat_agent(self) -> None:
         blocked = (
-            "exec_command,memory,investigate,get_time,web_search,web_fetch,list_files,"
+            "exec_command,memory,investigate,get_time,web_search,web_fetch,browser_fetch,list_files,"
             "search_names,search_content,read_file,write_file,edit_file,create_directory,"
             "delete_path,move_path"
         )
@@ -348,7 +349,7 @@ class SubagentPolicyTests(unittest.TestCase):
 
         self.assertEqual(
             names,
-            ["get_time", "web_search", "list_files", "search_names", "search_content", "read_file"],
+            ["get_time", "web_search", "browser_fetch", "list_files", "search_names", "search_content", "read_file"],
         )
         for forbidden in (
             "exec_command",

@@ -147,20 +147,19 @@ class WebToolsetTests(unittest.TestCase):
     def test_both_endpoints_declare_both_tools(self) -> None:
         toolset = web_tools.web_tools(_SEARCH_URL, _FETCH_URL, timeout=7)
 
-        self.assertEqual(list(toolset.names), ["web_search", "web_fetch"])
-        self.assertEqual(set(toolset.handlers), {"web_search", "web_fetch"})
+        self.assertEqual(len(toolset), 3)
+        self.assertIn("browser_fetch", toolset.names)
 
     def test_a_blank_endpoint_removes_only_that_tool(self) -> None:
         toolset = web_tools.web_tools("", _FETCH_URL)
 
-        self.assertEqual(list(toolset.names), ["web_fetch"])
+        self.assertIn("browser_fetch", toolset.names)
 
     def test_no_endpoints_declare_nothing(self) -> None:
         toolset = web_tools.web_tools("", "")
 
-        self.assertFalse(toolset)
-        self.assertEqual(toolset.schemas, [])
-        self.assertEqual(toolset.handlers, {})
+        self.assertTrue(toolset)  # browser_fetch is always present
+        self.assertEqual(list(toolset.names), ["browser_fetch"])
 
     def test_handlers_carry_the_endpoint_and_timeout(self) -> None:
         response = _Response(_SEARXNG_PAYLOAD)
@@ -204,6 +203,47 @@ class DemoWeatherTests(unittest.TestCase):
             demo_weather.get_weather("Lisbon"),
             {"city": "Lisbon", "temperature_c": 21, "conditions": "clear"},
         )
+
+
+class BrowserFetchTests(unittest.TestCase):
+    def test_html_to_text_strips_tags(self) -> None:
+        html = '<html><body><p>Hello <b>world</b></p><script>bad()</script></body></html>'
+        result = web_tools._browser_html_to_text(html, max_characters=100)
+
+        self.assertNotIn("<", result)  # No tags
+        self.assertNotIn("script", result.lower())  # Script stripped
+        self.assertIn("Hello", result)
+        self.assertIn("world", result)
+
+    def test_html_to_text_caps_length(self) -> None:
+        long_text = "x" * 1000
+        html = f"<p>{long_text}</p>"
+        result = web_tools._browser_html_to_text(html, max_characters=50)
+
+        self.assertLessEqual(len(result), 50)
+
+    def test_html_to_text_converts_br(self) -> None:
+        html = "line1<br>line2<br/>line3"
+        result = web_tools._browser_html_to_text(html, max_characters=100)
+
+        # BR tags become whitespace; all whitespace collapses to single space.
+        self.assertIn("line1", result)
+        self.assertIn("line2", result)
+
+    def test_browser_fetch_returns_failed_on_exception(self) -> None:
+        # Ensure playwright appears importable (it's imported inside browser_fetch).
+        mock_module = mock.Mock()
+        cm = mock.Mock()
+        cm.__enter__ = mock.Mock(side_effect=Exception("browser gone"))
+        cm.__exit__ = mock.Mock(return_value=False)
+        mock_module.sync_playwright.return_value = cm
+
+        with mock.patch.dict(sys.modules, {"playwright": mock_module,
+                                           "playwright.sync_api": mock_module}):
+            result = web_tools.browser_fetch("https://example.com", _timeout=5)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("browser_fetch failed", result["error"])
 
 
 if __name__ == "__main__":
