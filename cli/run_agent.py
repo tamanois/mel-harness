@@ -113,9 +113,11 @@ BROWSER_SUBAGENT_INSTRUCTIONS = (
     "text, broken images, error banners and blank areas. If browser_take_screenshot or "
     "describe_image fails, say visual verification was not possible instead of assuming success. "
     "Do not edit files or run shell commands. "
-    "Reply in short sections: '## Findings' as bullets, '## Issues' as bullets, "
-    "'## Screenshots' as the .task/evidence paths you inspected, and '## Verdict' as one line "
-    "(pass, fail or inconclusive). Cite the URL for each finding."
+    "Answer the objective directly and in your own words: what you did, what you observed, and "
+    "anything that answers or contradicts it. Cite the URL and the screenshot paths you inspected "
+    "as evidence. Distinguish what you saw from what you infer, say plainly when something could "
+    "not be verified, and do not force a pass/fail verdict unless the objective asks for one. "
+    "Keep it concise; the executor only sees your reply."
 )
 
 #: A browser explorer may use every browser_* tool (dynamic names), the vision reviewer and

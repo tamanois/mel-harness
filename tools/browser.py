@@ -134,7 +134,7 @@ BROWSER_EXPLORE_TOOL: dict[str, Any] = {
         "description": (
             "Delegate a browser exploration to a sub-agent that drives a real browser "
             "(navigate, click, fill, screenshot) and verifies what it sees with a vision "
-            "model. Use it to test or verify a site or UI. Only the structured report and "
+            "model. Use it to test or verify a site or UI. Only the report and "
             "screenshot paths come back, so the caller's context stays small."
         ),
         "parameters": {
