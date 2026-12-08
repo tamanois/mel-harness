@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import signal
+import subprocess
 import unittest
 from unittest import mock
 
@@ -11,19 +12,26 @@ from tools.mcp import McpClient, McpError
 
 
 class _ScriptedPipe:
-    """A fake pipe: readline() pops scripted lines; write() records them."""
+    """A fake binary pipe: read() pops scripted chunks; write() records bytes."""
 
     def __init__(self, lines: list[str]) -> None:
-        self._lines = list(lines)
-        self.writes: list[str] = []
+        # MCP messages are newline-delimited; scripted messages without one get it.
+        self._chunks = [
+            (line if line.endswith("\n") else line + "\n").encode("utf-8")
+            for line in lines
+        ]
+        self.writes: list[bytes] = []
 
-    def readline(self) -> str:
-        return self._lines.pop(0) if self._lines else ""
+    def read(self, _size: int) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
 
-    def write(self, text: str) -> None:
-        self.writes.append(text)
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
 
     def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
         pass
 
     def fileno(self) -> int:
@@ -67,7 +75,7 @@ def _spawn(stdout_lines: list[str]) -> tuple[_FakeProcess, McpClient]:
     with mock.patch("tools.mcp.subprocess.Popen", return_value=proc), mock.patch(
         "tools.mcp.select.select", return_value=([proc.stdout], [], [])
     ):
-        client = McpClient(["npx", "--yes", "@playwright/mcp@latest"])
+        client = McpClient(["npx", "--yes", "@playwright/mcp@0.0.86"])
     return proc, client
 
 
@@ -94,7 +102,7 @@ class McpClientTests(unittest.TestCase):
         )
 
         self.assertEqual(client.list_tools(), tools)
-        sent = "".join(proc.stdin.writes)
+        sent = b"".join(proc.stdin.writes).decode("utf-8")
         self.assertIn('"method": "initialize"', sent)
         self.assertIn('"method": "notifications/initialized"', sent)
         self.assertIn('"method": "tools/list"', sent)
@@ -121,7 +129,7 @@ class McpClientTests(unittest.TestCase):
         with self.assertRaises(McpError):
             client.call("browser_navigate", {})
 
-    def test_initialize_error_raises(self) -> None:
+    def test_initialize_error_raises_and_closes_the_server(self) -> None:
         proc = _FakeProcess(
             [json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "no"}})]
         )
@@ -130,6 +138,9 @@ class McpClientTests(unittest.TestCase):
         ):
             with self.assertRaises(McpError):
                 McpClient(["npx", "foo"])
+
+        # A failed handshake must not leave the server running with no owner.
+        self.assertTrue(proc.terminated)
 
     def test_skips_idless_notifications_before_matching_id(self) -> None:
         tools = [{"name": "t", "description": "", "inputSchema": {"type": "object"}}]
@@ -142,6 +153,33 @@ class McpClientTests(unittest.TestCase):
         )
 
         self.assertEqual(client.list_tools(), tools)
+
+    def test_a_buffered_second_message_does_not_need_select(self) -> None:
+        # A response that arrives in the same OS read as a notification stays in
+        # the client's own buffer; it must not be hidden behind select().
+        tools = [{"name": "t", "description": "", "inputSchema": {"type": "object"}}]
+        two_messages = (
+            json.dumps(INIT_OK)
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}})
+            + "\n"
+        )
+        _proc, client = _spawn([two_messages])
+
+        with mock.patch("tools.mcp.select.select", side_effect=AssertionError("select called")):
+            self.assertEqual(client.list_tools(), tools)
+
+    def test_popen_uses_devnull_stderr_and_the_given_cwd(self) -> None:
+        proc = _FakeProcess([json.dumps(INIT_OK)])
+        with mock.patch("tools.mcp.subprocess.Popen", return_value=proc) as popen, mock.patch(
+            "tools.mcp.select.select", return_value=([proc.stdout], [], [])
+        ):
+            McpClient(["npx"], cwd="/tmp/agent")
+
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["cwd"], "/tmp/agent")
+        self.assertEqual(kwargs["bufsize"], 0)
 
     def test_close_terminates_the_process(self) -> None:
         proc, client = _spawn([json.dumps(INIT_OK)])

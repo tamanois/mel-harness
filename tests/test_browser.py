@@ -45,17 +45,28 @@ SNAP_TOOL = {
     "description": "Capture the accessibility snapshot",
     "inputSchema": {"type": "object", "properties": {}},
 }
+UPLOAD_TOOL = {
+    "name": "browser_file_upload",
+    "description": "Upload files from the host",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"paths": {"type": "array", "items": {"type": "string"}}},
+    },
+}
 
 
 def _build(tools, results=None, **kwargs):
     captured = {}
 
-    def factory(argv, timeout=None):
+    def factory(argv, timeout=None, cwd=None):
         captured["argv"] = argv
         captured["timeout"] = timeout
-        return _FakeClient(tools, results)
+        captured["cwd"] = cwd
+        client = _FakeClient(tools, results)
+        captured["client"] = client
+        return client
 
-    toolset = browser_tools("npx --yes @playwright/mcp@latest", _client_factory=factory, **kwargs)
+    toolset = browser_tools("npx --yes @playwright/mcp@0.0.86", _client_factory=factory, **kwargs)
     return toolset, captured
 
 
@@ -78,6 +89,49 @@ class BrowserToolsTests(unittest.TestCase):
         _toolset, captured = _build([NAV_TOOL], headless=False)
 
         self.assertNotIn("--headless", captured["argv"])
+
+    def test_forwards_the_sandbox_cwd_to_the_client(self):
+        _toolset, captured = _build([NAV_TOOL], cwd="/tmp/agent")
+
+        self.assertEqual(captured["cwd"], "/tmp/agent")
+
+    def test_strips_filename_from_the_arguments(self):
+        toolset, captured = _build([SNAP_TOOL])
+
+        result = toolset.handlers["browser_snapshot"](filename="../../escape.txt")
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(captured["client"].calls, [("browser_snapshot", {})])
+
+    def test_file_upload_is_blocked_before_reaching_the_server(self):
+        toolset, _captured = _build([UPLOAD_TOOL])
+
+        result = toolset.handlers["browser_file_upload"](paths=["/etc/passwd"])
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("disabled", result["error"])
+
+    def test_an_unpersistable_screenshot_keeps_the_text(self):
+        image = base64.b64encode(PNG_BYTES).decode("ascii")
+        results = {
+            "browser_snapshot": {
+                "content": [
+                    {"type": "text", "text": "page text"},
+                    {"type": "image", "data": image},
+                ],
+                "isError": False,
+            }
+        }
+
+        def sink(_data):
+            raise ValueError("too large")
+
+        toolset, _captured = _build([SNAP_TOOL], results=results, sink=sink)
+        result = toolset.handlers["browser_snapshot"]()
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["text"], "page text")
+        self.assertNotIn("screenshots", result)
 
     def test_factory_failure_returns_empty_toolset(self):
         def factory(argv, timeout=None):

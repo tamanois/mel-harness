@@ -33,7 +33,8 @@ def browser_tools(
     headless: bool = True,
     timeout: float = 120.0,
     sink: Callable[[bytes], str] | None = None,
-    _client_factory: Callable[..., McpClient] = McpClient,
+    cwd: str | None = None,
+    _client_factory: Callable[..., Any] = McpClient,
 ) -> ToolSet:
     """The browser tools, discovered from an MCP server; empty when ``command`` is blank.
 
@@ -48,8 +49,13 @@ def browser_tools(
     argv = shlex.split(command)
     if headless:
         argv.append("--headless")
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if cwd is not None:
+        # The server resolves relative output paths against its cwd; keep them
+        # inside the agent workspace instead of the repository root.
+        kwargs["cwd"] = cwd
     try:
-        client = _client_factory(argv, timeout=timeout)
+        client = _client_factory(argv, **kwargs)
         tools = client.list_tools()
     except Exception as exc:  # noqa: BLE001 - a missing server must not fail the run
         LOGGER.warning("browser tools unavailable: %s", exc)
@@ -76,6 +82,11 @@ def _schema(tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+#: Tools that read arbitrary host files (absolute paths) and would let a page
+#: exfiltrate anything the harness user can read. They are never offered.
+BLOCKED_TOOLS = frozenset({"browser_file_upload", "browser_drop"})
+
+
 def _forward(
     client: McpClient,
     name: str,
@@ -83,6 +94,15 @@ def _forward(
     **arguments: Any,
 ) -> dict[str, Any]:
     """Run one MCP tool and render its result for the model."""
+    if name in BLOCKED_TOOLS:
+        return {
+            "error": f"{name} is disabled: it reads arbitrary host files",
+            "status": "failed",
+        }
+    # Several MCP tools accept a ``filename`` that writes relative to the server
+    # workspace (and some accept absolute paths). The harness never needs it:
+    # text comes back in the response and screenshots go through ``sink``.
+    arguments.pop("filename", None)
     try:
         result = client.call(name, arguments)
     except Exception as exc:  # noqa: BLE001 - returned as a tool error, not raised
@@ -123,7 +143,10 @@ def _persist_images(
         data = block.get("data")
         if not data or sink is None:
             continue
-        paths.append(sink(base64.b64decode(data)))
+        try:
+            paths.append(sink(base64.b64decode(data)))
+        except Exception as exc:  # noqa: BLE001 - one oversized image must not drop the text
+            LOGGER.warning("screenshot not persisted: %s", exc)
     return paths
 
 
@@ -185,11 +208,13 @@ def browser_explore(
 
     result = runner(prompt)  # a RunResult from the sub-agent session
     text = str(getattr(result, "text", None) or "").strip()
-    if _max_chars is not None:
+    clipped = _max_chars is not None and len(text) > _max_chars
+    if clipped:
         text = text[:_max_chars]
+    error = getattr(result, "error", None)
     status = getattr(getattr(result, "status", None), "value", None)
     stop_reason = getattr(result, "stop_reason", None)
-    truncated = status not in (None, "completed") or stop_reason is not None
+    truncated = status not in (None, "completed") or stop_reason is not None or clipped
     out: dict[str, Any] = {
         "report": text,
         "status": status,
@@ -198,10 +223,14 @@ def browser_explore(
         "tool_calls": int(getattr(result, "tool_calls_made", 0) or 0),
         "truncated": truncated,
     }
+    if error:
+        out["error"] = str(error)
     if truncated:
         out["hint"] = (
-            "The browser sub-agent stopped before finishing; narrow the objective, raise "
-            "its budget, or run a smaller check."
+            f"The browser sub-agent failed: {error}"
+            if error
+            else "The browser sub-agent stopped before finishing; narrow the objective, "
+            "raise its budget, or run a smaller check."
         )
     return out
 

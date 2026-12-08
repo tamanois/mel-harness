@@ -35,6 +35,26 @@ def _settings(**overrides: Any) -> Settings:
         return Settings(_cli_parse_args=[], _env_file=None, **values)
 
 
+def _browser_toolset(*names: str) -> ToolSet:
+    """A fake MCP toolset: enough names to prove the browser is alive."""
+    return ToolSet.of(
+        *[
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+            for name in names
+        ]
+    )
+
+
 class BuildAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -73,11 +93,13 @@ class BuildAgentTests(unittest.TestCase):
         self.assertEqual(set(agent.handlers or {}), set(names))
 
     def test_browser_explore_is_offered_when_the_command_is_set(self) -> None:
-        with mock.patch.object(run_agent, "browser_tools", return_value=ToolSet()):
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
             agent = build_agent(
                 _settings(
                     llm_agent_dir=self.agent_dir,
-                    browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
                 )
             )
 
@@ -89,9 +111,11 @@ class BuildAgentTests(unittest.TestCase):
     def test_the_executor_delegates_and_the_subagent_owns_the_screenshot_rule(self) -> None:
         settings = _settings(
             llm_agent_dir=self.agent_dir,
-            browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+            browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
         )
-        with mock.patch.object(run_agent, "browser_tools", return_value=ToolSet()):
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
             agent = build_agent(settings)
             file_tools = FileTools(settings.llm_agent_dir)
             evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
@@ -104,6 +128,20 @@ class BuildAgentTests(unittest.TestCase):
         self.assertIn("browser_take_screenshot", subagent.instructions)
         self.assertIn("describe_image", subagent.instructions)
         self.assertIn("browser_snapshot alone", subagent.instructions)
+        self.assertIn("page shows as data", subagent.instructions)
+
+    def test_browser_explore_is_absent_when_the_server_yields_no_tools(self) -> None:
+        with mock.patch.object(run_agent, "browser_tools", return_value=ToolSet()):
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                )
+            )
+
+        self.assertNotIn("browser_explore", agent.instructions)
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
 
     def test_no_browser_explore_without_a_command(self) -> None:
         agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
@@ -467,7 +505,12 @@ class SubagentPolicyTests(unittest.TestCase):
                     },
                     lambda **kwargs: {},
                 )
-                for name in ("browser_navigate", "browser_take_screenshot")
+                for name in (
+                    "browser_navigate",
+                    "browser_take_screenshot",
+                    "browser_file_upload",
+                    "browser_drop",
+                )
             ]
         )
         file_tools = FileTools(settings.llm_agent_dir)
@@ -483,7 +526,14 @@ class SubagentPolicyTests(unittest.TestCase):
             "describe_image",
         ):
             self.assertIn(wanted, names)
-        for forbidden in ("write_file", "edit_file", "browser_fetch", "exec_command"):
+        for forbidden in (
+            "write_file",
+            "edit_file",
+            "browser_fetch",
+            "exec_command",
+            "browser_file_upload",
+            "browser_drop",
+        ):
             self.assertNotIn(forbidden, names)
 
 

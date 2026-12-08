@@ -12,10 +12,13 @@ import os
 import select
 import signal
 import subprocess
+import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION = "2024-11-05"
+_READ_CHUNK = 65536
 
 
 class McpError(RuntimeError):
@@ -25,32 +28,64 @@ class McpError(RuntimeError):
 class McpClient:
     """A synchronous stdio MCP client bound to one server subprocess."""
 
-    def __init__(self, command: Sequence[str], *, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        timeout: float = 120.0,
+        cwd: str | Path | None = None,
+    ) -> None:
         self._timeout = timeout
         self._next_id = 1
+        self._buffer = b""
         self._proc = subprocess.Popen(
             list(command),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
+            # The server's stderr is diagnostic noise; an unread PIPE fills at
+            # ~64 KiB and blocks the server.
+            stderr=subprocess.DEVNULL,
+            cwd=str(cwd) if cwd is not None else None,
+            # Binary + unbuffered: this client keeps its own buffer, so bytes
+            # already read are never hidden from select() by Python buffering.
+            bufsize=0,
             start_new_session=True,
         )
-        self._initialize()
+        try:
+            self._initialize()
+        except BaseException:
+            # A failed handshake must not leave the server (and its browser)
+            # running with no owner.
+            self.close()
+            raise
 
     def _send(self, payload: dict[str, Any]) -> None:
         assert self._proc.stdin is not None
-        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
         self._proc.stdin.flush()
 
     def _read_line(self) -> str | None:
-        assert self._proc.stdout is not None
-        ready, _, _ = select.select([self._proc.stdout], [], [], self._timeout)
-        if not ready:
-            raise McpError(f"MCP server did not answer within {self._timeout}s")
-        return self._proc.stdout.readline() or None
+        deadline = time.monotonic() + self._timeout
+        while b"\n" not in self._buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise McpError(f"MCP server did not answer within {self._timeout}s")
+            assert self._proc.stdout is not None
+            ready, _, _ = select.select([self._proc.stdout], [], [], remaining)
+            if not ready:
+                raise McpError(f"MCP server did not answer within {self._timeout}s")
+            chunk = self._proc.stdout.read(_READ_CHUNK)
+            if not chunk:
+                # EOF: a final unterminated line is still a message.
+                if self._buffer:
+                    line, self._buffer = self._buffer, b""
+                    return line.decode("utf-8", errors="replace")
+                return None
+            if isinstance(chunk, str):  # defensive: text-mode callers/tests
+                chunk = chunk.encode("utf-8")
+            self._buffer += chunk
+        line, _, self._buffer = self._buffer.partition(b"\n")
+        return line.decode("utf-8", errors="replace")
 
     def _read_response(self, request_id: int) -> dict[str, Any]:
         while True:
@@ -112,14 +147,23 @@ class McpClient:
         except (AttributeError, OSError):
             return False
 
+    def _close_streams(self) -> None:
+        for stream in (self._proc.stdin, self._proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
     def close(self) -> None:
         """Terminate the server subprocess and every browser process it spawned."""
-        if self._proc.poll() is not None:
-            return
-        if not self._signal_group(signal.SIGTERM):
-            self._proc.terminate()
-        try:
-            self._proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            if not self._signal_group(signal.SIGKILL):
-                self._proc.kill()
+        if self._proc.poll() is None:
+            if not self._signal_group(signal.SIGTERM):
+                self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if not self._signal_group(signal.SIGKILL):
+                    self._proc.kill()
+                self._proc.wait(timeout=5)
+        self._close_streams()
