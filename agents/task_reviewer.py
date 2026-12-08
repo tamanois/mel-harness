@@ -67,7 +67,9 @@ TASK_REVIEWER_INSTRUCTIONS = (
 TASK_REVIEWER_FINAL_TURN_MESSAGE = (
     "Your turn budget is exhausted. Give your final assessment now, using what you have "
     "already investigated: what is done, what is missing or wrong, and which checklist items "
-    "you changed. Do not call any more tools."
+    "you changed. Answer only from evidence you have already read or investigated. Do not "
+    "claim a step is verified unless you inspected its evidence, and do not describe files "
+    "you did not open. Do not call any more tools."
 )
 
 

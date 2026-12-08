@@ -102,6 +102,7 @@ class BuildBrowserSubagentTests(unittest.TestCase):
         self.assertIn("browser_take_screenshot", agent.instructions)
         self.assertIn("describe_image", agent.instructions)
         self.assertIn("browser_snapshot alone", agent.instructions)
+        self.assertIn("DETAILED description", agent.instructions)
         self.assertIn("page shows as data", agent.instructions)
 
     def test_empty_candidates_leave_a_plain_chat_agent(self) -> None:

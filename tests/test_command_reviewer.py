@@ -213,8 +213,8 @@ class CommandReviewerAgentTests(unittest.TestCase):
         self.assertFalse(validate("still reading"))
         self.assertTrue(final.drop_tools)
         self.assertEqual(final.payload["response_format"], {"type": "json_object"})
-        # The verdict turn only emits an object, so thinking is forced off there.
-        self.assertIs(final.payload["thinking"], False)
+        # No hard-coded override: the client's configured thinking default applies.
+        self.assertNotIn("thinking", final.payload)
 
     def test_the_json_grammar_can_be_disabled(self) -> None:
         plain = build_command_reviewer(
@@ -230,7 +230,19 @@ class CommandReviewerAgentTests(unittest.TestCase):
 
         self.assertNotIn("response_format", plain.model_kwargs)
         self.assertNotIn("response_format", loop.model_kwargs["final_turn"].payload)
-        self.assertIs(loop.model_kwargs["final_turn"].payload["thinking"], False)
+        self.assertNotIn("thinking", loop.model_kwargs["final_turn"].payload)
+
+    def test_the_final_turn_uses_the_reviewer_thinking_setting(self) -> None:
+        for thinking in (True, False):
+            with self.subTest(thinking=thinking):
+                agent = build_command_reviewer(
+                    _settings(llm_agent_command_reviewer_thinking=thinking),
+                    self.workspace,
+                )
+
+                self.assertIs(
+                    agent.model_kwargs["final_turn"].payload["thinking"], thinking
+                )
 
     def test_task_storage_is_never_reachable(self) -> None:
         task_root = Path(self._tmp.name) / "task"
@@ -526,8 +538,40 @@ class CommandReviewerClientTests(unittest.TestCase):
         self.assertNotIn("tool_choice", final)
         self.assertEqual(final["response_format"], {"type": "json_object"})
         self.assertTrue(any(message["role"] == "tool" for message in final["messages"]))
+        self.assertNotIn("extra_body", final)
+
+    def test_the_loop_keeps_thinking_enabled_when_configured(self) -> None:
+        responses = [
+            _Response(
+                _Message(
+                    tool_calls=[
+                        _ToolCall("call_1", "read_file", {"path": "solver.py"})
+                    ]
+                ),
+                finish_reason="tool_calls",
+            ),
+            _Response(
+                _Message(
+                    content='{"risk": "MEDIUM", "justification": "unread script"}'
+                )
+            ),
+        ]
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=responses
+        ) as call:
+            review_command(
+                self._agent(
+                    llm_agent_command_reviewer_max_loop=1,
+                    llm_agent_command_reviewer_thinking=True,
+                ),
+                _client(),
+                "run the solver",
+                {"command": "python3 solver.py", "purpose": "run it", "cwd": "."},
+            )
+
+        final = call.call_args_list[-1].kwargs
         self.assertIs(
-            final["extra_body"]["chat_template_kwargs"]["enable_thinking"], False
+            final["extra_body"]["chat_template_kwargs"]["enable_thinking"], True
         )
 
     def test_review_logs_the_request_and_verdict(self) -> None:

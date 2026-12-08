@@ -68,6 +68,13 @@ COMMAND_REVIEWER_INSTRUCTIONS = (
 #: a loose object is rejected rather than trusted.
 COMMAND_REVIEWER_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
 
+#: Added only to the forced, tools-withheld final turn, never to normal review turns.
+COMMAND_REVIEWER_FINAL_TURN_MESSAGE = (
+    "Your turn budget is exhausted and tools are withheld. Answer with exactly one JSON "
+    'object and nothing else: {"risk": "SAFE" | "MEDIUM" | "RISKY", "justification": '
+    '"at most 30 words"}. Do not add prose, markdown fences, or extra fields.'
+)
+
 
 def _has_verdict(text: str) -> bool:
     """Client-side stop condition: does one assistant turn already carry a verdict?"""
@@ -113,6 +120,9 @@ def build_command_reviewer(settings: Settings, workspace: FileTools | str | Path
             instructions=COMMAND_REVIEWER_INSTRUCTIONS,
             model_kwargs={"max_tokens": max_tokens, **json_format},
         )
+    final_payload: dict[str, Any] = dict(json_format)
+    if settings.llm_agent_command_reviewer_thinking is not None:
+        final_payload["thinking"] = settings.llm_agent_command_reviewer_thinking
     return Agent(
         instructions=COMMAND_REVIEWER_INSTRUCTIONS,
         toolsets=(toolset,),
@@ -121,7 +131,10 @@ def build_command_reviewer(settings: Settings, workspace: FileTools | str | Path
             "max_agent_loop": settings.llm_agent_command_reviewer_max_loop,
             "max_tool_calls_per_loop": settings.llm_agent_command_reviewer_max_calls,
             "validate_turn": _has_verdict,
-            "final_turn": FinalTurn(payload={**json_format, "thinking": False}),
+            "final_turn": FinalTurn(
+                message=COMMAND_REVIEWER_FINAL_TURN_MESSAGE,
+                payload=final_payload,
+            ),
         },
     )
 
