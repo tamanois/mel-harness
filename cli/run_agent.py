@@ -97,9 +97,11 @@ EXECUTOR_POLICY = ToolPolicy()
 #: delegated so raw snapshots and screenshots never enter the executor's transcript.
 BROWSER_DELEGATION_INSTRUCTIONS = (
     "For browsing, interacting with, or verifying a website or UI, call browser_explore "
-    "with the objective and the starting URL. It drives a real browser in a sub-agent and "
-    "returns a report with screenshot paths; do not claim visual verification from a fetch "
-    "or an accessibility snapshot alone."
+    "with the objective and the starting URL. Pass context only with facts the sub-agent "
+    "cannot discover for itself (prior findings, expected values, what the app is); do not "
+    "dump the conversation. It drives a real browser in a sub-agent and returns a report "
+    "with screenshot paths; do not claim visual verification from a fetch or an accessibility "
+    "snapshot alone."
 )
 
 #: The browser sub-agent: same freedom as a user, but it must prove what it saw.

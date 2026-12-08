@@ -148,6 +148,14 @@ BROWSER_EXPLORE_TOOL: dict[str, Any] = {
                     "type": "string",
                     "description": "Optional starting URL to open before the exploration.",
                 },
+                "context": {
+                    "type": "string",
+                    "description": (
+                        "Optional background the caller already knows and the sub-agent "
+                        "cannot discover cheaply: prior findings, expected values, what the "
+                        "app is. Keep it short and relevant; not the whole conversation."
+                    ),
+                },
             },
             "required": ["objective"],
         },
@@ -159,6 +167,7 @@ def browser_explore(
     runner: Callable[[str], Any],
     objective: str,
     url: str = "",
+    context: str = "",
     *,
     _max_chars: int | None = None,
 ) -> dict[str, Any]:
@@ -166,9 +175,13 @@ def browser_explore(
     objective = (objective or "").strip()
     if not objective:
         raise ValueError("browser_explore requires a non-empty objective")
-    prompt = objective
+    parts: list[str] = []
+    if (context or "").strip():
+        parts.append(f"Context:\n{context.strip()}")
     if (url or "").strip():
-        prompt = f"Start at {url.strip()}\n\n{objective}"
+        parts.append(f"Start at {url.strip()}")
+    parts.append(objective)
+    prompt = "\n\n".join(parts)
 
     result = runner(prompt)  # a RunResult from the sub-agent session
     text = str(getattr(result, "text", None) or "").strip()

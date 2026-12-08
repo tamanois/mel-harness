@@ -199,6 +199,41 @@ class BrowserExploreTests(unittest.TestCase):
 
         self.assertEqual(prompts, ["Start at https://example.com\n\ncheck the layout"])
 
+    def test_context_is_included(self) -> None:
+        prompts: list[str] = []
+
+        def runner(prompt: str) -> RunResult:
+            prompts.append(prompt)
+            return RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        browser_explore_tool(runner).handlers["browser_explore"](
+            objective="check the price of the Pro plan",
+            url="https://example.com/pricing",
+            context="The Pro plan is the second tier; prices are in EUR.",
+        )
+
+        self.assertEqual(
+            prompts,
+            [
+                "Context:\nThe Pro plan is the second tier; prices are in EUR."
+                "\n\nStart at https://example.com/pricing"
+                "\n\ncheck the price of the Pro plan"
+            ],
+        )
+
+    def test_context_without_url(self) -> None:
+        prompts: list[str] = []
+
+        def runner(prompt: str) -> RunResult:
+            prompts.append(prompt)
+            return RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        browser_explore_tool(runner).handlers["browser_explore"](
+            objective="check the heading", context="The page is a demo."
+        )
+
+        self.assertEqual(prompts, ["Context:\nThe page is a demo.\n\ncheck the heading"])
+
     def test_blank_objective_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             browser_explore_tool(lambda prompt: "x").handlers["browser_explore"](
