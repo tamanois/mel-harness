@@ -30,7 +30,8 @@ is the worked example; the library underneath is what you import. It is develope
 
 - Python 3.10 or newer.
 - A provider litellm supports — local `llama.cpp` / vLLM, OpenAI, Anthropic, and the rest.
-- Optional: Node.js 20+ for `browser_explore` (see [Browser tools](#browser-tools-optional)).
+- Node.js 20+ (optional; enables the default `browser_explore` tool — see
+  [Browser tools](#browser-tools)).
 
 ## Quick start
 
@@ -59,7 +60,7 @@ The first command is the chat demo. The second runs one agent goal against the s
 (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, created on demand). Every `Settings`
 field is also a CLI flag, so `--help` on any entry point lists the options.
 
-## Browser tools (optional)
+## Browser tools
 
 Two independent browser paths:
 
@@ -71,14 +72,17 @@ Two independent browser paths:
   ```
 
 - **`browser_explore`** — interactive browsing and testing through the `@playwright/mcp` server.
-  It needs Node.js 20+, the MCP server (fetched by `npx`), and its own Chromium:
+  It is **enabled by default** and needs Node.js 20+, `npx`, and its own Chromium:
 
   ```bash
-  npx --yes playwright install chromium
-  BROWSER_MCP_COMMAND="npx --yes @playwright/mcp@0.0.86 --browser chromium"
+  npx --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing
   ```
 
-  `--browser chromium` is required: `@playwright/mcp` defaults to the system Chrome channel.
+  The default `BROWSER_MCP_COMMAND` is
+  `npx --yes @playwright/mcp@0.0.86 --browser chromium`; set `BROWSER_MCP_COMMAND=` (empty) to
+  disable the tool, or override the command to pin another server. `--browser chromium` is
+  required: `@playwright/mcp` defaults to the system Chrome channel. If `npx` is not on `PATH`,
+  the tool is left out with one warning instead of failing the run.
   The executor gets one `browser_explore(objective, url, context)` tool; the ~25 MCP tools and
   the screenshot review live in a sub-agent, so their output never enters the executor's context.
 

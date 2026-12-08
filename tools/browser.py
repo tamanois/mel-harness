@@ -13,6 +13,7 @@ import atexit
 import base64
 import logging
 import shlex
+import shutil
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -26,6 +27,11 @@ SCREENSHOT_HINT = (
     "Inspect a screenshot with describe_image(paths=[screenshot path], purpose='...')."
 )
 
+#: One MCP server per (command, timeout, cwd) for the life of the process: starting
+#: it is expensive, and a run builds its agent once. Tests inject ``_client_factory``
+#: and therefore never touch this cache.
+_CLIENTS: dict[tuple[tuple[str, ...], float, str | None], tuple[Any, list[dict[str, Any]]]] = {}
+
 
 def browser_tools(
     command: str,
@@ -34,13 +40,18 @@ def browser_tools(
     timeout: float = 120.0,
     sink: Callable[[bytes], str] | None = None,
     cwd: str | None = None,
-    _client_factory: Callable[..., Any] = McpClient,
+    _client_factory: Callable[..., Any] | None = None,
 ) -> ToolSet:
-    """The browser tools, discovered from an MCP server; empty when ``command`` is blank.
+    """The browser tools, discovered from an MCP server; empty when it cannot run.
 
     ``sink`` receives each screenshot's PNG bytes and returns its logical path;
-    when ``None``, screenshots are discarded. A server that cannot start degrades
-    to an empty toolset (logged at WARNING) rather than failing the run.
+    when ``None``, screenshots are discarded. A blank command, a launcher that is
+    not on ``PATH`` and a server that cannot start all degrade to an empty toolset
+    (logged at WARNING) rather than failing the run.
+
+    The server is started at most once per process for a given command, timeout and
+    working directory, so building a second agent reuses it. Tests inject
+    ``_client_factory``, which bypasses both the ``PATH`` check and the cache.
     """
     command = (command or "").strip()
     if not command:
@@ -49,19 +60,32 @@ def browser_tools(
     argv = shlex.split(command)
     if headless:
         argv.append("--headless")
-    kwargs: dict[str, Any] = {"timeout": timeout}
-    if cwd is not None:
-        # The server resolves relative output paths against its cwd; keep them
-        # inside the agent workspace instead of the repository root.
-        kwargs["cwd"] = cwd
-    try:
-        client = _client_factory(argv, **kwargs)
-        tools = client.list_tools()
-    except Exception as exc:  # noqa: BLE001 - a missing server must not fail the run
-        LOGGER.warning("browser tools unavailable: %s", exc)
+    cacheable = _client_factory is None
+    if cacheable and shutil.which(argv[0]) is None:
+        LOGGER.warning("browser tools unavailable: %r is not on PATH", argv[0])
         return ToolSet()
 
-    atexit.register(client.close)
+    key = (tuple(argv), timeout, cwd)
+    cached = _CLIENTS.get(key) if cacheable else None
+    if cached is not None:
+        client, tools = cached
+    else:
+        kwargs: dict[str, Any] = {"timeout": timeout}
+        if cwd is not None:
+            # The server resolves relative output paths against its cwd; keep them
+            # inside the agent workspace instead of the repository root.
+            kwargs["cwd"] = cwd
+        factory = _client_factory or McpClient
+        try:
+            client = factory(argv, **kwargs)
+            tools = client.list_tools()
+        except Exception as exc:  # noqa: BLE001 - a missing server must not fail the run
+            LOGGER.warning("browser tools unavailable: %s", exc)
+            return ToolSet()
+        atexit.register(client.close)
+        if cacheable:
+            _CLIENTS[key] = (client, tools)
+
     return ToolSet.of(
         *[
             ToolSpec.from_schema(_schema(tool), partial(_forward, client, tool["name"], sink))
@@ -83,7 +107,8 @@ def _schema(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 #: Tools that read arbitrary host files (absolute paths) and would let a page
-#: exfiltrate anything the harness user can read. They are never offered.
+#: exfiltrate anything the harness user can read. The browser sub-agent policy
+#: drops them, and they are refused again here before the server is called.
 BLOCKED_TOOLS = frozenset({"browser_file_upload", "browser_drop"})
 
 
@@ -191,8 +216,6 @@ def browser_explore(
     objective: str,
     url: str = "",
     context: str = "",
-    *,
-    _max_chars: int | None = None,
 ) -> dict[str, Any]:
     """Run the browser sub-agent on ``objective`` and return its report."""
     objective = (objective or "").strip()
@@ -208,13 +231,10 @@ def browser_explore(
 
     result = runner(prompt)  # a RunResult from the sub-agent session
     text = str(getattr(result, "text", None) or "").strip()
-    clipped = _max_chars is not None and len(text) > _max_chars
-    if clipped:
-        text = text[:_max_chars]
     error = getattr(result, "error", None)
     status = getattr(getattr(result, "status", None), "value", None)
     stop_reason = getattr(result, "stop_reason", None)
-    truncated = status not in (None, "completed") or stop_reason is not None or clipped
+    truncated = status not in (None, "completed") or stop_reason is not None
     out: dict[str, Any] = {
         "report": text,
         "status": status,

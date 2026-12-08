@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from agents import RunResult, RunStatus, planner
+from agents import RunResult, RunStatus, investigator, planner
 from agents.evidence import EvidenceSink
 from agents.memory import MemoryStore
 from agents.tasks import TaskLayout
@@ -29,7 +29,13 @@ from tools.vision import DESCRIBE_IMAGE_TOOL
 
 
 def _settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {"api_key": "none", "model_name": "test-model"}
+    # BROWSER_MCP_COMMAND defaults to a real npx spawn; unit tests blank it and opt
+    # in explicitly where they exercise the browser.
+    values: dict[str, Any] = {
+        "api_key": "none",
+        "model_name": "test-model",
+        "browser_mcp_command": "",
+    }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
         return Settings(_cli_parse_args=[], _env_file=None, **values)
@@ -119,7 +125,9 @@ class BuildAgentTests(unittest.TestCase):
             agent = build_agent(settings)
             file_tools = FileTools(settings.llm_agent_dir)
             evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
-            subagent = run_agent._browser_subagent_agent(settings, file_tools, evidence)
+            subagent = run_agent._browser_agent(
+                settings, file_tools, evidence, _browser_toolset("browser_navigate")
+            )
 
         # The executor delegates and does not carry the raw browser workflow.
         self.assertIn("browser_explore", agent.instructions)
@@ -149,6 +157,59 @@ class BuildAgentTests(unittest.TestCase):
         self.assertNotIn("browser_explore", agent.instructions)
         names = [tool["function"]["name"] for tool in agent.tools or []]
         self.assertNotIn("browser_explore", names)
+
+    def test_the_default_command_is_used_when_the_setting_is_not_overridden(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=[],
+                _env_file=None,
+                api_key="none",
+                model_name="test-model",
+                llm_agent_dir=self.agent_dir,
+            )
+        self.assertEqual(
+            settings.browser_mcp_command,
+            "npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        )
+
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            agent = build_agent(settings)
+
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[0], settings.browser_mcp_command)
+        self.assertIn("browser_explore", agent.instructions)
+
+    def test_browser_is_not_spawned_when_the_tool_is_denied(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                    llm_agent_tool_deny="browser_explore",
+                )
+            )
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
+
+    def test_browser_is_not_spawned_when_only_omits_it(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                    llm_agent_tool_only="read_file",
+                )
+            )
+
+        spawn.assert_not_called()
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
@@ -441,7 +502,7 @@ class SubagentPolicyTests(unittest.TestCase):
         settings = _settings(llm_agent_dir=self.agent_dir, **overrides)
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
-        return run_agent._subagent_agent(settings, file_tools, evidence)
+        return run_agent._investigator_agent(settings, file_tools, evidence)
 
     def test_subagent_is_read_only_and_has_no_shell(self) -> None:
         agent = self._agent(llm_agent_exec_mode="manual", web_search_url="http://s/search")
@@ -482,9 +543,9 @@ class SubagentPolicyTests(unittest.TestCase):
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
         candidates = run_agent.build_toolset(settings, file_tools, evidence, with_exec=False)
 
-        # A misspelled name in SUBAGENT_POLICY would silently shrink the sub-agent.
+        # A misspelled name in INVESTIGATOR_POLICY would silently shrink the sub-agent.
         self.assertEqual(
-            set(run_agent.SUBAGENT_POLICY.allow or ()) - set(candidates.names), set()
+            set(investigator.INVESTIGATOR_POLICY.allow or ()) - set(candidates.names), set()
         )
 
     def test_browser_subagent_gets_browser_and_vision_but_no_writes(self) -> None:
@@ -515,8 +576,7 @@ class SubagentPolicyTests(unittest.TestCase):
         )
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
-        with mock.patch.object(run_agent, "browser_tools", return_value=fake):
-            agent = run_agent._browser_subagent_agent(settings, file_tools, evidence)
+        agent = run_agent._browser_agent(settings, file_tools, evidence, fake)
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
         for wanted in (
@@ -2312,7 +2372,7 @@ class AgentMaxTokensWiringTests(unittest.TestCase):
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
 
-        agent = run_agent._subagent_agent(settings, file_tools, evidence)
+        agent = run_agent._investigator_agent(settings, file_tools, evidence)
 
         self.assertIsNone(agent.model_kwargs["max_tokens"])
 
@@ -2323,7 +2383,7 @@ class AgentMaxTokensWiringTests(unittest.TestCase):
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
 
-        agent = run_agent._subagent_agent(settings, file_tools, evidence)
+        agent = run_agent._investigator_agent(settings, file_tools, evidence)
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
 

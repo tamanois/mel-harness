@@ -73,6 +73,8 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
 | `agents/command_reviewer.py` | Command-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_command_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
 | `agents/task_reviewer.py` | Post-run task-review Agent: read-only workspace/`.task/` verification (with the `investigate` sub-agent) plus the bound checklist tools; ticks proven work, unticks unsupported ticks, free-text assessment, and the executor feedback prompt used by `fix` mode |
+| `agents/browser_subagent.py` | Browser sub-agent: Playwright MCP tools plus `describe_image`, no writes or host reads; owns its instructions, deny policy and budgets |
+| `agents/investigator.py` | Read-only investigator sub-agent behind the `investigate` tool: allow-listed web/file tools, no writes or shell |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
@@ -202,14 +204,31 @@ thinking toggle fall back to the base config.
 builds the pair from `web_search_url`/`web_fetch_url` and drops a tool whose URL is blank, so an
 unconfigured endpoint never reaches the model as an always-failing tool. Every caller (agent,
 planner, sub-agent) goes through it, and `cli/run_agent.py` logs one warning naming the missing
-setting. Both requests now carry `web_timeout`.
+setting. Both requests now carry `web_timeout`; `browser_fetch` carries the separate
+`web_browser_timeout` (higher, because a real Chromium has to launch).
+
+**Browser tools** — two independent paths: `browser_fetch` (`tools/web.py`, Python Playwright,
+always offered as a fallback) and `browser_explore` (`tools/browser.py`, Playwright MCP).
+`browser_mcp_command` is **non-empty by default** (`npx --yes @playwright/mcp@0.0.86 --browser
+chromium`); an empty value disables the tool. `browser_tools()` checks the launcher with
+`shutil.which`, starts the server at most once per process per command/timeout/cwd, and degrades
+to an empty `ToolSet` (logged at WARNING) when it cannot start. `browser_explore` is offered only
+when that discovery produced tools and the executor policy keeps it (a blank command, or
+`--llm-agent-tool-deny browser_explore`, skips the spawn entirely). The executor sees only
+`browser_explore(objective, url, context)` plus `BROWSER_DELEGATION_INSTRUCTIONS`; the raw MCP
+tools stay in the sub-agent (`agents/browser_subagent.py`: `BROWSER_SUBAGENT_INSTRUCTIONS`,
+`BROWSER_SUBAGENT_POLICY`, `build_browser_subagent`), which must screenshot and `describe_image`
+before claiming a page rendered. The sub-agent is denied writes, shell, memory, `investigate`,
+`browser_fetch` and host reads, and `browser_file_upload`/`browser_drop` are refused again at
+call time.
 
 **Tool shape and policy** — every tool is a `ToolSpec` (schema + handler, with the name read from
 `schema["function"]["name"]`, never repeated) and every producer returns a `ToolSet`
 (`clock_tool`, `web_tools`, `FileTools.toolset`, `checklist_tool`, `exec_tools`, `memory_tool`,
 `investigate_tool`). `Agent` keeps `tools`/`handlers` and also accepts `toolsets=`, which
 `__post_init__` folds in, refusing a name declared twice. Each agent declares a `ToolPolicy` next to
-its instructions (`PLANNER_POLICY`, `SUBAGENT_POLICY`, `EXECUTOR_POLICY`); `resolve()` produces the
+its instructions (`PLANNER_POLICY`, `INVESTIGATOR_POLICY`, `BROWSER_SUBAGENT_POLICY`,
+`EXECUTOR_POLICY`); `resolve()` produces the
 offered set and logs `tools resolved label=… kept=… dropped=name:reason,… unbuilt=…` at INFO.
 `llm_agent_tool_only` narrows (it intersects, so it can never widen), `llm_agent_tool_deny`
 subtracts and always wins, and both reach the executor, planner and sub-agent. An empty resolved set
@@ -463,6 +482,13 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   field default to avoid `reportCallIssue`.
 - Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
+- `BROWSER_MCP_COMMAND` defaults to a real `npx` spawn, so `build_agent` starts the MCP server at
+  process startup; unit tests pass `browser_mcp_command=""` (the shared `_settings()` helper does).
+  A missing `npx` logs one WARNING and leaves `browser_explore` out instead of failing the run.
+- `browser_explore` needs Node.js 20+, `npx` and the browser the MCP server bundles (`npx
+  @playwright/mcp@0.0.86 install-browser chrome-for-testing`; the repo's `npx playwright install
+  chromium` installs an older revision and the server still fails). `--browser chromium` is
+  required because `@playwright/mcp` defaults to the system Chrome channel.
 - A tool's name lives only in its schema. Export each tool as a `ToolSpec` inside a `ToolSet`; never
   re-list names as a filter. A policy name that does not exist shows up as `unbuilt=` in the resolve
   line, and the planner/sub-agent snapshot tests fail when a declared name drifts from the schema.

@@ -180,6 +180,13 @@ class WebToolsetTests(unittest.TestCase):
 
         self.assertEqual(result["evidence_id"], "e1")
 
+    def test_browser_fetch_gets_its_own_timeout(self) -> None:
+        toolset = web_tools.web_tools(
+            _SEARCH_URL, _FETCH_URL, timeout=4, browser_timeout=60
+        )
+
+        self.assertEqual(toolset.handlers["browser_fetch"].keywords["_timeout"], 60)
+
 
 class ClockToolTests(unittest.TestCase):
     def test_clock_tool_needs_no_endpoint(self) -> None:

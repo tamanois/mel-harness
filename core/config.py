@@ -102,11 +102,11 @@ class Settings(BaseSettings):
 
     # --- Browser tools (tools/browser.py) ----------------------------------
     browser_mcp_command: str = Field(
-        default="",
-        description="Command that launches a Playwright MCP server exposing the browser_* "
-        "tools (navigate, snapshot, click, type, screenshot, ...). Empty removes them. "
-        "Set to 'npx --yes @playwright/mcp@0.0.86 --browser chromium' (requires "
-        "Node.js 20+) to enable.",
+        default="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        description="Command that launches the Playwright MCP server behind browser_explore. "
+        "Enabled by default; set it to an empty string to disable the tool. Requires "
+        "Node.js 20+ and npx, and the browser installed once with "
+        "'npx @playwright/mcp@0.0.86 install-browser chrome-for-testing'.",
     )
     browser_headless: bool = Field(
         default=True,

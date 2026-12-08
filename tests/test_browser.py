@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import unittest
+from unittest import mock
 
 from agents.session import RunResult, RunStatus
+from tools import browser as browser_module
 from tools.browser import BROWSER_EXPLORE_TOOL, browser_explore_tool, browser_tools
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake"
@@ -307,6 +309,44 @@ class BrowserExploreTests(unittest.TestCase):
         self.assertTrue(result["truncated"])
         self.assertEqual(result["stop_reason"], "max_agent_loop")
         self.assertIn("hint", result)
+
+
+class BrowserStartupTests(unittest.TestCase):
+    """The default command never spawns a missing launcher, and one process reuses one server."""
+
+    def setUp(self) -> None:
+        browser_module._CLIENTS.clear()
+        self.addCleanup(browser_module._CLIENTS.clear)
+
+    def test_a_missing_launcher_returns_empty_without_spawning(self) -> None:
+        with mock.patch.object(browser_module.shutil, "which", return_value=None), \
+                mock.patch.object(browser_module, "McpClient") as factory:
+            toolset = browser_tools("npx --yes @playwright/mcp@0.0.86 --browser chromium")
+
+        self.assertFalse(toolset)
+        factory.assert_not_called()
+
+    def test_a_second_call_reuses_the_server(self) -> None:
+        constructed: list[object] = []
+
+        class _Client:
+            def __init__(self, argv, timeout=None, cwd=None):
+                constructed.append(self)
+
+            def list_tools(self):
+                return [NAV_TOOL]
+
+            def close(self):
+                pass
+
+        with mock.patch.object(browser_module.shutil, "which", return_value="/usr/bin/npx"), \
+                mock.patch.object(browser_module, "McpClient", _Client):
+            first = browser_tools("npx --yes @playwright/mcp@0.0.86", timeout=5.0)
+            second = browser_tools("npx --yes @playwright/mcp@0.0.86", timeout=5.0)
+
+        self.assertEqual(len(constructed), 1)
+        self.assertEqual(first.names, ("browser_navigate",))
+        self.assertEqual(second.names, first.names)
 
 
 if __name__ == "__main__":
