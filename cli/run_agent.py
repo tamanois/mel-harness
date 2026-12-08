@@ -137,6 +137,12 @@ BROWSER_SUBAGENT_POLICY = ToolPolicy(
             "memory",
             "investigate",
             "browser_fetch",
+            # No host/workspace reads either: a page could talk the model into
+            # reading a file and typing it into a form.
+            "read_file",
+            "list_files",
+            "search_names",
+            "search_content",
             # Absolute host paths: a page could use these to exfiltrate files.
             "browser_file_upload",
             "browser_drop",
@@ -422,7 +428,7 @@ def _browser_subagent_agent(
     evidence: EvidenceSink,
     browser: ToolSet | None = None,
 ) -> Agent:
-    """A fresh browser-driving sub-agent: MCP browser tools, vision, read-only files."""
+    """A fresh browser-driving sub-agent: MCP browser tools, vision, no host file access."""
     if browser is None:
         browser = browser_tools(
             settings.browser_mcp_command,

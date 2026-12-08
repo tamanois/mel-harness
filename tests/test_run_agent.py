@@ -522,13 +522,16 @@ class SubagentPolicyTests(unittest.TestCase):
         for wanted in (
             "browser_navigate",
             "browser_take_screenshot",
-            "read_file",
             "describe_image",
         ):
             self.assertIn(wanted, names)
         for forbidden in (
             "write_file",
             "edit_file",
+            "read_file",
+            "list_files",
+            "search_names",
+            "search_content",
             "browser_fetch",
             "exec_command",
             "browser_file_upload",
