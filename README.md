@@ -30,6 +30,7 @@ is the worked example; the library underneath is what you import. It is develope
 
 - Python 3.10 or newer.
 - A provider litellm supports — local `llama.cpp` / vLLM, OpenAI, Anthropic, and the rest.
+- Optional: Node.js 20+ for `browser_explore` (see [Browser tools](#browser-tools-optional)).
 
 ## Quick start
 
@@ -57,6 +58,39 @@ Then talk to the configured endpoint:
 The first command is the chat demo. The second runs one agent goal against the shared workspace
 (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, created on demand). Every `Settings`
 field is also a CLI flag, so `--help` on any entry point lists the options.
+
+## Browser tools (optional)
+
+Two independent browser paths:
+
+- **`browser_fetch`** — one page fetch through Python Playwright, used when plain `web_fetch` is
+  blocked. The package is in `requirements.txt`, but the browser binary is not. Install it once:
+
+  ```bash
+  .venv/bin/python -m playwright install chromium
+  ```
+
+- **`browser_explore`** — interactive browsing and testing through the `@playwright/mcp` server.
+  It needs Node.js 20+, the MCP server (fetched by `npx`), and its own Chromium:
+
+  ```bash
+  npx --yes playwright install chromium
+  BROWSER_MCP_COMMAND="npx --yes @playwright/mcp@0.0.86 --browser chromium"
+  ```
+
+  `--browser chromium` is required: `@playwright/mcp` defaults to the system Chrome channel.
+  The executor gets one `browser_explore(objective, url, context)` tool; the ~25 MCP tools and
+  the screenshot review live in a sub-agent, so their output never enters the executor's context.
+
+  Screenshot verification needs a multimodal vision endpoint:
+
+  ```dotenv
+  LLM_AGENT_VISION_MODEL=openai/<model>
+  LLM_AGENT_VISION_API_BASE=http://<host>:<port>/v1
+  LLM_AGENT_VISION_API_KEY=<key>
+  ```
+
+  Without it, `describe_image` falls back to the base model and fails when it is given an image.
 
 ## Configuration
 
