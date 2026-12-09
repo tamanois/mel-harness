@@ -582,6 +582,24 @@ class Settings(BaseSettings):
         default="",
         description="Model used for the compaction summary; empty reuses model_name.",
     )
+    llm_context_summary_api_base: str = Field(
+        default="",
+        description="Base URL for the compaction summary; empty reuses api_base/llm_host.",
+    )
+    llm_context_summary_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the compaction summary; empty reuses api_key.",
+    )
+    llm_context_summary_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the compaction summary; 0 reuses "
+        "llm_context_tokens.",
+    )
+    llm_context_summary_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the compaction summary; None reuses enable_thinking.",
+    )
     llm_tool_result_max_chars: int = Field(
         default=20_000,
         ge=0,
@@ -744,5 +762,17 @@ def vision_settings(settings: Settings) -> Settings:
         api_key=settings.llm_agent_vision_api_key,
         context_tokens=settings.llm_agent_vision_context_tokens,
         thinking=settings.llm_agent_vision_thinking,
+    )
+
+
+def compaction_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the compaction-summary overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_context_summary_model,
+        api_base=settings.llm_context_summary_api_base,
+        api_key=settings.llm_context_summary_api_key,
+        context_tokens=settings.llm_context_summary_context_tokens,
+        thinking=settings.llm_context_summary_thinking,
     )
 

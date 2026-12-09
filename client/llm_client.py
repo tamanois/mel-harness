@@ -41,6 +41,7 @@ from client.context import (
     should_compact,
 )
 from client.tool_loop import (
+    Compaction,
     FinalTurn,
     LoopProgress,
     MessageCallback,
@@ -48,7 +49,7 @@ from client.tool_loop import (
     TurnValidator,
     run_tool_loop,
 )
-from core.config import Settings
+from core.config import Settings, compaction_settings
 from core.errors import (
     LLMAuthError,
     LLMConnectionError,
@@ -227,6 +228,20 @@ def _completion(**kwargs: Any) -> Any:
     return completion(**kwargs)
 
 
+def _notify_compaction(
+    logger: logging.Logger,
+    callback: Callable[[Compaction], None] | None,
+    event: Compaction,
+) -> None:
+    """Fire a compaction observer without letting it break the run."""
+    if callback is None:
+        return
+    try:
+        callback(event)
+    except Exception as exc:  # noqa: BLE001 - an observer must never break the run
+        logger.warning("compaction observer failed: %s: %s", type(exc).__name__, exc)
+
+
 #: Provider errors that will never succeed on a retry.
 _DETERMINISTIC_ERRORS = (ContextWindowExceededError, BadRequestError, AuthenticationError)
 _RETRY_BACKOFF_CAP = 8.0
@@ -371,6 +386,7 @@ class LLMClient:
         self._logger = logger or logging.getLogger(__name__)
         self.settings = config
         self._last_prompt_estimate = 0
+        self._compaction_client_cached: LLMClient | None = None
         self._defaults: dict[str, Any] = {
             "temperature": config.default_temperature,
             "max_tokens": config.default_max_tokens,
@@ -432,6 +448,7 @@ class LLMClient:
         final_turn: FinalTurn | None = None,
         journal: Callable[[Mapping[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
+        on_compaction_event: Callable[[Compaction], None] | None = None,
         context_notes: Sequence[str] = (),
         **overrides: Any,
     ) -> LLMResult:
@@ -488,7 +505,7 @@ class LLMClient:
         )
 
         if handlers is None:
-            result = self._invoke(prepared, payload)
+            result = self._invoke(prepared, payload, None)
             result.elapsed_ms = result.latency_ms
             result.cumulative_usage = token_totals(result.usage)
             return result
@@ -496,8 +513,8 @@ class LLMClient:
         if isinstance(tools, _Unset) or not tools:
             raise ValueError("handlers require tools; declare the tool schemas first")
 
-        prepared, pre_compactions = self._compact_if_needed(
-            prepared, list(tools), context_notes, on_compaction
+        prepared, pre_compactions, initial_compaction = self._compact_if_needed(
+            prepared, list(tools), context_notes, on_compaction, on_compaction_event
         )
         result = self._run_tool_loop(
             prepared,
@@ -517,6 +534,8 @@ class LLMClient:
             journal=journal,
             on_compaction=on_compaction,
             context_notes=context_notes,
+            initial_compaction=initial_compaction,
+            on_compaction_event=on_compaction_event,
         )
         result.compactions += pre_compactions
         return result
@@ -560,6 +579,8 @@ class LLMClient:
         journal: Callable[[Mapping[str, Any]], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
         context_notes: Sequence[str] = (),
+        initial_compaction: Compaction | None = None,
+        on_compaction_event: Callable[[Compaction], None] | None = None,
     ) -> LLMResult:
         """Resolve the guard limits and hand control to :mod:`client.tool_loop`."""
         self._validate_tools(tools, handlers)
@@ -596,9 +617,16 @@ class LLMClient:
             context_limit=self._context_budget(),
             context_ratio=self.settings.llm_context_compact_ratio,
             elide_ratio=self.settings.llm_context_elide_ratio,
-            compact=lambda history: self._compact(
-                history, notes=context_notes, tools=tools, on_checkpoint=on_compaction
+            compact=lambda history, measured: self._compact(
+                history,
+                notes=context_notes,
+                tools=tools,
+                on_checkpoint=on_compaction,
+                on_event=on_compaction_event,
+                measured=measured,
             ),
+            initial_compaction=initial_compaction,
+            on_compaction_event=on_compaction_event,
         )
 
     def _prepare_messages(
@@ -644,12 +672,23 @@ class LLMClient:
     def _image_parts(self, images: Sequence[str | Path]) -> list[dict[str, Any]]:
         return [image_part(source, **self._image_options) for source in images]
 
-    def _invoke(self, messages: Sequence[Mapping[str, Any]], payload: dict[str, Any]) -> LLMResult:
+    def _invoke(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        payload: dict[str, Any],
+        measured_tokens: int | None = None,
+    ) -> LLMResult:
+        """Send one request; ``measured_tokens`` is the caller's real prompt size.
+
+        The tool loop knows the provider's exact count for the conversation it is
+        growing, so it passes it for logging and for the INFO gate. The preflight
+        below stays on the chars/4 estimate: it is a safety rail, not a measurement.
+        """
         kwargs = self._build_kwargs(messages, dict(payload))
         started = time.perf_counter()
 
         composition = estimate_request(kwargs["messages"], kwargs.get("tools"))
-        self._log_composition(composition)
+        self._log_composition(composition, measured_tokens)
         budget = self._context_budget()
         if hard_limit_exceeded(composition, budget):
             raise LLMContextLengthError(
@@ -692,15 +731,33 @@ class LLMClient:
         reserve = min(max(0, self.settings.llm_context_reserve_tokens), window // 2)
         return max(1, window - reserve)
 
-    def _log_composition(self, composition: Composition) -> None:
-        """One line per request: INFO when it matters, DEBUG otherwise."""
+    def _compaction_client(self) -> "LLMClient":
+        """A dedicated client for the consolidation call, carrying its own overrides.
+
+        Falls back to the base configuration when no compaction override is set. The
+        client is built once per run and never compacts (a single turn has no handlers).
+        """
+        if self._compaction_client_cached is None:
+            self._compaction_client_cached = LLMClient(
+                compaction_settings(self.settings), logger=self._logger
+            )
+        return self._compaction_client_cached
+
+    def _log_composition(self, composition: Composition, measured: int | None = None) -> None:
+        """One line per request: INFO when it matters, DEBUG otherwise.
+
+        ``measured`` is the provider's count for the prompt about to be sent; it
+        drives both the line and the INFO gate so the reported size is the real
+        one rather than the chars/4 guess, which under-counts code and JSON.
+        """
         budget = self._context_budget()
-        growing = composition.total >= self._last_prompt_estimate * 1.2
-        if composition.total * 2 >= budget or growing:
-            self._logger.info("context %s", composition.format(budget))
+        tokens = measured or composition.total
+        growing = tokens >= self._last_prompt_estimate * 1.2
+        if tokens * 2 >= budget or growing:
+            self._logger.info("context %s", composition.format(budget, measured))
         else:
-            self._logger.debug("context %s", composition.format(budget))
-        self._last_prompt_estimate = composition.total
+            self._logger.debug("context %s", composition.format(budget, measured))
+        self._last_prompt_estimate = tokens
 
     def _compact_if_needed(
         self,
@@ -708,16 +765,19 @@ class LLMClient:
         tools: Sequence[Mapping[str, Any]],
         notes: Sequence[str],
         on_checkpoint: Callable[[str], None] | None = None,
-    ) -> tuple[list[dict[str, Any]], int]:
+        on_event: Callable[[Compaction], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], int, Compaction | None]:
         """Compact before the first request when it is already over the ratio."""
         composition = estimate_request(messages, tools)
         budget = self._context_budget()
         if not should_compact(composition, budget, self.settings.llm_context_compact_ratio):
-            return messages, 0
-        compacted = self._compact(messages, notes=notes, tools=tools, on_checkpoint=on_checkpoint)
+            return messages, 0, None
+        compacted, compaction = self._compact(
+            messages, notes=notes, tools=tools, on_checkpoint=on_checkpoint, on_event=on_event
+        )
         if compacted is messages:
-            return messages, 0
-        return compacted, 1
+            return messages, 0, None
+        return compacted, 1, compaction
 
     def _compact(
         self,
@@ -726,18 +786,41 @@ class LLMClient:
         notes: Sequence[str] = (),
         tools: Sequence[Mapping[str, Any]] = (),
         on_checkpoint: Callable[[str], None] | None = None,
-    ) -> list[dict[str, Any]]:
+        on_event: Callable[[Compaction], None] | None = None,
+        measured: int | None = None,
+    ) -> tuple[list[dict[str, Any]], Compaction]:
         """Consolidate the conversation into a checkpoint, then drop the middle.
 
-        Returns the same list object when compaction would not shrink the prompt
-        (for example when the tool schemas dominate), so callers can detect it.
+        Fires ``on_event`` with a start snapshot before the consolidation call and a
+        finish snapshot (carrying ``elapsed_ms``) after the rebuild, so a console
+        observer can show the pause while it happens. Returns the rebuilt list and the
+        finish snapshot; the list is the same object when compaction would not shrink
+        the prompt (for example when the tool schemas dominate), so callers can detect it.
         """
-        before = estimate_request(messages, tools).total
+        started = time.perf_counter()
+        before_est = estimate_request(messages, tools).total
+        before = before_est if measured is None else measured
+        source = "estimate" if measured is None else "provider"
         budget = self._context_budget()
+        ratio = self.settings.llm_context_compact_ratio
+        _notify_compaction(
+            self._logger,
+            on_event,
+            Compaction(
+                before=before,
+                after=None,
+                source=source,
+                limit=budget,
+                ratio=ratio,
+                phase="start",
+                messages_before=len(messages),
+            ),
+        )
+
         checkpoint = None
         # A consolidation costs a round trip and cannot remove tool schemas, so it
         # is pointless once the prompt is already over the hard limit.
-        if self.settings.llm_context_summary and before <= budget:
+        if self.settings.llm_context_summary and before_est <= budget:
             try:
                 checkpoint = self._consolidate(messages) or self._summarize(messages)
             except Exception as exc:  # noqa: BLE001 - consolidation must never break a run
@@ -754,13 +837,11 @@ class LLMClient:
             notes=notes,
         )
         after = estimate_request(compacted, tools).total
-        if after >= before:
-            self._logger.debug("context compaction skipped: estimated %d -> %d", before, after)
-            return messages
+        shrank = after < before_est
 
         # Persist the checkpoint before the caller swaps in the compacted context,
         # so nothing important is lost if the swap is interrupted.
-        if checkpoint and on_checkpoint is not None:
+        if shrank and checkpoint and on_checkpoint is not None:
             try:
                 on_checkpoint(checkpoint)
             except Exception as exc:  # noqa: BLE001 - a failed write must not kill the run
@@ -768,19 +849,49 @@ class LLMClient:
                     "checkpoint persistence failed: %s: %s", type(exc).__name__, exc
                 )
 
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        finish = Compaction(
+            # A non-shrinking attempt reports the estimator's own before/after so the
+            # console never compares a provider count with an estimate and looks like
+            # it shrank when it did not.
+            before=before if shrank else before_est,
+            after=after,
+            source=source if shrank else "estimate",
+            limit=budget,
+            ratio=ratio,
+            phase="finish",
+            elapsed_ms=elapsed_ms,
+            messages_before=len(messages),
+            messages_after=len(compacted),
+            checkpoint=bool(checkpoint),
+            applied=shrank,
+        )
+        _notify_compaction(self._logger, on_event, finish)
+
+        if not shrank:
+            self._logger.debug(
+                "context compaction skipped: estimated %d -> %d elapsed_ms=%.0f",
+                before_est,
+                after,
+                elapsed_ms,
+            )
+            return messages, finish
+
         self._logger.info(
-            "context compacted messages=%d->%d est=%d->%d checkpoint=%s",
+            "context compacted messages=%d->%d est=%d->%d checkpoint=%s elapsed_ms=%.0f",
             len(messages),
             len(compacted),
-            before,
+            before_est,
             after,
             "yes" if checkpoint else "no",
+            elapsed_ms,
         )
-        return compacted
+        return compacted, finish
 
     def _consolidate(self, messages: Sequence[Mapping[str, Any]]) -> str:
         """Ask the model for a checkpoint that lets the run continue after compaction."""
-        budget = self._context_budget()
+        client = self._compaction_client()
+        budget = client._context_budget()
         transcript = self._summary_input(messages, max_chars=max(2_000, (budget // 2) * 4))
         system = (
             "You are preparing an agent to continue its task with less conversation context. "
@@ -790,24 +901,20 @@ class LLMClient:
             "Reference files and evidence ids verbatim so they can be re-read, and keep the numbers "
             "the next step needs. Do not invent facts. Plain text with short headings."
         )
-        kwargs = self._build_kwargs(
+        self._logger.info("context consolidation start chars=%d", len(transcript))
+        result = client.complete(
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": transcript},
             ],
-            {},
+            max_tokens=max(128, self.settings.llm_context_summary_max_words * 2),
         )
-        kwargs.pop("num_retries", None)
-        kwargs["max_tokens"] = max(128, self.settings.llm_context_summary_max_words * 2)
-        model = self.settings.llm_context_summary_model.strip()
-        if model:
-            kwargs["model"] = model
-
-        self._logger.info("context consolidation start chars=%d", len(transcript))
-        response = _completion(**kwargs)
-        text = (_to_result(response, 0.0, self._logger).text or "").strip()
-        text = self._parse_checkpoint(text)
-        self._logger.info("context consolidation done chars=%d", len(text))
+        text = self._parse_checkpoint((result.text or "").strip())
+        self._logger.info(
+            "context consolidation done chars=%d elapsed_ms=%.0f",
+            len(text),
+            result.latency_ms,
+        )
         return text
 
     def _parse_checkpoint(self, text: str) -> str:
@@ -825,7 +932,8 @@ class LLMClient:
 
     def _summarize(self, messages: Sequence[Mapping[str, Any]]) -> str:
         """Ask the model for a short recap of the turns about to be elided."""
-        budget = self._context_budget()
+        client = self._compaction_client()
+        budget = client._context_budget()
         transcript = self._summary_input(messages, max_chars=max(2_000, (budget // 2) * 4))
         system = (
             "Summarise the work so far in at most "
@@ -833,23 +941,18 @@ class LLMClient:
             "the files created or changed, the commands run, the errors hit and what is still "
             "pending. Do not invent facts. Plain text, no headings."
         )
-        kwargs = self._build_kwargs(
+        self._logger.info("context summary start chars=%d", len(transcript))
+        result = client.complete(
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": transcript},
             ],
-            {},
+            max_tokens=max(128, self.settings.llm_context_summary_max_words * 2),
         )
-        kwargs.pop("num_retries", None)
-        kwargs["max_tokens"] = max(128, self.settings.llm_context_summary_max_words * 2)
-        model = self.settings.llm_context_summary_model.strip()
-        if model:
-            kwargs["model"] = model
-
-        self._logger.info("context summary start chars=%d", len(transcript))
-        response = _completion(**kwargs)
-        text = (_to_result(response, 0.0, self._logger).text or "").strip()
-        self._logger.info("context summary done chars=%d", len(text))
+        text = (result.text or "").strip()
+        self._logger.info(
+            "context summary done chars=%d elapsed_ms=%.0f", len(text), result.latency_ms
+        )
         return text
 
     @staticmethod

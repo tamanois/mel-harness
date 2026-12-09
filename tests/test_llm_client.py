@@ -12,8 +12,9 @@ from typing import Any
 from unittest import mock
 
 from client import llm_client as llm_client_module
+from client.context import estimate_request
 from client.llm_client import LLMClient
-from client.tool_loop import FinalTurn
+from client.tool_loop import Compaction, FinalTurn, LoopProgress
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
@@ -97,12 +98,12 @@ class _Response:
         self.model_extra = model_extra or {}
 
 
-def _response(content: str) -> _Response:
-    return _Response(_Message(content))
+def _response(content: str, usage: dict[str, Any] | None = None) -> _Response:
+    return _Response(_Message(content), usage=usage)
 
 
-def _tool_response(*calls: _ToolCall) -> _Response:
-    return _Response(_Message(None, list(calls)), finish_reason="tool_calls")
+def _tool_response(*calls: _ToolCall, usage: dict[str, Any] | None = None) -> _Response:
+    return _Response(_Message(None, list(calls)), finish_reason="tool_calls", usage=usage)
 
 
 class _StreamDelta:
@@ -1165,6 +1166,48 @@ class CompactionWiringTests(unittest.TestCase):
         )
         self.assertIn("Plan: plans/p.md", notice)
 
+    def test_a_pre_loop_compaction_reaches_the_first_progress(self) -> None:
+        client = self._client(llm_context_summary=False)
+        seen: list[LoopProgress] = []
+
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("done")):
+            result = client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                on_loop=seen.append,
+            )
+
+        self.assertEqual(result.compactions, 1)
+        self.assertTrue(seen)
+        info = seen[0].compaction
+        self.assertIsNotNone(info)
+        self.assertEqual(info.source, "estimate")
+        self.assertEqual(info.limit, 2_000)
+        self.assertGreater(info.before, info.after)
+
+    def test_compaction_fires_start_and_finish_events_with_a_duration(self) -> None:
+        client = self._client(llm_context_summary=False)
+        events: list[Compaction] = []
+
+        with mock.patch.object(llm_client_module, "completion", return_value=_response("done")):
+            client.complete(
+                self._messages(),
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                on_compaction_event=events.append,
+            )
+
+        self.assertEqual([event.phase for event in events], ["start", "finish"])
+        start, finish = events
+        self.assertIsNone(start.after)
+        self.assertGreater(start.messages_before, 0)
+        self.assertIsNotNone(finish.after)
+        self.assertIsNotNone(finish.elapsed_ms)
+        self.assertGreaterEqual(finish.elapsed_ms, 0.0)
+        self.assertFalse(finish.checkpoint)
+        self.assertTrue(finish.applied)
+
     def test_the_summary_is_added_to_the_notice(self) -> None:
         client = self._client(
             llm_context_summary=True,
@@ -1269,9 +1312,16 @@ class ElisionGatingTests(unittest.TestCase):
         return _client(**values)
 
     def _messages(self, client: LLMClient) -> list[dict[str, Any]]:
+        # The provider's count is realistic for JSON: far above the chars/4 guess.
         responses = [
-            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
-            _tool_response(_ToolCall("b", "get_weather", {"city": "B"})),
+            _tool_response(
+                _ToolCall("a", "get_weather", {"city": "A"}),
+                usage={"prompt_tokens": 3_000, "completion_tokens": 5, "total_tokens": 3_005},
+            ),
+            _tool_response(
+                _ToolCall("b", "get_weather", {"city": "B"}),
+                usage={"prompt_tokens": 9_000, "completion_tokens": 5, "total_tokens": 9_005},
+            ),
             _response("done"),
         ]
         with mock.patch.object(llm_client_module, "completion", side_effect=responses) as call:
@@ -1530,6 +1580,96 @@ class LoopHookTests(unittest.TestCase):
         self.assertNotIn("tools", final)
         self.assertNotIn("tool_choice", final)
         self.assertEqual(final["response_format"], {"type": "json_object"})
+
+
+class MeasuredPromptTests(unittest.TestCase):
+    """The provider's own prompt count drives compaction, not the chars/4 guess."""
+
+    #: Dense JSON: ~2_400 tokens by the estimator, ~10x that in reality.
+    _BIG = '{"a":1},' * 1_200
+
+    def _client(self, **overrides: Any) -> LLMClient:
+        values: dict[str, Any] = {
+            "llm_context_tokens": 20_000,
+            "llm_context_reserve_tokens": 0,
+            "llm_context_compact_ratio": 0.5,  # trigger at 10_000
+            "llm_context_keep_last": 1,
+            "llm_context_summary": False,
+            "llm_tool_result_max_chars": 0,
+            # 0 disables elision, so the anchor survives the pre-compaction pass.
+            "llm_tool_result_keep_bytes": 0,
+        }
+        values.update(overrides)
+        return _client(**values)
+
+    def _usage(self, prompt_tokens: int) -> dict[str, Any]:
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": 5,
+            "total_tokens": prompt_tokens + 5,
+        }
+
+    def _run(self, client: LLMClient, first: int, second: int, *, on_loop=None) -> tuple[Any, mock.MagicMock]:
+        responses = [
+            _tool_response(
+                _ToolCall("a", "read_file", {"path": "a"}), usage=self._usage(first)
+            ),
+            _tool_response(
+                _ToolCall("b", "read_file", {"path": "b"}), usage=self._usage(second)
+            ),
+            _response("done"),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses) as call:
+            result = client.complete(
+                [{"role": "user", "content": "go"}],
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: self._BIG},
+                on_loop=on_loop,
+            )
+        return result, call
+
+    def test_the_provider_count_triggers_compaction_the_estimate_misses(self) -> None:
+        result, call = self._run(self._client(), first=9_000, second=12_000)
+
+        before_decision = call.call_args_list[1].kwargs["messages"]
+        # The estimate alone would never fire: it is well under the 10_000 trigger.
+        self.assertLess(estimate_request(before_decision, [READ_TOOL]).total, 10_000)
+        self.assertEqual(result.compactions, 1)
+        sent = call.call_args_list[-1].kwargs["messages"]
+        self.assertTrue(
+            any("context compacted" in str(message.get("content")) for message in sent)
+        )
+
+    def test_without_a_provider_count_the_estimate_still_decides(self) -> None:
+        result, _ = self._run(self._client(), first=10, second=10)
+
+        # 10 real tokens plus a ~2_400 estimate: still under the trigger.
+        self.assertEqual(result.compactions, 0)
+
+    def test_the_context_line_reports_the_provider_count(self) -> None:
+        client = self._client(llm_context_tokens=200_000, llm_context_compact_ratio=0.9)
+
+        with self.assertLogs("client.llm_client", level="INFO") as captured:
+            self._run(client, first=12_000, second=20_000)
+
+        lines = [line for line in captured.output if "context prompt=" in line]
+        self.assertTrue(lines, captured.output)
+        reported = int(lines[-1].split("context prompt=")[1].split()[0])
+        self.assertGreaterEqual(reported, 12_000)
+
+    def test_a_mid_loop_compaction_reaches_the_progress_observer(self) -> None:
+        seen: list[LoopProgress] = []
+        result, _ = self._run(self._client(), first=9_000, second=12_000, on_loop=seen.append)
+
+        events = [progress.compaction for progress in seen if progress.compaction is not None]
+        self.assertEqual(len(events), result.compactions)
+        self.assertEqual(len(events), 1)
+        info = events[0]
+        self.assertEqual(info.source, "provider")
+        self.assertGreater(info.before, 10_000)
+        self.assertLess(info.after, info.before)
+        self.assertEqual(info.limit, 20_000)
+        self.assertAlmostEqual(info.ratio, 0.5)
 
 
 if __name__ == "__main__":

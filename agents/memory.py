@@ -25,7 +25,7 @@ LOGGER = logging.getLogger(__name__)
 KIND_PREFIX = {"finding": "F", "decision": "D", "open_question": "Q"}
 RECORDS_FILE = "records.jsonl"
 VIEW_FILE = "working_memory.md"
-MAX_CONTENT_CHARS = 8_000
+MAX_CONTENT_CHARS = 30_000
 
 
 class MemoryStore:
@@ -222,7 +222,20 @@ def _normalize_content(value: str) -> str:
     if not content:
         raise ValueError("content must not be empty")
     if len(content) > MAX_CONTENT_CHARS:
-        raise ValueError(f"content is too long ({len(content)} chars; limit {MAX_CONTENT_CHARS})")
+        # TODO(memory): keep the whole finding instead of dropping its middle.
+        # Options: (1) split an oversized finding into several linked records;
+        # (2) persist the full text under .task/evidence/ and keep a pointer plus
+        # an excerpt here; (3) per-kind limits; (4) make the cap a Settings field.
+        # For now keep head and tail so neither the premise nor the conclusion is lost.
+        original = len(content)
+        marker = " … "
+        room = max(0, MAX_CONTENT_CHARS - len(marker))
+        head = room // 2
+        tail = room - head
+        content = f"{content[:head]}{marker}{content[-tail:]}"
+        LOGGER.warning(
+            "memory content truncated from %d to %d chars", original, len(content)
+        )
     return content
 
 

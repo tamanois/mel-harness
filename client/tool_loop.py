@@ -20,21 +20,27 @@ from core.errors import LLMContextLengthError, LLMToolLoopError
 from core.metrics import token_totals
 from core.text import canonical_json, shorten
 from client.context import (
+    PromptUsage,
     cap_tool_result,
     elide_old_tool_results,
     estimate_request,
-    should_compact,
+    should_compact_tokens,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from client.llm_client import LLMResult
 
-Invoke = Callable[[Sequence[Mapping[str, Any]], dict[str, Any]], "LLMResult"]
+#: ``(messages, payload, prompt_tokens)``; ``prompt_tokens`` is the measured
+#: prompt size when known, else ``None``. It is logging only, never a payload key.
+Invoke = Callable[[Sequence[Mapping[str, Any]], dict[str, Any], int | None], "LLMResult"]
 RunHandler = Callable[[Mapping[str, Callable[..., Any]], str, str], tuple[str, bool]]
 ProgressCallback = Callable[["LoopProgress"], None]
 #: Called with an assistant turn's text and tool names before those tools run.
 MessageCallback = Callable[[str, Sequence[str]], None]
-Compactor = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+Compactor = Callable[
+    [list[dict[str, Any]], int | None],
+    tuple[list[dict[str, Any]], "Compaction"],
+]
 #: Client-side stop condition: true when one assistant turn already carries the answer.
 TurnValidator = Callable[[str], bool]
 
@@ -75,6 +81,33 @@ class ToolLoopLimits:
     max_seconds: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Compaction:
+    """One context compaction: why it ran, how far it shrank, and how long it took.
+
+    ``before`` is the measured prompt size when ``source`` is ``"provider"``
+    (the real count from the last response), otherwise the chars/4 estimate.
+    ``after`` is the estimate after the rebuild, or ``None`` on the ``"start"``
+    event. ``limit`` and ``ratio`` are the budget and trigger that caused it.
+    The start/finish pair rides the ``on_compaction_event`` observer so a console
+    can show the pause while it happens; the finished snapshot also rides
+    :class:`LoopProgress`.
+    """
+
+    before: int
+    after: int | None
+    source: str
+    limit: int
+    ratio: float
+    phase: str = "finish"
+    elapsed_ms: float | None = None
+    messages_before: int = 0
+    messages_after: int | None = None
+    checkpoint: bool | None = None
+    # False when the rebuild did not make the context smaller (the attempt still ran).
+    applied: bool = True
+
+
 @dataclass(slots=True)
 class LoopProgress:
     """Snapshot of one completed agent loop: one assistant turn plus its tools."""
@@ -87,6 +120,8 @@ class LoopProgress:
     cumulative_usage: dict[str, int]
     tool_names: list[str]
     text: str | None
+    # Set when a compaction ran before this turn (pre-loop or mid-loop); else None.
+    compaction: Compaction | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +163,8 @@ def run_tool_loop(
     context_ratio: float = 0.75,
     elide_ratio: float = 0.6,
     compact: Compactor | None = None,
+    initial_compaction: Compaction | None = None,
+    on_compaction_event: Callable[[Compaction], None] | None = None,
 ) -> "LLMResult":
     """Drive the model until it answers without requesting tools.
 
@@ -200,6 +237,9 @@ def run_tool_loop(
     stagnation_warned = False
     deadline_warned = False
     compactions = 0
+    iteration_compaction: Compaction | None = None
+    # The provider's real prompt count, anchored to the messages it measured.
+    measured = PromptUsage()
     descriptions: dict[str, str] = {}
     elided_ids: set[str] = set()
     result_cache: dict[str, tuple[str, str]] = {}
@@ -223,6 +263,7 @@ def run_tool_loop(
             cumulative_usage=dict(cumulative_usage),
             tool_names=list(tool_names),
             text=text,
+            compaction=iteration_compaction,
         )
         try:
             on_loop(progress)
@@ -233,6 +274,7 @@ def run_tool_loop(
 
     while True:
         iteration_started = time.perf_counter()
+        iteration_compaction = initial_compaction if iterations == 0 else None
         top_notices: list[str] = []
         if deadline is not None and time.monotonic() >= deadline and not deadline_warned:
             top_notices.append(
@@ -274,24 +316,47 @@ def run_tool_loop(
         # Keep the context bounded before asking again. Elide only once the prompt
         # is near the budget: below it the conversation stays append-only so the
         # provider prefix cache survives, and a small tool result never evicts a
-        # large page it is not competing with.
-        if context_limit:
-            composition = estimate_request(conversation, [] if withheld else tools)
-            if composition.total >= int(context_limit * elide_ratio):
-                conversation, elided_ids = elide_old_tool_results(
-                    conversation,
-                    keep_last=tool_result_keep_last,
-                    keep_bytes=tool_result_keep_bytes,
-                    descriptions=descriptions,
-                    already_elided=elided_ids,
+        # large page it is not competing with. Both decisions use the provider's
+        # real prompt count when there is one, because chars/4 under-counts code.
+        active_tools = None if withheld else tools
+        prompt_tokens = measured.total(conversation, active_tools)
+        if context_limit and prompt_tokens >= int(context_limit * elide_ratio):
+            known = len(elided_ids)
+            conversation, elided_ids = elide_old_tool_results(
+                conversation,
+                keep_last=tool_result_keep_last,
+                keep_bytes=tool_result_keep_bytes,
+                descriptions=descriptions,
+                already_elided=elided_ids,
+            )
+            if len(elided_ids) > known:
+                # Elision rewrote what the anchor counted.
+                measured.invalidate()
+                prompt_tokens = measured.total(conversation, active_tools)
+        if (
+            compact is not None
+            and context_limit
+            and should_compact_tokens(prompt_tokens, context_limit, context_ratio)
+        ):
+            measured_before = prompt_tokens if measured.active else None
+            compacted, compaction = compact(conversation, measured_before)
+            if compacted is not conversation:
+                logger.info(
+                    "context compaction triggered prompt=%d source=%s estimated~%d limit=%d "
+                    "ratio=%.2f elapsed_ms=%.0f",
+                    compaction.before,
+                    compaction.source,
+                    estimate_request(conversation, active_tools).total,
+                    context_limit,
+                    context_ratio,
+                    compaction.elapsed_ms or 0.0,
                 )
-        if compact is not None and context_limit:
-            composition = estimate_request(conversation, [] if withheld else tools)
-            if should_compact(composition, context_limit, context_ratio):
-                compacted = compact(conversation)
-                if compacted is not conversation:
-                    conversation = compacted
-                    compactions += 1
+                conversation = compacted
+                compactions += 1
+                # The compacted list is not the prefix the provider counted.
+                measured.invalidate()
+                prompt_tokens = measured.total(conversation, active_tools)
+                iteration_compaction = compaction
 
         iterations += 1
         if forced:
@@ -315,23 +380,34 @@ def run_tool_loop(
             )
             turn_payload.update(dict(final_turn.payload))
         try:
-            result = invoke(conversation, turn_payload)
+            result = invoke(conversation, turn_payload, prompt_tokens)
         except LLMContextLengthError as exc:
             # The estimator under-counted: compact once and give the turn one retry.
-            compacted = None if compact is None else compact(conversation)
-            if compacted is None or compacted is conversation:
+            if compact is None:
+                raise _context_error(
+                    exc, iterations, tool_calls_made, loop_started, cumulative_usage
+                ) from exc
+            measured_before = prompt_tokens if measured.active else None
+            compacted, compaction = compact(conversation, measured_before)
+            if compacted is conversation:
                 raise _context_error(
                     exc, iterations, tool_calls_made, loop_started, cumulative_usage
                 ) from exc
             logger.warning("context overflow from the provider; compacting and retrying once")
             conversation = compacted
             compactions += 1
+            measured.invalidate()
+            prompt_tokens = measured.total(conversation, active_tools)
+            iteration_compaction = compaction
             try:
-                result = invoke(conversation, turn_payload)
+                result = invoke(conversation, turn_payload, prompt_tokens)
             except LLMContextLengthError as retry_exc:
                 raise _context_error(
                     retry_exc, iterations, tool_calls_made, loop_started, cumulative_usage
                 ) from retry_exc
+        # Anchor the real prompt count to the messages just sent, before the
+        # assistant message and tool results are appended.
+        measured.update(result.usage, len(conversation))
         _accumulate(cumulative_usage, result.usage)
 
         if (

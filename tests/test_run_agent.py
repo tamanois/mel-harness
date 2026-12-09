@@ -17,7 +17,7 @@ from agents.memory import MemoryStore
 from agents.tasks import TaskLayout
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
-from client.tool_loop import LoopProgress
+from client.tool_loop import Compaction, LoopProgress
 from core.config import Settings
 from tools import web as web_tools
 from tools.execution import EXEC_TOOL, JOB_TOOL
@@ -680,7 +680,9 @@ class CommandReviewerWiringTests(unittest.TestCase):
 
         self.assertEqual(verdict, {"risk": "SAFE"})
         build.assert_called_once_with(settings, file_tools)
-        review.assert_called_once_with(sentinel, mock.ANY, "goal", request)
+        review.assert_called_once_with(
+            sentinel, mock.ANY, "goal", request, on_compaction_event=run_agent._print_compaction_event
+        )
 
     def test_the_exec_tool_is_wired_with_that_reviewer(self) -> None:
         settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="review")
@@ -867,6 +869,78 @@ class LoopPrinterTests(unittest.TestCase):
 
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[1], "   (no message — the model only called a tool)")
+
+    def test_a_compaction_start_event_is_printed(self) -> None:
+        event = Compaction(
+            before=95_068,
+            after=None,
+            source="provider",
+            limit=136_000,
+            ratio=0.70,
+            phase="start",
+            messages_before=48,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_compaction_event(event)
+
+        text = out.getvalue()
+        self.assertIn("context compaction started", text)
+        self.assertIn("95068", text)
+        self.assertIn("messages=48", text)
+
+    def test_a_compaction_finish_event_reports_the_duration(self) -> None:
+        event = Compaction(
+            before=95_068,
+            after=14_892,
+            source="provider",
+            limit=136_000,
+            ratio=0.70,
+            elapsed_ms=612_400.0,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_compaction_event(event)
+
+        text = out.getvalue()
+        self.assertIn("context compacted in 10m12.4s", text)
+        self.assertIn("95068", text)
+        self.assertIn("~14892", text)
+
+    def test_a_no_shrink_compaction_says_so(self) -> None:
+        event = Compaction(
+            before=5_076,
+            after=5_076,
+            source="estimate",
+            limit=8_000,
+            ratio=0.50,
+            elapsed_ms=900.0,
+            applied=False,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_compaction_event(event)
+
+        text = out.getvalue()
+        self.assertIn("did not shrink", text)
+        self.assertNotIn("context compacted", text)
+
+    def test_the_loop_header_no_longer_repeats_the_compaction(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_loop(
+                self._progress(
+                    compaction=Compaction(
+                        before=95_068,
+                        after=14_892,
+                        source="provider",
+                        limit=136_000,
+                        ratio=0.70,
+                    )
+                )
+            )
+
+        self.assertNotIn("context compacted", out.getvalue())
 
     def test_the_observer_prints_the_message_indented(self) -> None:
         narration = run_agent._Narration()

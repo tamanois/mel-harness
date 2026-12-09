@@ -91,6 +91,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
 | `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
+| `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
@@ -292,9 +293,17 @@ The library must stay silent when embedded — never call `configure_logging` fr
   turn, every loop for a tool run) and `LLMResult.cumulative_usage` sums `prompt/completion/total`
   tokens across loops. `LLMToolLoopError` carries the same two values so an abort still reports them.
 - **Progress callback**: `on_loop` receives one `LoopProgress` per assistant turn (iteration, limit,
-  per-loop and total elapsed, per-loop and cumulative usage, tool names, assistant text), including
+  per-loop and total elapsed, per-loop and cumulative usage, tool names, assistant text) and the
+  `Compaction` that preceded it (pre-loop or mid-loop, else `None`), including
   the final turn and the turn that trips a guard. It is a client-side observer: it must never enter
   the litellm payload, and a raising observer is logged at `WARNING` and ignored.
+- **Compaction observer**: `on_compaction_event(Compaction)` fires a `phase="start"` snapshot before
+  the consolidation call and `phase="finish"` after the rebuild (with `elapsed_ms`, `after`,
+  `messages_after`, `checkpoint`). A raising observer is logged at `WARNING` and ignored. It is wired
+  wherever `ChatSession` is built — executor, planner, investigator, browser, command reviewer and
+  task reviewer — and by both demo runners and the smoke agent, all through
+  `cli/console.py::print_compaction_event`, so every compaction-capable entry point prints the start
+  and finish while it runs.
 - **Message callback**: `on_message(text, tool_names)` fires once per tool-calling turn, after the
   assistant message is appended and **before** any handler runs, with an empty text when the model
   said nothing (so a caller never reuses an older message). It exists because a command review or
@@ -397,10 +406,11 @@ review turn rather than the task's completeness. Passing `--review-only` forces
 `resolve_task(resume=True)`, so a typo can never create an empty task.
 
 **Context handling** — `client/context.py` owns estimation (chars/4), the `Composition` breakdown,
-`cap_tool_result`, `elide_old_tool_results` and `compact_history`; it never imports litellm and never
-raises from estimation. `LLMClient._invoke` logs one `context …` line (INFO at ≥50% of the budget or
-≥20% growth, DEBUG otherwise) and raises `LLMContextLengthError` before sending when the estimate
-exceeds `llm_context_tokens` minus the reserve (the reserve is clamped to half the window). Only
+`PromptUsage`, `cap_tool_result`, `elide_old_tool_results` and `compact_history`; it never imports
+litellm and never raises from estimation. `LLMClient._invoke` logs one `context …` line (INFO at
+≥50% of the budget or ≥20% growth, DEBUG otherwise) and raises `LLMContextLengthError` before
+sending when the estimate exceeds `llm_context_tokens` minus the reserve (the reserve is clamped to
+half the window). Only
 transient provider errors are retried; context, bad-request and auth errors fail on the first
 attempt. Tool results are capped at insertion (`llm_tool_result_max_chars`); below
 `llm_context_elide_ratio` of the budget the context is append-only, and under pressure old results
@@ -417,6 +427,28 @@ checkpoint is free text and falls back to the prose summary, capped at
 into that notice and, like `on_loop`, never enters the provider payload. Compaction that would not
 shrink the estimate is skipped. `LLMResult.compactions` / `RunResult.compactions` report the count.
 
+**Measured prompt size** — the elision and compaction decisions use the provider's own count, not
+the chars/4 guess: `usage.prompt_tokens` describes the request that just finished, so the tool loop
+keeps a `PromptUsage` anchor on the conversation it is growing and adds the estimate of only the
+messages appended since (`real + ~delta`). That is why a compaction fires at the configured
+percentage of a real 140k-token JSON transcript that the estimator placed at 63k. The anchor is
+invalidated whenever the prefix it counted is rewritten (compaction, elision) and falls back to the
+plain estimate when there is no count, when `prompt_tokens` is missing or non-positive, or when the
+list is shorter than the anchor. The preflight does **not** use it — `hard_limit_exceeded` stays on
+the conservative estimate as a safety rail. Display follows the same rule: `Composition.format`
+prints `prompt=<n>` when the count is real and `prompt~<n>` when it is an estimate, the INFO gate
+uses the real number, and
+`context compaction triggered prompt=<n> source=provider|estimate estimated~<n>`
+records why a compaction ran and how far the guess was off, and the `context compacted` line carries
+`elapsed_ms=`. Because `LOG_LEVEL` may hide INFO, the event also rides `on_compaction_event`:
+`cli/run_agent.py::_print_compaction_event` prints `context compaction started: prompt <n> tokens
+(source=…, limit=…, ratio=…, messages=…)` before the consolidation call and `context compacted in
+<duration> <before> → ~<after> tokens (…)` after it, so a multi-minute prefill is visible while it
+runs; the finished snapshot still rides `LoopProgress.compaction`. The consolidation runs on a
+dedicated client built from `compaction_settings(settings)` (`llm_context_summary_*` model, api_base,
+api_key, context_tokens and thinking), so it can use a cheaper endpoint while blank values fall back
+to the base configuration.
+
 **Task identity** (`agents/tasks.py`) — the workspace belongs to the user and is shared by every run
 (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); each run resolves to
 `LLM_AGENT_DIR/tasks/<task-id>/`, split into a `storage/` (the `.task/` root: `plans/` and
@@ -432,7 +464,9 @@ shared workspace; task storage is reached via the router, not the binding.
 `tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns
 `{evidence_id, preview, chars, truncated}`; the sink is bound in `cli/run_agent.py` and never enters
 the tool schema. `MemoryStore` (`agents/memory.py`) is append-only (`records.jsonl`): `supersede`
-appends a pointer, never overwrites. `MemoryStore` and `Journal` live under the task `runtime/`,
+appends a pointer, never overwrites. An overlong record is **truncated** to `MAX_CONTENT_CHARS`
+(head + ` … ` + tail) with a `WARNING`, never rejected; a `TODO` records the better options (split
+records, persist the full text to evidence and keep a pointer, per-kind/per-setting limits). `MemoryStore` and `Journal` live under the task `runtime/`,
 outside the shared workspace and the router's reach. The loop mirrors every message it
 appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`. `investigate` runs a
 fresh read-only `ChatSession` with the subagent budgets (per assistant turn) and no `investigate`
@@ -525,9 +559,11 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   aggregates every `journal-*.jsonl` in a task, so a resumed run and a review-only audit see all
   runs, not just the last.
 - `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
-- The context estimate is chars/4 and deliberately under-counts code and JSON. Preflight is a
-  safety rail, not a measurement: the provider-error path compacts once and retries a single time
-  when the estimate was too optimistic.
+- The context estimate is chars/4 and deliberately under-counts code and JSON. It is the *preflight*
+  rail, not the compaction trigger: the trigger uses the provider's `usage.prompt_tokens` anchored to
+  the conversation (`PromptUsage`), so a code-heavy transcript compacts at the real percentage. The
+  preflight/provider-error path still compacts once and retries a single time when even that was too
+  optimistic.
 - `LOG_LEVEL` defaults to `INFO`; only the CLI entry points call the shared `configure_logging`,
   so importing the library does not change the host application's logging. Default file output is
   `logs/agent-<date>.log`; `logs/` and `*.log` are gitignored. A pre-rename `agent.log` at the repo

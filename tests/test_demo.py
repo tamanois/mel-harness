@@ -9,11 +9,13 @@ from contextlib import redirect_stdout
 from typing import Any
 from unittest import mock
 
+from cli.console import print_compaction_event
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core.config import Settings
 from demo.chat import run_chat
 from demo.prompts import PROMPT, SYSTEM_PROMPT
+from demo.tools import run_tools
 
 
 class _Message:
@@ -71,6 +73,26 @@ class ChatDemoTests(unittest.TestCase):
         messages = call.call_args.kwargs["messages"]
         self.assertEqual(messages[0], {"role": "system", "content": SYSTEM_PROMPT})
         self.assertEqual(messages[1], {"role": "user", "content": PROMPT})
+
+
+class CompactionPrinterWiringTests(unittest.TestCase):
+    def test_chat_forwards_the_compaction_printer(self) -> None:
+        client = _client()
+        with mock.patch.object(client, "complete", wraps=client.complete) as complete:
+            with mock.patch.object(llm_client_module, "completion", return_value=_Response()):
+                with redirect_stdout(io.StringIO()):
+                    run_chat(client)
+
+        self.assertIs(complete.call_args.kwargs["on_compaction_event"], print_compaction_event)
+
+    def test_tools_forwards_the_compaction_printer(self) -> None:
+        client = _client()
+        with mock.patch.object(client, "complete", wraps=client.complete) as complete:
+            with mock.patch.object(llm_client_module, "completion", return_value=_Response()):
+                with redirect_stdout(io.StringIO()):
+                    run_tools(client)
+
+        self.assertIs(complete.call_args.kwargs["on_compaction_event"], print_compaction_event)
 
 
 if __name__ == "__main__":

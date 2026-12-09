@@ -22,12 +22,14 @@ import json
 import logging
 import platform
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from agents.agent import Agent
 from agents.session import ChatSession, RunStatus
 from client.llm_client import LLMClient
+from client.tool_loop import Compaction
 from client.tool_loop import FinalTurn
 from core import run_log
 from core.config import Settings
@@ -181,7 +183,12 @@ def build_command_review_prompt(
 
 
 def review_command(
-    agent: Agent, client: LLMClient, goal: str, request: dict[str, Any]
+    agent: Agent,
+    client: LLMClient,
+    goal: str,
+    request: dict[str, Any],
+    *,
+    on_compaction_event: Callable[[Compaction], None] | None = None,
 ) -> dict[str, str] | None:
     """Run one fresh review and return ``{risk, justification}`` or ``None``.
 
@@ -199,7 +206,9 @@ def review_command(
     )
     started = time.perf_counter()
     try:
-        run = ChatSession(client, agent).send(
+        run = ChatSession(
+            client, agent, on_compaction_event=on_compaction_event
+        ).send(
             build_command_review_prompt(goal, request, read_files=agent.handlers is not None)
         )
     except Exception as exc:  # noqa: BLE001 - reviewer failure must not abort the run

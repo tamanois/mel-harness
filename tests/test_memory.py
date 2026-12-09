@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agents.memory import MemoryStore  # noqa: E402
+from agents.memory import MAX_CONTENT_CHARS, MemoryStore  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.memory import memory  # noqa: E402
 
@@ -80,6 +80,21 @@ class MemoryStoreTests(unittest.TestCase):
     def test_superseding_a_missing_record_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             self.store.supersede("F999", "x")
+
+    def test_overlong_content_is_truncated_not_rejected(self) -> None:
+        with self.assertLogs("agents.memory", level="WARNING") as logs:
+            entry = self.store.record("finding", "a" * (MAX_CONTENT_CHARS + 100))
+
+        self.assertEqual(len(entry["content"]), MAX_CONTENT_CHARS)
+        self.assertIn(" … ", entry["content"])
+        self.assertIn("truncated", "\n".join(logs.output))
+
+    def test_overlong_supersede_is_truncated_too(self) -> None:
+        original = self.store.record("finding", "short")
+
+        entry = self.store.supersede(original["id"], "b" * (MAX_CONTENT_CHARS + 50))
+
+        self.assertEqual(len(entry["content"]), MAX_CONTENT_CHARS)
 
 
 class MemoryToolTests(unittest.TestCase):

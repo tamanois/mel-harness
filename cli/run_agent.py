@@ -40,6 +40,7 @@ from agents.journal import Journal, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
+from cli.console import print_compaction_event as _print_compaction_event  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
 from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
@@ -155,7 +156,9 @@ def _command_reviewer(
     agent = command_reviewer_agent.build_command_reviewer(settings, file_tools)
 
     def run(request: dict[str, Any]) -> dict[str, Any] | None:
-        return command_reviewer_agent.review_command(agent, client, goal, request)
+        return command_reviewer_agent.review_command(
+            agent, client, goal, request, on_compaction_event=_print_compaction_event
+        )
 
     return run
 
@@ -334,7 +337,9 @@ def _investigator(
 
     def run(prompt: str) -> RunResult:
         # A fresh session per investigation keeps the parent context isolated.
-        return ChatSession(LLMClient(settings), agent).send(prompt)
+        return ChatSession(
+            LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+        ).send(prompt)
 
     return run
 
@@ -365,7 +370,9 @@ def _browser_runner(
 
     def run(prompt: str) -> RunResult:
         # A fresh session per exploration keeps the executor's context small.
-        return ChatSession(LLMClient(settings), agent).send(prompt)
+        return ChatSession(
+            LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+        ).send(prompt)
 
     return run
 
@@ -553,6 +560,7 @@ def build_session(
         on_message=_message_observer(show_loop, narration),
         journal=journal,
         on_compaction=on_compaction,
+        on_compaction_event=_print_compaction_event,
     )
 
 
@@ -570,6 +578,7 @@ def build_planner_session(
         planner.build_planner(settings, plan_target=plan_target, task_root=task_root),
         on_loop=_print_loop if show_loop else None,
         on_message=_message_observer(show_loop),
+        on_compaction_event=_print_compaction_event,
     )
 
 
@@ -1323,6 +1332,7 @@ def _task_review(
             agent,
             on_loop=_print_loop if show_loop else None,
             on_message=_message_observer(show_loop),
+            on_compaction_event=_print_compaction_event,
         )
         run = _review_turn(
             reviewer,

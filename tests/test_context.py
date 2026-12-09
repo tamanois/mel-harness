@@ -7,6 +7,7 @@ from typing import Any
 
 from client.context import (
     Composition,
+    PromptUsage,
     cap_tool_result,
     compact_history,
     elide_old_tool_results,
@@ -14,6 +15,7 @@ from client.context import (
     estimate_text,
     hard_limit_exceeded,
     should_compact,
+    should_compact_tokens,
 )
 
 
@@ -76,6 +78,77 @@ class ThresholdTests(unittest.TestCase):
 
         self.assertFalse(hard_limit_exceeded(composition, 1000))
         self.assertTrue(hard_limit_exceeded(composition, 999))
+
+    def test_token_threshold_matches_the_composition_threshold(self) -> None:
+        composition = Composition(system=0, tools=0, messages=750, tool_results=0)
+
+        self.assertTrue(should_compact_tokens(composition.total, 1000, 0.75))
+        self.assertFalse(should_compact_tokens(749, 1000, 0.75))
+        self.assertFalse(should_compact_tokens(10_000, 0, 0.75))
+
+
+class PromptUsageTests(unittest.TestCase):
+    def _messages(self, count: int, size: int = 400) -> list[dict[str, Any]]:
+        return [{"role": "user", "content": "a" * size} for _ in range(count)]
+
+    def test_without_usage_it_falls_back_to_the_estimate(self) -> None:
+        usage = PromptUsage()
+
+        self.assertFalse(usage.active)
+        self.assertEqual(usage.total(self._messages(2)), estimate_request(self._messages(2)).total)
+
+    def test_the_real_count_replaces_the_estimate_of_the_measured_prefix(self) -> None:
+        usage = PromptUsage()
+        prefix = self._messages(2)
+
+        usage.update({"prompt_tokens": 40_000}, len(prefix))
+
+        # 40k real + 4 tokens for one 16-char message + its 4-token overhead.
+        self.assertEqual(usage.total(prefix + self._messages(1, size=16)), 40_000 + 8)
+
+    def test_the_delta_is_measured_from_the_anchor_only(self) -> None:
+        usage = PromptUsage()
+        prefix = self._messages(3)
+
+        usage.update({"prompt_tokens": 900}, len(prefix))
+
+        self.assertEqual(usage.total(prefix), 900)
+        self.assertEqual(usage.total(prefix + self._messages(2, size=16)), 900 + 16)
+
+    def test_a_missing_or_zero_count_invalidates_the_anchor(self) -> None:
+        usage = PromptUsage()
+        usage.update({"prompt_tokens": 500}, 1)
+        usage.update({}, 1)
+
+        self.assertFalse(usage.active)
+        self.assertEqual(usage.total(self._messages(1)), estimate_request(self._messages(1)).total)
+
+        usage.update({"prompt_tokens": 0}, 1)
+        self.assertFalse(usage.active)
+
+    def test_a_non_numeric_count_is_ignored(self) -> None:
+        usage = PromptUsage()
+        usage.update({"prompt_tokens": "lots"}, 1)
+
+        self.assertFalse(usage.active)
+
+    def test_invalidate_drops_back_to_the_estimate(self) -> None:
+        usage = PromptUsage()
+        messages = self._messages(2)
+        usage.update({"prompt_tokens": 9_000}, len(messages))
+
+        usage.invalidate()
+
+        self.assertFalse(usage.active)
+        self.assertEqual(usage.total(messages), estimate_request(messages).total)
+
+    def test_a_list_shorter_than_the_anchor_falls_back_to_the_estimate(self) -> None:
+        usage = PromptUsage()
+        usage.update({"prompt_tokens": 700}, 5)
+        messages = self._messages(1, size=16)
+
+        # A count for a longer list cannot describe a shorter one.
+        self.assertEqual(usage.total(messages), estimate_request(messages).total)
 
 
 class CapTests(unittest.TestCase):
