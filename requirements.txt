@@ -7,6 +7,10 @@ pillow~=12.3
 # litellm's completion_with_retries() imports tenacity lazily; litellm no longer
 # declares it, so it must be listed here whenever num_retries > 0.
 tenacity~=9.2
+# HTTP client imported by tools/web.py; also pulled in transitively by
+# litellm/tiktoken, but declared directly because this code imports it.
+requests~=2.34.2
 # Real Chromium for browser-based page fetch (TLS fingerprint bypass).
-# Playwright ships its own Chromium; no system browser install needed.
-playwright~=1.48
+# The wheel does not bundle the browser; run `python -m playwright install chromium`
+# once after installing (see README: Browser tools).
+playwright~=1.65.3

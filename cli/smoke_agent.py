@@ -23,6 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import Agent, ChatSession, RunStatus  # noqa: E402
+from cli.console import print_compaction_event  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
 from core.config import Settings  # noqa: E402
 from core.errors import LLMToolLoopError  # noqa: E402
@@ -64,7 +65,7 @@ def live_checks(settings: Settings) -> bool:
         tools=[WEATHER_TOOL, GET_TIME_TOOL],
         handlers={"get_weather": get_weather, "get_time": get_time},
     )
-    session = ChatSession(client, agent)
+    session = ChatSession(client, agent, on_compaction_event=print_compaction_event)
 
     run1 = session.send("Use get_weather for Lisbon, then answer in one sentence.")
     print(f"[live 1] status={run1.status.value} iterations={run1.iterations} tool_calls={run1.tool_calls_made}")

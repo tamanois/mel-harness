@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
+from cli.console import print_compaction_event
 from client.llm_client import LLMClient
 from demo.prompts import PROMPT, SYSTEM_PROMPT
 from demo.render import show_result
@@ -27,5 +28,6 @@ def run_chat(
             images=images,
             tools=[WEATHER_TOOL, GET_TIME_TOOL],
             handlers={"get_weather": get_weather, "get_time": get_time},
+            on_compaction_event=print_compaction_event,
         ),
     )

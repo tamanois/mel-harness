@@ -605,6 +605,7 @@ def build_planner(
             settings.web_search_url,
             settings.web_fetch_url,
             timeout=settings.web_timeout,
+            browser_timeout=settings.web_browser_timeout,
         ),
         file_tools.toolset(),
         vision_tool(

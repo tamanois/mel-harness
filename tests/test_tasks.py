@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import tempfile
 import unittest
@@ -12,7 +13,18 @@ from unittest import mock
 from agents.evidence import EvidenceSink
 from agents.journal import Journal
 from agents.memory import MemoryStore
-from agents.tasks import bind_workspace, resolve_task, resolve_workspace, runtime_relative
+from agents.tasks import (
+    bind_plan_to_manifest,
+    bind_workspace,
+    manifest_path,
+    read_task_manifest,
+    resolve_task,
+    resolve_workspace,
+    runs_dir,
+    runtime_relative,
+    update_task_manifest,
+    write_task_manifest,
+)
 from core.config import Settings
 from tools.files import FileTools
 from tools.files.operations import write_file
@@ -122,6 +134,119 @@ class ResolveTaskTests(unittest.TestCase):
         )
 
         self.assertEqual(resumed.task_id, first.task_id)
+
+
+class TaskManifestTests(unittest.TestCase):
+    """The task id and goal live in the manifest, not only in the directory name."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.container = Path(self._tmp.name) / "agent_dir"
+
+    def test_a_new_task_records_its_goal_in_the_manifest(self) -> None:
+        layout = resolve_task(_settings(self.container), "Find cheap stocks", goal_source="cli")
+
+        manifest = read_task_manifest(layout)
+
+        assert manifest is not None
+        self.assertEqual(manifest.task_id, layout.task_id)
+        self.assertEqual(manifest.goal, "Find cheap stocks")
+        self.assertEqual(manifest.goal_source, "cli")
+        self.assertEqual(manifest.workspace, str(layout.workspace))
+        self.assertFalse(manifest.backfilled)
+        self.assertTrue(manifest_path(layout).is_file())
+
+    def test_resume_keeps_the_original_goal_and_appends_an_amendment(self) -> None:
+        first = resolve_task(
+            _settings(self.container), "original goal", now=datetime(2026, 1, 1, 10, 0, 0)
+        )
+
+        resolve_task(
+            _settings(self.container),
+            "amended goal",
+            resume=True,
+            task_id=first.task_id,
+        )
+
+        manifest = read_task_manifest(first)
+        assert manifest is not None
+        self.assertEqual(manifest.goal, "original goal")
+        self.assertEqual(manifest.goal_amendments, ("amended goal",))
+
+    def test_resume_without_a_goal_keeps_the_recorded_one(self) -> None:
+        first = resolve_task(_settings(self.container), "original goal")
+
+        resolve_task(_settings(self.container), "", resume=True, task_id=first.task_id)
+
+        manifest = read_task_manifest(first)
+        assert manifest is not None
+        self.assertEqual(manifest.goal, "original goal")
+
+    def test_a_legacy_task_is_backfilled_without_losing_its_id(self) -> None:
+        legacy_id = "2026-01-01-000000-legacy"
+        legacy = self.container / "tasks" / legacy_id
+        (legacy / "storage").mkdir(parents=True)
+        (legacy / "runtime").mkdir()
+
+        resumed = resolve_task(
+            _settings(self.container), "", resume=True, task_id=legacy_id, goal_source="resume"
+        )
+
+        manifest = read_task_manifest(resumed)
+        assert manifest is not None
+        self.assertTrue(manifest.backfilled)
+        self.assertEqual(manifest.task_id, legacy_id)
+        self.assertEqual(manifest.slug, "legacy")
+        self.assertTrue(manifest.created_at.startswith("2026-01-01T00:00:00"))
+
+    def test_binding_a_plan_updates_the_manifest(self) -> None:
+        layout = resolve_task(_settings(self.container), "goal")
+
+        bind_plan_to_manifest(layout, ".task/plans/p.md", ".task/plans/p.state.md")
+
+        manifest = read_task_manifest(layout)
+        assert manifest is not None
+        self.assertEqual(manifest.plan_file, ".task/plans/p.md")
+        self.assertEqual(manifest.plan_state, ".task/plans/p.state.md")
+
+    def test_resume_latest_prefers_the_most_recently_updated_task(self) -> None:
+        older = resolve_task(
+            _settings(self.container), "older", now=datetime(2026, 1, 1, 10, 0, 0)
+        )
+        resolve_task(_settings(self.container), "newer", now=datetime(2026, 1, 1, 10, 0, 1))
+        manifest = read_task_manifest(older)
+        assert manifest is not None
+
+        write_task_manifest(
+            older,
+            dataclasses.replace(manifest, updated_at="2099-01-01T00:00:00+00:00"),
+        )
+
+        resumed = resolve_task(_settings(self.container), "", resume=True)
+
+        self.assertEqual(resumed.task_id, older.task_id)
+
+    def test_update_task_manifest_records_the_latest_run(self) -> None:
+        layout = resolve_task(_settings(self.container), "goal")
+
+        update_task_manifest(layout, latest_run="abc123")
+
+        manifest = read_task_manifest(layout)
+        assert manifest is not None
+        self.assertEqual(manifest.latest_run, "abc123")
+
+    def test_two_runs_in_the_same_second_get_distinct_task_ids(self) -> None:
+        first = resolve_task(
+            _settings(self.container), "same goal", now=datetime(2026, 1, 1, 10, 0, 0)
+        )
+        second = resolve_task(
+            _settings(self.container), "same goal", now=datetime(2026, 1, 1, 10, 0, 0)
+        )
+
+        self.assertNotEqual(first.task_id, second.task_id)
+        self.assertTrue(second.task_id.endswith("-2"))
+        self.assertEqual(runs_dir(first), first.runtime / "runs")
 
 
 class BindWorkspaceTests(unittest.TestCase):

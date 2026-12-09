@@ -56,10 +56,13 @@ class Composition:
     def total(self) -> int:
         return self.messages + self.tools
 
-    def format(self, limit: int | None = None) -> str:
+    def format(self, limit: int | None = None, real: int | None = None) -> str:
+        """One line summary; ``real`` replaces the estimate when it is known."""
         suffix = f" limit={limit}" if limit else ""
+        # ``~`` marks an estimate, a plain number is the provider's own count.
+        prompt = f"prompt={real}" if real else f"prompt~{self.total}"
         return (
-            f"prompt~{self.total}{suffix} sys={self.system} tools={self.tools} "
+            f"{prompt}{suffix} sys={self.system} tools={self.tools} "
             f"msgs={self.messages} tool_results={self.tool_results}"
         )
 
@@ -94,11 +97,80 @@ def estimate_request(
     )
 
 
+def _usage_int(usage: Mapping[str, Any] | None, key: str) -> int | None:
+    """One integer counter from a provider usage mapping; ``None`` when absent."""
+    if not isinstance(usage, Mapping):
+        return None
+    value = usage.get(key)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class PromptUsage:
+    """The provider's real prompt tokens, anchored to the messages they counted.
+
+    ``usage.prompt_tokens`` is the only exact measurement of a request, but it
+    describes the request that has just finished. The next request differs by the
+    messages appended since, so :meth:`total` adds the chars/4 estimate of that
+    delta only. A code-heavy transcript — where chars/4 under-counts by 2x or more
+    — is therefore measured by the provider's number instead of a guess.
+
+    A rewrite of the anchored prefix (compaction, elision) invalidates the anchor:
+    the real count then describes text that is no longer there, and the loop falls
+    back to the plain estimate until the next response re-anchors it.
+    """
+
+    real: int = 0
+    anchor: int = 0
+
+    @property
+    def active(self) -> bool:
+        """True while a real measurement backs the estimate."""
+        return self.real > 0
+
+    def update(self, usage: Mapping[str, Any] | None, anchor: int) -> None:
+        """Record the prompt tokens the provider reported for ``anchor`` messages."""
+        tokens = _usage_int(usage, "prompt_tokens")
+        if not tokens or tokens <= 0:
+            self.invalidate()
+            return
+        self.real = tokens
+        self.anchor = max(0, int(anchor))
+
+    def invalidate(self) -> None:
+        """Drop the anchor so the next decision uses the plain estimate."""
+        self.real = 0
+        self.anchor = 0
+
+    def total(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None = None,
+    ) -> int:
+        """Prompt tokens: the real baseline plus the estimated appended delta."""
+        # A count for a longer list cannot describe a shorter one: the caller is
+        # looking at a different conversation, so the anchor does not apply.
+        if not self.active or len(messages) < self.anchor:
+            return estimate_request(messages, tools).total
+        # Tools are already inside ``real``; only the appended messages are new.
+        return self.real + estimate_request(messages[self.anchor :], None).total
+
+
 def should_compact(composition: Composition, limit: int, ratio: float) -> bool:
     """True when the estimate reached ``ratio`` of the usable budget."""
+    return should_compact_tokens(composition.total, limit, ratio)
+
+
+def should_compact_tokens(tokens: int, limit: int, ratio: float) -> bool:
+    """True when ``tokens`` reached ``ratio`` of the usable budget."""
     if limit <= 0:
         return False
-    return composition.total >= int(limit * ratio)
+    return tokens >= int(limit * ratio)
 
 
 def hard_limit_exceeded(composition: Composition, limit: int) -> bool:
@@ -185,8 +257,10 @@ def compact_history(
 ) -> list[dict[str, Any]]:
     """Keep the system message, the first user turn, a notice, and a safe tail.
 
-    The tail starts on a ``user`` message, so a run of assistant/tool messages is
-    never cut in half and no ``tool_call_id`` is orphaned.
+    The tail starts on a ``user`` or ``assistant`` message, never a ``tool`` message,
+    so a tool result is never separated from the assistant call that produced it and
+    no ``tool_call_id`` is orphaned. Allowing an assistant start means one goal turn —
+    a single user message followed by many tool groups — can compact too.
     """
     system = [dict(message) for message in messages if message.get("role") == "system"]
     first_user = next(
@@ -194,7 +268,7 @@ def compact_history(
     )
 
     start = max(0, len(messages) - keep_last * 2)
-    while start > 0 and messages[start].get("role") != "user":
+    while start > 0 and messages[start].get("role") not in ("user", "assistant"):
         start -= 1
     tail = [dict(message) for message in messages[start:] if message.get("role") != "system"]
 

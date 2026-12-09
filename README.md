@@ -30,6 +30,8 @@ is the worked example; the library underneath is what you import. It is develope
 
 - Python 3.10 or newer.
 - A provider litellm supports — local `llama.cpp` / vLLM, OpenAI, Anthropic, and the rest.
+- Node.js 20+ (optional; enables the default `browser_explore` tool — see
+  [Browser tools](#browser-tools)).
 
 ## Quick start
 
@@ -57,6 +59,52 @@ Then talk to the configured endpoint:
 The first command is the chat demo. The second runs one agent goal against the shared workspace
 (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, created on demand). Every `Settings`
 field is also a CLI flag, so `--help` on any entry point lists the options.
+
+## Browser tools
+
+Two independent browser paths:
+
+- **`browser_fetch`** — one page fetch through Python Playwright, used when plain `web_fetch` is
+  blocked. The package is in `requirements.txt`, but the browser binary is not. Install it once:
+
+  ```bash
+  .venv/bin/python -m playwright install chromium
+  ```
+
+- **`browser_explore`** — interactive browsing and testing through the `@playwright/mcp` server.
+  It is **enabled by default** and needs Node.js 20+, `npx`, and its own Chromium:
+
+  ```bash
+  npx --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing
+  ```
+
+  The default `BROWSER_MCP_COMMAND` is
+  `npx --yes @playwright/mcp@0.0.86 --browser chromium`; set `BROWSER_MCP_COMMAND=` (empty) to
+  disable the tool, or override the command to pin another server. `--browser chromium` is
+  required: `@playwright/mcp` defaults to the system Chrome channel. If `npx` is not on `PATH`,
+  the tool is left out with one warning instead of failing the run.
+  The executor gets one `browser_explore(objective, url, context)` tool; the ~25 MCP tools and
+  the screenshot review live in a sub-agent, so their output never enters the executor's context.
+  By default (`LLM_AGENT_BROWSER_AUTO_DESCRIBE=true`) every `browser_take_screenshot` call also
+  runs the vision reviewer: the sub-agent passes a required `purpose` (and optional `context`) and
+  gets back the screenshot's evidence path plus its description in one call, so the separate
+  `describe_image` tool is not offered to it. Set it to `false` to keep the two steps separate.
+  `LLM_AGENT_BROWSER_MAX_LOOP` (20) and `LLM_AGENT_BROWSER_MAX_CALLS` (15) budget the browser
+  sub-agent independently of the generic sub-agent. Each delegation logs a
+  `browser delegation started` / `browser delegation done` line (screenshots, descriptions,
+  elapsed), and the server's stale `.playwright-mcp` scratch directory is cleared at run start.
+  The console also shows one concise start line (the objective) and one completion line
+  (duration, tool calls, screenshots, stop reason) per delegation.
+
+  Screenshot verification needs a multimodal vision endpoint:
+
+  ```dotenv
+  LLM_AGENT_VISION_MODEL=openai/<model>
+  LLM_AGENT_VISION_API_BASE=http://<host>:<port>/v1
+  LLM_AGENT_VISION_API_KEY=<key>
+  ```
+
+  Without it, `describe_image` falls back to the base model and fails when it is given an image.
 
 ## Configuration
 
@@ -212,7 +260,8 @@ Useful behaviours:
   targets a specific task (it implies resume). `--replan` regenerates the plan instead of reusing it.
 - **Review.** `--review-only` audits an existing task without running the goal; with
   `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` a read-only reviewer verifies the ticks and, in `fix`
-  mode, feeds unfinished work back to the executor.
+  mode, feeds unfinished work back to the executor. The console prints a `task review … verifying`
+  line when it starts and a `task review … done: N/M steps ticked` line when it finishes.
 - **Shell.** `LLM_AGENT_EXEC_MODE` enables `exec_command` and the background `job` tool: `manual`
   asks for each command, `review` auto-approves SAFE commands, `dangerous` skips approval and
   `disabled` hides the tool.
@@ -223,7 +272,8 @@ Useful behaviours:
   and `_THINKING` to point it at a different endpoint.
 
 These are summarized here. `AGENTS.md` documents the internals — planning, review, context
-compaction, the file sandbox and command execution — in detail.
+compaction, the file sandbox and command execution — in detail. For a copy-paste list of the
+common run/resume/review commands, see [`commands.md`](commands.md).
 
 ## `LLMResult`
 
@@ -294,6 +344,7 @@ tools/         # web, memory, investigate, files/ (sandbox), execution/ (shell)
 cli/           # entry points: run_agent, demo, eval_agent, smoke_agent
 demo/          # demo runners and rendering
 tests/         # unittest suite, fully mocked
+commands.md    # copy-paste command cheat sheet
 ```
 
 `AGENTS.md` carries the full architecture map, the rules for where new code belongs and the

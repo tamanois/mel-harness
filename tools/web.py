@@ -287,12 +287,14 @@ def web_tools(
     fetch_url: str,
     *,
     timeout: float | None = None,
+    browser_timeout: float | None = None,
     sink: Callable[[str, str], str] | None = None,
 ) -> ToolSet:
     """The web tools usable with these endpoints.
 
     ``browser_fetch`` is always included (it needs no endpoint); the other tools
-    are dropped when their URLs are blank.
+    are dropped when their URLs are blank. ``timeout`` applies to ``web_search``
+    and ``web_fetch``; ``browser_timeout`` applies to the slower ``browser_fetch``.
 
     Yield order matches PLANNER_TOOL_NAMES: web_search, web_fetch, then browser_fetch.
     """
@@ -313,6 +315,8 @@ def web_tools(
         )
     # browser_fetch is always last — it is the fallback, no endpoint needed.
     specs.append(
-        ToolSpec.from_schema(BROWSER_FETCH_TOOL, partial(browser_fetch, _timeout=timeout)),
+        ToolSpec.from_schema(
+            BROWSER_FETCH_TOOL, partial(browser_fetch, _timeout=browser_timeout)
+        ),
     )
     return ToolSet.of(*specs)

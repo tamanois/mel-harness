@@ -22,12 +22,14 @@ import json
 import logging
 import platform
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from agents.agent import Agent
 from agents.session import ChatSession, RunStatus
 from client.llm_client import LLMClient
+from client.tool_loop import Compaction
 from client.tool_loop import FinalTurn
 from core import run_log
 from core.config import Settings
@@ -67,6 +69,13 @@ COMMAND_REVIEWER_INSTRUCTIONS = (
 #: enum stays in the prompt and ``parse_command_review`` still validates it, so
 #: a loose object is rejected rather than trusted.
 COMMAND_REVIEWER_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+
+#: Added only to the forced, tools-withheld final turn, never to normal review turns.
+COMMAND_REVIEWER_FINAL_TURN_MESSAGE = (
+    "Your turn budget is exhausted and tools are withheld. Answer with exactly one JSON "
+    'object and nothing else: {"risk": "SAFE" | "MEDIUM" | "RISKY", "justification": '
+    '"at most 30 words"}. Do not add prose, markdown fences, or extra fields.'
+)
 
 
 def _has_verdict(text: str) -> bool:
@@ -113,6 +122,9 @@ def build_command_reviewer(settings: Settings, workspace: FileTools | str | Path
             instructions=COMMAND_REVIEWER_INSTRUCTIONS,
             model_kwargs={"max_tokens": max_tokens, **json_format},
         )
+    final_payload: dict[str, Any] = dict(json_format)
+    if settings.llm_agent_command_reviewer_thinking is not None:
+        final_payload["thinking"] = settings.llm_agent_command_reviewer_thinking
     return Agent(
         instructions=COMMAND_REVIEWER_INSTRUCTIONS,
         toolsets=(toolset,),
@@ -121,7 +133,10 @@ def build_command_reviewer(settings: Settings, workspace: FileTools | str | Path
             "max_agent_loop": settings.llm_agent_command_reviewer_max_loop,
             "max_tool_calls_per_loop": settings.llm_agent_command_reviewer_max_calls,
             "validate_turn": _has_verdict,
-            "final_turn": FinalTurn(payload={**json_format, "thinking": False}),
+            "final_turn": FinalTurn(
+                message=COMMAND_REVIEWER_FINAL_TURN_MESSAGE,
+                payload=final_payload,
+            ),
         },
     )
 
@@ -168,7 +183,12 @@ def build_command_review_prompt(
 
 
 def review_command(
-    agent: Agent, client: LLMClient, goal: str, request: dict[str, Any]
+    agent: Agent,
+    client: LLMClient,
+    goal: str,
+    request: dict[str, Any],
+    *,
+    on_compaction_event: Callable[[Compaction], None] | None = None,
 ) -> dict[str, str] | None:
     """Run one fresh review and return ``{risk, justification}`` or ``None``.
 
@@ -186,7 +206,9 @@ def review_command(
     )
     started = time.perf_counter()
     try:
-        run = ChatSession(client, agent).send(
+        run = ChatSession(
+            client, agent, on_compaction_event=on_compaction_event
+        ).send(
             build_command_review_prompt(goal, request, read_files=agent.handlers is not None)
         )
     except Exception as exc:  # noqa: BLE001 - reviewer failure must not abort the run

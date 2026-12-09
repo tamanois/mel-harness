@@ -16,7 +16,7 @@ from typing import Any
 
 from agents.agent import Agent
 from client.llm_client import LLMClient, LLMResult
-from client.tool_loop import LoopProgress, MessageCallback
+from client.tool_loop import Compaction, LoopProgress, MessageCallback
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
 
@@ -73,6 +73,8 @@ class ChatSession:
     journal: Callable[[Mapping[str, Any]], None] | None = None
     # Compaction checkpoint observer; called with the recovered knowledge text.
     on_compaction: Callable[[str], None] | None = None
+    # Compaction start/finish observer; called with a Compaction snapshot.
+    on_compaction_event: Callable[[Compaction], None] | None = None
     history: list[dict[str, Any]] = field(init=False, default_factory=list)
 
     def __post_init__(self) -> None:
@@ -158,6 +160,8 @@ class ChatSession:
                 kwargs["journal"] = self.journal
             if self.on_compaction is not None:
                 kwargs["on_compaction"] = self.on_compaction
+            if self.on_compaction_event is not None:
+                kwargs["on_compaction_event"] = self.on_compaction_event
         if self.agent.context_notes:
             kwargs["context_notes"] = self.agent.context_notes
         return self.client.complete(messages, **kwargs)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -11,28 +12,54 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from agents import RunResult, RunStatus, planner
+from agents import RunResult, RunStatus, investigator, planner
 from agents.evidence import EvidenceSink
 from agents.memory import MemoryStore
 from agents.tasks import TaskLayout
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
-from client.tool_loop import LoopProgress
+from client.tool_loop import Compaction, LoopProgress
 from core.config import Settings
 from tools import web as web_tools
 from tools.execution import EXEC_TOOL, JOB_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 from tools.files.paths import PathSandbox
-from tools.spec import ToolSet
+from tools.spec import ToolSet, ToolSpec
 from tools.vision import DESCRIBE_IMAGE_TOOL
 
 
 def _settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {"api_key": "none", "model_name": "test-model"}
+    # BROWSER_MCP_COMMAND defaults to a real npx spawn; unit tests blank it and opt
+    # in explicitly where they exercise the browser.
+    values: dict[str, Any] = {
+        "api_key": "none",
+        "model_name": "test-model",
+        "browser_mcp_command": "",
+    }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
         return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+
+def _browser_toolset(*names: str) -> ToolSet:
+    """A fake MCP toolset: enough names to prove the browser is alive."""
+    return ToolSet.of(
+        *[
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+            for name in names
+        ]
+    )
 
 
 class BuildAgentTests(unittest.TestCase):
@@ -71,6 +98,120 @@ class BuildAgentTests(unittest.TestCase):
         self.assertIn("job", names)
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_browser_explore_is_offered_when_the_command_is_set(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                )
+            )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("browser_explore", names)
+        self.assertNotIn("browser_navigate", names)
+        self.assertIn("browser_explore", agent.handlers or {})
+
+    def test_the_executor_delegates_and_the_subagent_owns_the_screenshot_rule(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+            llm_agent_browser_auto_describe=False,
+        )
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
+            agent = build_agent(settings)
+            file_tools = FileTools(settings.llm_agent_dir)
+            evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+            subagent = run_agent._browser_agent(
+                settings, file_tools, evidence, _browser_toolset("browser_navigate")
+            )
+
+        # The executor delegates and does not carry the raw browser workflow.
+        self.assertIn("browser_explore", agent.instructions)
+        self.assertNotIn("browser_take_screenshot", agent.instructions)
+        # The sub-agent owns navigate -> screenshot -> describe_image.
+        self.assertIn("browser_take_screenshot", subagent.instructions)
+        self.assertIn("describe_image", subagent.instructions)
+        self.assertIn("browser_snapshot alone", subagent.instructions)
+        self.assertIn("page shows as data", subagent.instructions)
+
+    def test_browser_explore_is_absent_when_the_server_yields_no_tools(self) -> None:
+        with mock.patch.object(run_agent, "browser_tools", return_value=ToolSet()):
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                )
+            )
+
+        self.assertNotIn("browser_explore", agent.instructions)
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
+
+    def test_no_browser_explore_without_a_command(self) -> None:
+        agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
+
+        self.assertNotIn("browser_explore", agent.instructions)
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
+
+    def test_the_default_command_is_used_when_the_setting_is_not_overridden(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=[],
+                _env_file=None,
+                api_key="none",
+                model_name="test-model",
+                llm_agent_dir=self.agent_dir,
+            )
+        self.assertEqual(
+            settings.browser_mcp_command,
+            "npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        )
+
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            agent = build_agent(settings)
+
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[0], settings.browser_mcp_command)
+        self.assertIn("browser_explore", agent.instructions)
+
+    def test_browser_is_not_spawned_when_the_tool_is_denied(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                    llm_agent_tool_deny="browser_explore",
+                )
+            )
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
+
+    def test_browser_is_not_spawned_when_only_omits_it(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                    llm_agent_tool_only="read_file",
+                )
+            )
+
+        spawn.assert_not_called()
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
@@ -363,7 +504,7 @@ class SubagentPolicyTests(unittest.TestCase):
         settings = _settings(llm_agent_dir=self.agent_dir, **overrides)
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
-        return run_agent._subagent_agent(settings, file_tools, evidence)
+        return run_agent._investigator_agent(settings, file_tools, evidence)
 
     def test_subagent_is_read_only_and_has_no_shell(self) -> None:
         agent = self._agent(llm_agent_exec_mode="manual", web_search_url="http://s/search")
@@ -404,10 +545,109 @@ class SubagentPolicyTests(unittest.TestCase):
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
         candidates = run_agent.build_toolset(settings, file_tools, evidence, with_exec=False)
 
-        # A misspelled name in SUBAGENT_POLICY would silently shrink the sub-agent.
+        # A misspelled name in INVESTIGATOR_POLICY would silently shrink the sub-agent.
         self.assertEqual(
-            set(run_agent.SUBAGENT_POLICY.allow or ()) - set(candidates.names), set()
+            set(investigator.INVESTIGATOR_POLICY.allow or ()) - set(candidates.names), set()
         )
+
+    def test_browser_subagent_gets_browser_and_vision_but_no_writes(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+            llm_agent_browser_auto_describe=False,
+        )
+        fake = ToolSet.of(
+            *[
+                ToolSpec.from_schema(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "description": "",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    },
+                    lambda **kwargs: {},
+                )
+                for name in (
+                    "browser_navigate",
+                    "browser_take_screenshot",
+                    "browser_file_upload",
+                    "browser_drop",
+                )
+            ]
+        )
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        agent = run_agent._browser_agent(settings, file_tools, evidence, fake)
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        for wanted in (
+            "browser_navigate",
+            "browser_take_screenshot",
+            "describe_image",
+        ):
+            self.assertIn(wanted, names)
+        for forbidden in (
+            "write_file",
+            "edit_file",
+            "read_file",
+            "list_files",
+            "search_names",
+            "search_content",
+            "browser_fetch",
+            "exec_command",
+            "browser_file_upload",
+            "browser_drop",
+        ):
+            self.assertNotIn(forbidden, names)
+
+    def test_browser_subagent_auto_describes_and_drops_describe_image(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+        )
+        fake = ToolSet.of(
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_take_screenshot",
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+        )
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        agent = run_agent._browser_agent(settings, file_tools, evidence, fake)
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("browser_take_screenshot", names)
+        self.assertNotIn("describe_image", names)
+        self.assertNotIn("describe_image", agent.instructions)
+        self.assertIn("purpose", agent.instructions)
+
+    def test_stale_playwright_artifacts_are_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(
+                llm_agent_dir=tmp,
+                browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+            )
+            stale = Path(tmp) / ".playwright-mcp"
+            stale.mkdir()
+            (stale / "page-1.png").write_bytes(b"old")
+            file_tools = FileTools(settings.llm_agent_dir)
+            evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+
+            with mock.patch.object(
+                run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+            ):
+                run_agent._browser_explore_toolset(settings, file_tools, evidence)
+
+            self.assertFalse(stale.exists())
 
 
 class CommandReviewerWiringTests(unittest.TestCase):
@@ -441,7 +681,9 @@ class CommandReviewerWiringTests(unittest.TestCase):
 
         self.assertEqual(verdict, {"risk": "SAFE"})
         build.assert_called_once_with(settings, file_tools)
-        review.assert_called_once_with(sentinel, mock.ANY, "goal", request)
+        review.assert_called_once_with(
+            sentinel, mock.ANY, "goal", request, on_compaction_event=run_agent._print_compaction_event
+        )
 
     def test_the_exec_tool_is_wired_with_that_reviewer(self) -> None:
         settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="review")
@@ -628,6 +870,78 @@ class LoopPrinterTests(unittest.TestCase):
 
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[1], "   (no message — the model only called a tool)")
+
+    def test_a_compaction_start_event_is_printed(self) -> None:
+        event = Compaction(
+            before=95_068,
+            after=None,
+            source="provider",
+            limit=136_000,
+            ratio=0.70,
+            phase="start",
+            messages_before=48,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_compaction_event(event)
+
+        text = out.getvalue()
+        self.assertIn("context compaction started", text)
+        self.assertIn("95068", text)
+        self.assertIn("messages=48", text)
+
+    def test_a_compaction_finish_event_reports_the_duration(self) -> None:
+        event = Compaction(
+            before=95_068,
+            after=14_892,
+            source="provider",
+            limit=136_000,
+            ratio=0.70,
+            elapsed_ms=612_400.0,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_compaction_event(event)
+
+        text = out.getvalue()
+        self.assertIn("context compacted in 10m12.4s", text)
+        self.assertIn("95068", text)
+        self.assertIn("~14892", text)
+
+    def test_a_no_shrink_compaction_says_so(self) -> None:
+        event = Compaction(
+            before=5_076,
+            after=5_076,
+            source="estimate",
+            limit=8_000,
+            ratio=0.50,
+            elapsed_ms=900.0,
+            applied=False,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_compaction_event(event)
+
+        text = out.getvalue()
+        self.assertIn("did not shrink", text)
+        self.assertNotIn("context compacted", text)
+
+    def test_the_loop_header_no_longer_repeats_the_compaction(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._print_loop(
+                self._progress(
+                    compaction=Compaction(
+                        before=95_068,
+                        after=14_892,
+                        source="provider",
+                        limit=136_000,
+                        ratio=0.70,
+                    )
+                )
+            )
+
+        self.assertNotIn("context compacted", out.getvalue())
 
     def test_the_observer_prints_the_message_indented(self) -> None:
         narration = run_agent._Narration()
@@ -1159,6 +1473,28 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
+    def test_off_mode_writes_the_task_manifest_and_the_run_record(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {})
+
+        self.assertEqual(code, 0)
+        tasks = [path for path in (self.agent_dir / "tasks").iterdir() if path.is_dir()]
+        self.assertEqual(len(tasks), 1)
+        task = tasks[0]
+        manifest = json.loads((task / "runtime" / "task.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["task_id"], task.name)
+        self.assertEqual(manifest["goal"], "build it")
+        self.assertEqual(manifest["goal_source"], "cli")
+        runs = list((task / "runtime" / "runs").glob("*.json"))
+        self.assertEqual(len(runs), 1)
+        record = json.loads(runs[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["task_id"], task.name)
+        self.assertEqual(record["prompt"], "build it")
+        self.assertEqual(manifest["latest_run"], record["run_id"])
+
     def test_only_mode_stops_after_the_plan(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
@@ -1428,8 +1764,12 @@ class ResumeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         plan_phase.assert_not_called()
         self.assertIn("## Plan to implement", build.call_args.kwargs["extra_instructions"])
-        # No goal given: the executor is told to continue the plan from the state file.
-        self.assertEqual(self.turns[0]["text"], run_agent.CONTINUE_PROMPT)
+        # No goal given: the executor is told to continue the plan from the state file,
+        # after a resume intro that names the task and says to check what already exists.
+        first_turn = self.turns[0]["text"]
+        self.assertIn(run_agent.CONTINUE_PROMPT, first_turn)
+        self.assertIn("resuming task", first_turn)
+        self.assertIn("check what exists", first_turn)
 
     def test_resume_with_no_plan_and_no_goal_refuses_to_run(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
@@ -1453,7 +1793,26 @@ class ResumeDispatchTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
-        self.assertEqual(self.turns[0]["text"], "finish it")
+        self.assertIn("finish it", self.turns[0]["text"])
+        self.assertIn("resuming task", self.turns[0]["text"])
+
+    def test_resume_orientation_carries_the_prior_transcript(self) -> None:
+        prior = [
+            {"role": "assistant", "content": "I already fixed the hooks ordering bug."},
+            {"role": "user", "content": "continue"},
+        ]
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=self._plan()), \
+                mock.patch.object(run_agent, "read_journal", return_value=prior), \
+                mock.patch.object(run_agent, "_reconcile", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings(llm_agent_plan_mode="off"), {})
+
+        self.assertEqual(code, 0)
+        first_turn = self.turns[0]["text"]
+        self.assertIn("UNVERIFIED", first_turn)
+        self.assertIn("hooks ordering bug", first_turn)
 
     def test_replan_rewrites_the_same_plan_file_from_the_existing_base(self) -> None:
         plan = self._plan()
@@ -1499,6 +1858,77 @@ class ResumeDispatchTests(unittest.TestCase):
         self.assertTrue(run_agent._resume_requested(_settings(llm_agent_task_id="abc")))
         self.assertTrue(run_agent._resume_requested(_settings(llm_agent_resume=True)))
         self.assertFalse(run_agent._resume_requested(_settings()))
+
+
+class ResumeIntroTests(unittest.TestCase):
+    """The resume orientation names the task and tells the executor to check first."""
+
+    def test_non_resume_returns_the_turn_unchanged(self) -> None:
+        self.assertEqual(
+            run_agent._first_turn(
+                "do it", resume=False, task_id="t", prior_messages=[], has_plan=False
+            ),
+            "do it",
+        )
+
+    def test_resume_names_the_task_and_says_to_check_first(self) -> None:
+        text = run_agent._first_turn(
+            "do it",
+            resume=True,
+            task_id="2026-01-01-000000-x",
+            prior_messages=[],
+            has_plan=True,
+        )
+
+        self.assertIn("resuming task `2026-01-01-000000-x`", text)
+        self.assertIn("check what exists", text)
+        self.assertIn(".task/evidence/", text)
+        self.assertTrue(text.endswith("do it"))
+
+    def test_resume_without_a_plan_points_at_the_workspace(self) -> None:
+        text = run_agent._resume_intro("t", [], has_plan=False)
+
+        self.assertIn("list the workspace", text)
+        self.assertNotIn("plan state above", text)
+
+    def test_prior_transcript_is_labelled_unverified(self) -> None:
+        text = run_agent._resume_intro(
+            "t", [{"role": "assistant", "content": "fixed the bug"}], has_plan=False
+        )
+
+        self.assertIn("UNVERIFIED", text)
+        self.assertIn("fixed the bug", text)
+
+    def test_empty_prior_transcript_adds_no_block(self) -> None:
+        text = run_agent._resume_intro("t", [], has_plan=False)
+
+        self.assertNotIn("UNVERIFIED", text)
+
+    def test_only_the_transcript_tail_is_included(self) -> None:
+        prior = [{"role": "assistant", "content": f"message-{i}"} for i in range(100)]
+
+        text = run_agent._resume_intro("t", prior, has_plan=False)
+
+        self.assertNotIn("message-0", text)
+        self.assertIn("message-99", text)
+
+    def test_the_recorded_goal_and_last_run_are_named(self) -> None:
+        text = run_agent._resume_intro(
+            "t",
+            [],
+            has_plan=False,
+            goal="build the thing",
+            last_run={"run_id": "abc123", "status": "completed"},
+        )
+
+        self.assertIn("Original goal: build the thing", text)
+        self.assertIn("Previous run (abc123) ended completed.", text)
+
+    def test_no_goal_or_last_run_adds_no_line(self) -> None:
+        text = run_agent._resume_intro("t", [], has_plan=False)
+
+        self.assertNotIn("Original goal:", text)
+        self.assertNotIn("Previous run", text)
 
 
 class TaskReviewDispatchTests(unittest.TestCase):
@@ -1585,6 +2015,24 @@ class TaskReviewDispatchTests(unittest.TestCase):
         self.assertEqual(fixes, [])
         self.assertEqual([label for label, _ in phases], ["review"])
         reconcile.assert_not_called()
+
+    def test_review_prints_start_and_done_lines(self) -> None:
+        _phases, _reviews, _fixes, _reconcile, out = self._run(
+            [("all verified", RunStatus.COMPLETED, None)],
+        )
+
+        self.assertIn("task review (review): 0/2 steps ticked, verifying", out)
+        self.assertIn(
+            "task review (review) done: 0/2 steps ticked (+0), completed", out
+        )
+
+    def test_the_review_prompt_names_the_evidence_directory(self) -> None:
+        _phases, reviews, _fixes, _reconcile, _out = self._run(
+            [("all verified", RunStatus.COMPLETED, None)],
+        )
+
+        self.assertIn("Evidence: `evidence/`", reviews[0]["prompt"])
+        self.assertIn("do not guess", reviews[0]["prompt"])
 
     def test_review_mode_leaves_an_incomplete_audit_as_is(self) -> None:
         phases, _, fixes, reconcile, _ = self._run(
@@ -2182,7 +2630,7 @@ class AgentMaxTokensWiringTests(unittest.TestCase):
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
 
-        agent = run_agent._subagent_agent(settings, file_tools, evidence)
+        agent = run_agent._investigator_agent(settings, file_tools, evidence)
 
         self.assertIsNone(agent.model_kwargs["max_tokens"])
 
@@ -2193,9 +2641,46 @@ class AgentMaxTokensWiringTests(unittest.TestCase):
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
 
-        agent = run_agent._subagent_agent(settings, file_tools, evidence)
+        agent = run_agent._investigator_agent(settings, file_tools, evidence)
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
+
+
+class BrowserConsoleTests(unittest.TestCase):
+    """The browser delegation prints one concise start line and one done line."""
+
+    def test_the_event_printer_is_one_line_each(self) -> None:
+        with redirect_stdout(io.StringIO()) as out:
+            run_agent._browser_event(
+                {"phase": "start", "objective": "check the pricing page", "url": "https://x"}
+            )
+            run_agent._browser_event(
+                {
+                    "phase": "done",
+                    "elapsed_s": 18.4,
+                    "tool_calls": 12,
+                    "screenshots": 3,
+                    "stop": "completed",
+                }
+            )
+
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("browser_explore", lines[0])
+        self.assertIn("check the pricing page", lines[0])
+        self.assertIn("https://x", lines[0])
+        self.assertIn("18.4s", lines[1])
+        self.assertIn("12 calls", lines[1])
+        self.assertIn("3 shots", lines[1])
+        self.assertIn("completed", lines[1])
+
+    def test_a_long_objective_is_shortened(self) -> None:
+        with redirect_stdout(io.StringIO()) as out:
+            run_agent._browser_event(
+                {"phase": "start", "objective": "x" * 400, "url": ""}
+            )
+
+        self.assertNotIn("x" * 400, out.getvalue())
 
 
 if __name__ == "__main__":

@@ -100,6 +100,31 @@ class Settings(BaseSettings):
         "Higher than web_timeout because a real browser takes longer to launch.",
     )
 
+    # --- Browser tools (tools/browser.py) ----------------------------------
+    browser_mcp_command: str = Field(
+        default="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        description="Command that launches the Playwright MCP server behind browser_explore. "
+        "Enabled by default; set it to an empty string to disable the tool. Requires "
+        "Node.js 20+ and npx, and the browser installed once with "
+        "'npx @playwright/mcp@0.0.86 install-browser chrome-for-testing'.",
+    )
+    browser_headless: bool = Field(
+        default=True,
+        description="Run the browser headless; False shows a window (needs a display server).",
+    )
+    browser_timeout: float = Field(
+        default=120.0,
+        gt=0,
+        description="Seconds one browser tool call may take before it is aborted.",
+    )
+    llm_agent_browser_auto_describe: bool = Field(
+        default=True,
+        description="After every browser screenshot, run the vision reviewer automatically and "
+        "return the description with the screenshot path. The browser sub-agent then calls only "
+        "browser_take_screenshot (with a required purpose) and no longer calls describe_image. "
+        "Set false to keep the separate describe_image step.",
+    )
+
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
         default=500,
@@ -532,7 +557,7 @@ class Settings(BaseSettings):
         description="Compact the conversation once the estimated prompt reaches this fraction of the budget.",
     )
     llm_context_elide_ratio: float = Field(
-        default=0.6,
+        default=0.9,
         ge=0.0,
         le=1.0,
         description="Elide old tool results only once the estimated prompt reaches this fraction of the "
@@ -556,6 +581,24 @@ class Settings(BaseSettings):
     llm_context_summary_model: str = Field(
         default="",
         description="Model used for the compaction summary; empty reuses model_name.",
+    )
+    llm_context_summary_api_base: str = Field(
+        default="",
+        description="Base URL for the compaction summary; empty reuses api_base/llm_host.",
+    )
+    llm_context_summary_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the compaction summary; empty reuses api_key.",
+    )
+    llm_context_summary_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the compaction summary; 0 reuses "
+        "llm_context_tokens.",
+    )
+    llm_context_summary_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the compaction summary; None reuses enable_thinking.",
     )
     llm_tool_result_max_chars: int = Field(
         default=20_000,
@@ -612,6 +655,18 @@ class Settings(BaseSettings):
         ge=0,
         description="Completion token cap for one sub-agent turn; 0 sends no max_tokens "
         "(unlimited) and overrides any global DEFAULT_MAX_TOKENS.",
+    )
+    llm_agent_browser_max_loop: int = Field(
+        default=20,
+        ge=1,
+        description="Assistant turns the browser sub-agent may take; kept separate from the "
+        "generic delegated-investigation budget.",
+    )
+    llm_agent_browser_max_calls: int = Field(
+        default=15,
+        ge=1,
+        description="Tool executions the browser sub-agent may make per assistant turn (the cap "
+        "resets each turn); kept separate from the generic sub-agent budget.",
     )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------
@@ -707,5 +762,17 @@ def vision_settings(settings: Settings) -> Settings:
         api_key=settings.llm_agent_vision_api_key,
         context_tokens=settings.llm_agent_vision_context_tokens,
         thinking=settings.llm_agent_vision_thinking,
+    )
+
+
+def compaction_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the compaction-summary overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_context_summary_model,
+        api_base=settings.llm_context_summary_api_base,
+        api_key=settings.llm_context_summary_api_key,
+        context_tokens=settings.llm_context_summary_context_tokens,
+        thinking=settings.llm_context_summary_thinking,
     )
 

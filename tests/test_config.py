@@ -18,6 +18,7 @@ from pydantic import SecretStr, ValidationError
 from core.config import (
     Settings,
     command_reviewer_settings,
+    compaction_settings,
     planner_settings,
     task_reviewer_settings,
     vision_settings,
@@ -691,7 +692,7 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_context_tokens, 131_072)
         self.assertEqual(settings.llm_context_reserve_tokens, 4_096)
         self.assertEqual(settings.llm_context_compact_ratio, 0.75)
-        self.assertEqual(settings.llm_context_elide_ratio, 0.6)
+        self.assertEqual(settings.llm_context_elide_ratio, 0.9)
         self.assertEqual(settings.llm_context_keep_last, 10)
         self.assertEqual(settings.llm_context_summary_max_words, 1000)
         self.assertEqual(settings.llm_context_summary_model, "")
@@ -722,6 +723,95 @@ class ContextSettingsTests(unittest.TestCase):
 
     def test_tool_result_cap_can_be_disabled(self) -> None:
         self.assertEqual(self._settings(llm_tool_result_max_chars=0).llm_tool_result_max_chars, 0)
+
+
+class BrowserSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_browser_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(
+            settings.browser_mcp_command,
+            "npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        )
+        self.assertTrue(settings.browser_headless)
+        self.assertEqual(settings.browser_timeout, 120.0)
+        self.assertTrue(settings.llm_agent_browser_auto_describe)
+        self.assertEqual(settings.llm_agent_browser_max_loop, 20)
+        self.assertEqual(settings.llm_agent_browser_max_calls, 15)
+
+    def test_browser_settings_parse_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "API_KEY=none\nBROWSER_MCP_COMMAND=node /opt/mcp/cli.js\n"
+                "BROWSER_HEADLESS=false\nBROWSER_TIMEOUT=30\n"
+                "LLM_AGENT_BROWSER_AUTO_DESCRIBE=false\n"
+                "LLM_AGENT_BROWSER_MAX_LOOP=9\n"
+                "LLM_AGENT_BROWSER_MAX_CALLS=4\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.browser_mcp_command, "node /opt/mcp/cli.js")
+        self.assertFalse(settings.browser_headless)
+        self.assertEqual(settings.browser_timeout, 30.0)
+        self.assertFalse(settings.llm_agent_browser_auto_describe)
+        self.assertEqual(settings.llm_agent_browser_max_loop, 9)
+        self.assertEqual(settings.llm_agent_browser_max_calls, 4)
+
+    def test_browser_timeout_must_be_positive(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(browser_timeout=0)
+
+
+class CompactionSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_falls_back_to_the_base_config(self) -> None:
+        settings = self._settings(api_base="http://base/v1", api_key=SecretStr("base-key"))
+
+        config = compaction_settings(settings)
+
+        self.assertEqual(config.model_name, "test-model")
+        self.assertEqual(config.api_base, "http://base/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+
+    def test_applies_every_override(self) -> None:
+        settings = self._settings(
+            llm_context_summary_model="openai/summarizer",
+            llm_context_summary_api_base="http://summary/v1",
+            llm_context_summary_api_key="summary-key",
+            llm_context_summary_context_tokens=16_000,
+            llm_context_summary_thinking=False,
+        )
+
+        config = compaction_settings(settings)
+
+        self.assertEqual(config.model_name, "openai/summarizer")
+        self.assertEqual(config.api_base, "http://summary/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "summary-key")
+        self.assertEqual(config.llm_context_tokens, 16_000)
+        self.assertFalse(config.enable_thinking)
+
+    def test_blank_overrides_keep_the_base_key(self) -> None:
+        settings = self._settings(
+            api_key=SecretStr("base-key"), llm_context_summary_api_key="   "
+        )
+
+        self.assertEqual(
+            compaction_settings(settings).api_key.get_secret_value(), "base-key"
+        )
 
 
 if __name__ == "__main__":
