@@ -7,11 +7,40 @@ from pathlib import Path
 from typing import Any
 
 from tools.files import operations
-from tools.files.paths import PathSandbox
+from tools.files.paths import FullSandbox, PathSandbox
 from tools.files.router import RoutedSandbox
 from tools.files.schemas import TOOL_SCHEMAS
 from tools.files.search import search_content, search_names
 from tools.spec import ToolSet, ToolSpec
+
+
+def _mode_schemas(
+    schemas: list[dict[str, Any]], access_mode: str
+) -> list[dict[str, Any]]:
+    """Return schema copies whose path wording matches the access mode.
+
+    In full mode the same tools accept absolute paths, so the descriptions the model
+    reads must say so; limited mode keeps the original wording untouched.
+    """
+    if access_mode != "full":
+        return schemas
+
+    def patch(value: Any) -> Any:
+        if isinstance(value, str):
+            return value.replace(
+                "relative to the workspace root",
+                "relative to the workspace root or absolute",
+            ).replace(
+                "inside the agent workspace",
+                "inside the agent workspace or anywhere on the system",
+            )
+        if isinstance(value, dict):
+            return {key: patch(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [patch(item) for item in value]
+        return value
+
+    return [patch(schema) for schema in schemas]
 
 
 class FileTools:
@@ -22,12 +51,21 @@ class FileTools:
     Without it, all paths stay in ``root`` -- the original single-root behaviour.
     """
 
-    def __init__(self, root: str | Path, task_root: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        task_root: str | Path | None = None,
+        *,
+        access_mode: str = "limited",
+    ) -> None:
+        self.access_mode = access_mode
         if task_root is None:
-            self.sandbox: PathSandbox | RoutedSandbox = PathSandbox(root)
+            self.sandbox: PathSandbox | RoutedSandbox = (
+                FullSandbox(root) if access_mode == "full" else PathSandbox(root)
+            )
             self.task_sandbox: PathSandbox | None = None
         else:
-            routed = RoutedSandbox(root, task_root)
+            routed = RoutedSandbox(root, task_root, access_mode=access_mode)
             self.sandbox = routed
             self.task_sandbox = routed.task
 
@@ -35,6 +73,13 @@ class FileTools:
     def root(self) -> Path:
         """The resolved default root (the shared workspace)."""
         return self.sandbox.root
+
+    @property
+    def workspace_sandbox(self) -> PathSandbox:
+        """The workspace-only sandbox (no .task/ routing), used to confine a command cwd."""
+        if isinstance(self.sandbox, RoutedSandbox):
+            return self.sandbox.workspace
+        return self.sandbox
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -50,7 +95,7 @@ class FileTools:
         """Every file tool as one value, schema and handler paired by construction."""
         handlers = self._handler_map()
         specs: list[ToolSpec] = []
-        for schema in TOOL_SCHEMAS:
+        for schema in _mode_schemas(TOOL_SCHEMAS, self.access_mode):
             name = str((schema.get("function") or {}).get("name"))
             handler = handlers.get(name)
             if handler is None:

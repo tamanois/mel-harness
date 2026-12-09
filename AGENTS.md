@@ -29,7 +29,7 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
    `client/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
 10. **File tools see the shared workspace plus this task's `.task/` storage.** Reject absolute paths
     and `..`; symlinks are allowed only when their resolved target is inside the selected root.
-    Ordinary paths resolve in `LLM_AGENT_WORKSPACE` (default `agent_dir/shared_workspace`),
+    Ordinary paths resolve in `LLM_AGENT_WORKSPACE` (default `.agent-dir/shared-workspace`),
     `.task/…` in `tasks/<id>/storage`. Delete/move act on the link itself, and `move_path` refuses
     to cross the two namespaces. Confinement lives in `tools/files/paths.py::PathSandbox` and the
     routing in `tools/files/router.py::RoutedSandbox` — add new file tools through them.
@@ -89,7 +89,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
-| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
+| `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`, `FullSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
 | `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
@@ -142,7 +142,7 @@ a trailing `user` message only.
 escape a public method. Preserve the original on `.original`.
 
 **File sandbox** (`tools/files/`) — every path is resolved against one of two roots: the shared
-workspace (`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, relative to `LLM_AGENT_DIR`)
+workspace (`LLM_AGENT_WORKSPACE`, default `.agent-dir/shared-workspace`, relative to `LLM_AGENT_DIR`)
 for ordinary paths, and `LLM_AGENT_DIR/tasks/<id>/storage` for the reserved `.task/` prefix.
 `RoutedSandbox` (`router.py`) implements the same API as `PathSandbox` and dispatches per path;
 `.task/runtime`, journal and checkpoints are unreachable because they live in a sibling directory.
@@ -170,19 +170,35 @@ with its index and tick state plus the counts and the next open step. Moves use 
 symlinks; symlink moves are recreated with absolute in-root targets, and `move_path` refuses to move
 an entry between the shared workspace and `.task/`.
 
+**Full-access mode** (`LLM_AGENT_ACCESS_MODE=full`, or `--full`) — swaps the workspace-side sandbox
+for `FullSandbox`: absolute paths, `..` and symlinks anywhere are accepted, and the workspace default
+becomes `~/mel-workspace`; `.task/` storage stays a confined `PathSandbox`. The planner, task reviewer,
+investigator and command reviewer build `FileTools(..., access_mode="full")`, so they read the whole
+filesystem while keeping their read-only role policies; the browser sub-agent stays confined. The task
+harness (`LLM_AGENT_DIR`, journal, memory) is unchanged. `full` is the default; `limited` restores
+the sandboxed behavior exactly.
+
 **Command execution** (`LLM_AGENT_EXEC_MODE`, implemented in `tools/execution/`, wired by
 `cli/run_agent.py`) — `disabled` omits the tool; `manual` asks the user for every command; `review`
 runs the `agents/command_reviewer.py` Agent (no history; by default read-only `read_file` over the shared
 workspace, bounded by `llm_agent_command_reviewer_max_loop`/`_max_calls`, and
 no tools at all when `llm_agent_command_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
-and rejects RISKY; `dangerous` skips approval and logs a startup warning. The handler validates
+and rejects RISKY; `permissive` runs the same reviewer but auto-approves SAFE and MEDIUM, asks for
+RISKY and runs it when the prompt times out or no TTY is available, so only an explicit denial
+rejects; `dangerous` skips approval. `permissive` and `dangerous` both log a startup warning.
+Privilege escalation (`sudo`/`doas`/`pkexec`/`su`)
+is refused by `authorize()` in every mode; an unset `llm_agent_exec_mode` means `review` in limited
+and full mode. The handler validates
 `command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
 still keeps host permissions, so this is authorization, not isolation. The command reviewer judges the
 command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
 box also carries the assistant's message for that turn (`narration`), so the user sees the model's
 own words next to the command. Approval is synchronous on
-stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s), and a non-TTY stdin
-fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
+stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s); a non-TTY stdin fails
+closed as `approval_unavailable` in `manual`/`review`, while `permissive` treats a timeout or a
+missing TTY as consent (`approval_timeout_approved` / `approval_unavailable_approved`, logged at
+WARNING) and rejects only an explicit denial. `permissive` also puts a command the reviewer could
+not classify to the user instead of approving it blind. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
 The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
@@ -452,7 +468,7 @@ api_key, context_tokens and thinking), so it can use a cheaper endpoint while bl
 to the base configuration.
 
 **Task identity** (`agents/tasks.py`) — the workspace belongs to the user and is shared by every run
-(`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`); each run resolves to
+(`LLM_AGENT_WORKSPACE`, default `.agent-dir/shared-workspace`); each run resolves to
 `LLM_AGENT_DIR/tasks/<task-id>/`, split into a `storage/` (the `.task/` root: `plans/` and
 `evidence/`, reachable only through the router) and a `runtime/` (journal, memory records,
 checkpoints) that file tools cannot reach. `task-id` is `<YYYY-MM-DD-HHMMSS>-<slug>`; a run starts a
@@ -523,7 +539,7 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - Image tests generate fixtures with Pillow under `tempfile` and patch `client.images.urlopen` for
   downloads; never fetch a real URL.
 - File-tool tests use `tempfile.TemporaryDirectory`; never read or write the repository's
-  `agent_dir/`.
+  `.agent-dir/`.
 - Any behavior change needs a test; any guard or error path needs a failure-case test.
 
 ## Known pitfalls
@@ -537,7 +553,8 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `MAX_TOOL_ITERATIONS` was renamed to `MAX_AGENT_LOOP`; update existing `.env` files. The old name
   is not a Settings field.
 - `manual`/`review` exec approval needs a TTY (`sys.stdin.isatty()`); VS Code tasks, CI and piped
-  runs reject with `approval_unavailable` by design. Use `review` or `dangerous` for unattended runs.
+  runs reject with `approval_unavailable` by design. Use `permissive` or `dangerous` for unattended
+  runs: `permissive` runs the command instead and logs the decision at WARNING.
 - `exec_command` runs with the host user's permissions; confining `cwd` to the workspace is not a
   sandbox. Treat the command reviewer as advisory and biased to MEDIUM when effects are unclear, even
   with the referenced script in front of it.
@@ -592,7 +609,9 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `RotatingFileHandler` renames the active file to `<name>.1`, `.2`, … — the dated name only changes
   at the next process start on a new day, so a process running past midnight keeps its day file.
 - Never log the same line twice: the run banners and the console report carry the same numbers, and
-  the file handler already mirrors the console.
+  the file handler already mirrors the console. Never `print()` a message that is also logged — the
+  console handler already shows the record, so the pair reads as two unrelated warnings. Choose one
+  channel per message: log diagnostics and lifecycle events, print the CLI's own report lines.
 - litellm logs through the `LiteLLM` logger; `configure_logging` silences it below `DEBUG` to avoid
   duplicate INFO lines, so provider internals are only visible with `LOG_LEVEL=DEBUG`.
 

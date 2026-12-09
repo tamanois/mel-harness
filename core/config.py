@@ -9,8 +9,12 @@ from client.images import DEFAULT_USER_AGENT
 # Planning-phase modes accepted by ``llm_agent_plan_mode``.
 PlanMode = Literal["off", "only", "auto", "existing"]
 
-# Command-execution authorization modes accepted by ``llm_agent_exec_mode``.
-ExecMode = Literal["disabled", "manual", "review", "dangerous"]
+# Command-execution authorization modes accepted by ``llm_agent_exec_mode``,
+# ordered by increasing autonomy.
+ExecMode = Literal["disabled", "manual", "review", "permissive", "dangerous"]
+
+# Filesystem access modes accepted by ``llm_agent_access_mode``.
+AccessMode = Literal["limited", "full"]
 
 # Post-run review modes accepted by ``llm_agent_task_reviewer_mode``.
 TaskReviewerMode = Literal["off", "review", "fix"]
@@ -208,15 +212,24 @@ class Settings(BaseSettings):
     )
 
     # --- Agent entry point (scripts/run_agent.py) --------------------------
+    llm_agent_access_mode: AccessMode = Field(
+        default="full",
+        description="Filesystem access mode. 'limited' confines every file tool to the shared "
+        "workspace plus this task's .task/ storage and rejects absolute paths, '..' and "
+        "escaping symlinks. 'full' removes the sandbox so file tools reach the whole system, "
+        "defaults the workspace to ~/mel-workspace, and blocks privilege escalation (sudo).",
+    )
     llm_agent_dir: Path = Field(
-        default=Path("agent_dir"),
+        default=Path(".agent-dir"),
         description="Container holding the shared workspace and one directory per task "
         "(tasks/<id>/storage and tasks/<id>/runtime); paths outside it are rejected.",
     )
-    llm_agent_workspace: Path = Field(
-        default=Path("shared_workspace"),
+    llm_agent_workspace: Path | None = Field(
+        default=None,
         description="Shared, persistent workspace the agent browses and writes (user inputs and "
-        "outputs). Relative paths resolve against llm_agent_dir; an absolute path is used as-is.",
+        "outputs). Empty selects the mode default: llm_agent_dir/shared-workspace in limited "
+        "mode, ~/mel-workspace in full mode. A set value is used as-is when absolute, else "
+        "resolved against llm_agent_dir, in both modes.",
     )
     llm_agent_goal: str | None = Field(
         default=None,
@@ -422,11 +435,15 @@ class Settings(BaseSettings):
     )
 
     # --- Command execution (tools/execution) ------------------------------
-    llm_agent_exec_mode: ExecMode = Field(
-        default="manual",
-        description="Authorization policy for exec_command: 'disabled' hides the tool, "
-        "'manual' asks the user for every command, 'review' lets a command reviewer "
-        "auto-approve SAFE commands and asks for MEDIUM ones, 'dangerous' runs everything.",
+    llm_agent_exec_mode: ExecMode | None = Field(
+        default="review",
+        description="Authorization policy for exec_command, by increasing autonomy: "
+        "'disabled' hides the tool; 'manual' asks the user for every command; 'review' "
+        "lets a command reviewer auto-approve SAFE commands, asks for MEDIUM ones and "
+        "rejects RISKY ones; 'permissive' auto-approves SAFE and MEDIUM, asks for RISKY "
+        "and runs it when the answer times out or no TTY is available; 'dangerous' runs "
+        "everything. Empty selects the mode default: 'review', in both limited and full "
+        "mode.",
     )
     llm_agent_exec_timeout: int = Field(
         default=60,
@@ -436,7 +453,9 @@ class Settings(BaseSettings):
     llm_agent_exec_approval_timeout: int = Field(
         default=300,
         ge=1,
-        description="Seconds to wait for the user's approval before rejecting a command.",
+        description="Seconds to wait for the user's approval. What an expired prompt does "
+        "depends on the exec mode: 'manual' and 'review' reject the command, 'permissive' "
+        "runs it.",
     )
     llm_agent_exec_max_output_chars: int = Field(
         default=8_000,
@@ -573,9 +592,9 @@ class Settings(BaseSettings):
         description="Ask the model for a short summary of the elided turns before compacting.",
     )
     llm_context_summary_max_words: int = Field(
-        default=1000,
-        ge=50,
-        le=2_000,
+        default=4000,
+        ge=500,
+        le=10000,
         description="Word budget for the compaction summary.",
     )
     llm_context_summary_model: str = Field(
@@ -682,6 +701,19 @@ class Settings(BaseSettings):
         default_factory=list,
         description="Chat demo image sources (local paths, HTTP(S) URLs or data URLs).",
     )
+
+
+def resolve_exec_mode(settings: Settings) -> str:
+    """The effective exec authorization mode for this run.
+
+    An explicit ``llm_agent_exec_mode`` always wins. When it is unset every access mode
+    uses ``review``: the command reviewer classifies each command, auto-approves SAFE,
+    asks for MEDIUM and rejects RISKY, so no command runs unexamined and nothing runs
+    without a decision. ``permissive`` and ``dangerous`` stay opt-in.
+    """
+    if settings.llm_agent_exec_mode is not None:
+        return settings.llm_agent_exec_mode
+    return "review"
 
 
 def _layer_model_overrides(

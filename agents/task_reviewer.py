@@ -95,7 +95,11 @@ def build_task_reviewer(
     adding a capability later means adding its name to ``TASK_REVIEWER_TOOL_NAMES`` and
     passing its set here.
     """
-    file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
+    file_tools = FileTools(
+        settings.llm_agent_dir,
+        task_root=task_root,
+        access_mode=settings.llm_agent_access_mode,
+    )
     candidates = ToolSet().merge(
         file_tools.toolset(),
         checklist_tool(file_tools.sandbox, state_target),
