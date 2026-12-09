@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -1472,6 +1473,28 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
+    def test_off_mode_writes_the_task_manifest_and_the_run_record(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {})
+
+        self.assertEqual(code, 0)
+        tasks = [path for path in (self.agent_dir / "tasks").iterdir() if path.is_dir()]
+        self.assertEqual(len(tasks), 1)
+        task = tasks[0]
+        manifest = json.loads((task / "runtime" / "task.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["task_id"], task.name)
+        self.assertEqual(manifest["goal"], "build it")
+        self.assertEqual(manifest["goal_source"], "cli")
+        runs = list((task / "runtime" / "runs").glob("*.json"))
+        self.assertEqual(len(runs), 1)
+        record = json.loads(runs[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["task_id"], task.name)
+        self.assertEqual(record["prompt"], "build it")
+        self.assertEqual(manifest["latest_run"], record["run_id"])
+
     def test_only_mode_stops_after_the_plan(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
@@ -1888,6 +1911,24 @@ class ResumeIntroTests(unittest.TestCase):
 
         self.assertNotIn("message-0", text)
         self.assertIn("message-99", text)
+
+    def test_the_recorded_goal_and_last_run_are_named(self) -> None:
+        text = run_agent._resume_intro(
+            "t",
+            [],
+            has_plan=False,
+            goal="build the thing",
+            last_run={"run_id": "abc123", "status": "completed"},
+        )
+
+        self.assertIn("Original goal: build the thing", text)
+        self.assertIn("Previous run (abc123) ended completed.", text)
+
+    def test_no_goal_or_last_run_adds_no_line(self) -> None:
+        text = run_agent._resume_intro("t", [], has_plan=False)
+
+        self.assertNotIn("Original goal:", text)
+        self.assertNotIn("Previous run", text)
 
 
 class TaskReviewDispatchTests(unittest.TestCase):

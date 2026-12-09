@@ -147,6 +147,7 @@ def task_review_prompt(
     done: int = 0,
     total: int = 0,
     evidence: str = "",
+    goal: str = "",
 ) -> str:
     """The user turn handed to the reviewer: what to verify, and how to report."""
     body = evidence.strip() or "(no transcript summary available)"
@@ -155,10 +156,12 @@ def task_review_prompt(
         if evidence_target
         else ""
     )
+    goal_line = f"Goal: {goal.strip()}\n" if goal.strip() else ""
     return (
         "## Verify the plan before the run reports\n"
         "An executor agent just finished this plan. Verify the result; do not redo the work and do "
         "not create or edit files.\n\n"
+        f"{goal_line}"
         f"Plan: `{plan_target}`\n"
         f"Checklist: `{state_target}`\n"
         f"{evidence_line}"

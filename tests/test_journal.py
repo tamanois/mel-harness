@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agents.journal import Journal, read_journal  # noqa: E402
+from agents.journal import Journal, journal_runs, read_journal  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 
 
@@ -28,13 +28,52 @@ class JournalTests(unittest.TestCase):
         journal.append({"role": "tool", "tool_call_id": "1", "content": "ok"})
 
         lines = (Path(self._tmp.name) / journal.path).read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 2)
-        first = json.loads(lines[0])
-        self.assertEqual(first["role"], "assistant")
-        self.assertEqual(first["content"], "hi")
-        self.assertIn("ts", first)
-        second = json.loads(lines[1])
-        self.assertEqual(second["tool_call_id"], "1")
+        entries = [json.loads(line) for line in lines]
+        messages = [entry for entry in entries if entry.get("type") not in {"run_start", "run_end"}]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "assistant")
+        self.assertEqual(messages[0]["content"], "hi")
+        self.assertIn("ts", messages[0])
+        self.assertEqual(messages[1]["tool_call_id"], "1")
+
+    def test_run_markers_frame_the_file_and_are_not_messages(self) -> None:
+        journal = Journal(
+            self.sandbox,
+            "journal",
+            stamp="2026-01-02-030405",
+            run_id="abc123",
+            task_id="t1",
+        )
+        journal.append({"role": "user", "content": "go"})
+        journal.finish("completed")
+
+        lines = (Path(self._tmp.name) / journal.path).read_text(encoding="utf-8").splitlines()
+        entries = [json.loads(line) for line in lines]
+        self.assertEqual(entries[0]["type"], "run_start")
+        self.assertEqual(entries[0]["run_id"], "abc123")
+        self.assertEqual(entries[0]["task_id"], "t1")
+        self.assertEqual(entries[-1]["type"], "run_end")
+        self.assertEqual(entries[-1]["status"], "completed")
+        self.assertEqual([message["role"] for message in read_journal(self.sandbox, "journal")], ["user"])
+
+    def test_journal_runs_pairs_start_and_end(self) -> None:
+        first = Journal(self.sandbox, "journal", stamp="2026-01-02-030405", run_id="r1")
+        first.append({"role": "user", "content": "old"})
+        first.finish("completed")
+        second = Journal(self.sandbox, "journal", stamp="2026-01-02-030506", run_id="r2")
+        second.append({"role": "user", "content": "new"})
+        second.finish("failed")
+
+        runs = journal_runs(self.sandbox, "journal")
+
+        self.assertEqual([run["run_id"] for run in runs], ["r1", "r2"])
+        self.assertEqual([run["status"] for run in runs], ["completed", "failed"])
+        self.assertTrue(runs[0]["started_at"])
+        self.assertTrue(runs[0]["ended_at"])
+
+    def test_journal_runs_is_empty_without_a_directory(self) -> None:
+        self.assertEqual(journal_runs(self.sandbox, "missing"), [])
+        self.assertEqual(journal_runs(self.sandbox, ""), [])
 
     def test_path_is_workspace_relative(self) -> None:
         journal = Journal(self.sandbox, "journal", stamp="2026-01-02-030405")

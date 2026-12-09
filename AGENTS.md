@@ -52,7 +52,8 @@ LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
 VS Code tasks: `Run unit tests`, `Run agent (goal)`, `Run agent smoke test`, `Run demo (chat)`,
 `Run demo (stream)`, `Run demo (thinking visible)`, `Run demo (image)`.
 
-Always use the venv interpreter; never `python3` from PATH.
+Always use the venv interpreter; never `python3` from PATH. A categorized copy-paste cheatsheet of the
+run/resume/review commands lives in `commands.md`.
 
 ## Architecture map
 
@@ -61,7 +62,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `core/config.py` | `Settings` (pydantic-settings): env vars, `.env`, CLI, frozen |
 | `core/errors.py` | `LLMError` hierarchy, `LLMImageError`, `LLMToolLoopError` (partial transcript + accounting) |
 | `core/logging_setup.py` | Console + rotating dated file logging for CLI entry points |
-| `core/run_log.py` | Per-run header/footer banners (`run_id`, initial prompt, status, elapsed) |
+| `core/run_log.py` | Per-run header/footer banners (run_id, initial prompt, status, elapsed) plus the per-invocation JSON record under the task runtime |
 | `core/metrics.py` | `format_duration`, `format_usage`, `token_totals` |
 | `core/text.py` | `stringify`, `shorten`, `canonical_json` (log previews, repeat detection) |
 | `client/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
@@ -76,9 +77,9 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/browser_subagent.py` | Browser sub-agent: Playwright MCP tools plus a self-describing `browser_take_screenshot` wrapper (or `describe_image` when auto-describe is off), no writes or host reads; owns its instructions, deny policy and budgets |
 | `agents/investigator.py` | Read-only investigator sub-agent behind the `investigate` tool: allow-listed web/file tools, no writes or shell |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
-| `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
+| `agents/journal.py` | `Journal`: append-only JSONL record of every context message, framed by `run_start`/`run_end` markers; `read_journal`/`journal_runs` |
 | `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
-| `agents/tasks.py` | Task identity: shared workspace + per-task `storage/` + `runtime/`, id resolution, `bind_workspace` |
+| `agents/tasks.py` | Task identity: `runtime/task.json` manifest, per-task storage/runtime, `runtime/runs/`, id resolution, `bind_workspace` |
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
@@ -326,7 +327,8 @@ The library must stay silent when embedded — never call `configure_logging` fr
 `--resume`/`--task-id` load the existing plan, reseed the same state (ticks kept) and ignore
 `llm_agent_plan_mode` (a warning is logged for `only`/`auto`); the goal is optional, and without one
 the executor gets `CONTINUE_PROMPT` while the plan addendum stays authoritative. Every resumed
-run's first turn is prefixed by a resume orientation (`_resume_intro`): it names the task, warns
+run's first turn is prefixed by a resume orientation (`_resume_intro`): it names the task, prints the
+goal recorded in the manifest and how the previous run ended, warns
 that the workspace may already contain work, tells the executor to check the plan/state,
 `.task/evidence/`, working memory and the files before redoing anything, and appends a bounded,
 explicitly **unverified** tail of the prior journals (`read_journal` + `_run_evidence`). A new boolean
@@ -460,6 +462,22 @@ shared
 workspace elsewhere. `bind_workspace` returns a settings copy with `llm_agent_dir` pointed at the
 shared workspace; task storage is reached via the router, not the binding.
 
+**Task manifest and run records** — `runtime/task.json` (`agents/tasks.py::TaskManifest`) is the
+machine-readable identity: `task_id`, `slug`, `created_at`, the verbatim `goal` and `goal_source`,
+`workspace`, the bound `plan_file`/`plan_state`, `latest_run` and a `schema_version`. The goal is
+immutable: a resumed run with no goal keeps it, and a different goal is appended to
+`goal_amendments`; a directory that predates the manifest is backfilled once (`backfilled=true`) from
+the id it encodes. `resolve_task` writes it before the planner runs, so a failed plan phase still
+leaves identity behind; `bind_plan_to_manifest` records the plan after planning. `_latest_task_id`
+orders by manifest `updated_at` (directory-name fallback), so `--resume` continues the task worked on
+most recently, not the one created last; a same-second collision gets a `-2` suffix.
+`runtime/runs/<run_id>.json` is one record per CLI invocation: `core/run_log.py::start_record`
+writes `running` before the first turn, and `finish_record` replaces it with the overall `status`,
+`phases`, plan paths and elapsed time. `start_run`/`finish_run` share the active record's `run_id`,
+so every plan/goal/reconcile banner in one process carries the same id and appends a phase. A
+record left `running` is reported as `aborted` on read. Both writes are atomic and never fail the
+run.
+
 **Working memory, evidence and journal** — `web_fetch` persists its full payload to
 `tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns
 `{evidence_id, preview, chars, truncated}`; the sink is bound in `cli/run_agent.py` and never enters
@@ -468,7 +486,10 @@ appends a pointer, never overwrites. An overlong record is **truncated** to `MAX
 (head + ` … ` + tail) with a `WARNING`, never rejected; a `TODO` records the better options (split
 records, persist the full text to evidence and keep a pointer, per-kind/per-setting limits). `MemoryStore` and `Journal` live under the task `runtime/`,
 outside the shared workspace and the router's reach. The loop mirrors every message it
-appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`. `investigate` runs a
+appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`; the file opens with
+a `run_start` marker (run id, task id) and closes with a `run_end` marker (status), so a task that
+spans several runs stays auditable. `read_journal` filters those markers out of the message list,
+and `journal_runs` reads them as per-run metadata. `investigate` runs a
 fresh read-only `ChatSession` with the subagent budgets (per assistant turn) and no `investigate`
 tool (recursion guard); its findings are persisted by the handler, and a sub-agent that stops early
 returns `stop_reason`/`truncated` so the parent is not fooled by an empty answer. Evidence ids are

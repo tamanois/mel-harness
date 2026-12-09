@@ -272,7 +272,8 @@ Useful behaviours:
   and `_THINKING` to point it at a different endpoint.
 
 These are summarized here. `AGENTS.md` documents the internals — planning, review, context
-compaction, the file sandbox and command execution — in detail.
+compaction, the file sandbox and command execution — in detail. For a copy-paste list of the
+common run/resume/review commands, see [`commands.md`](commands.md).
 
 ## `LLMResult`
 
@@ -343,6 +344,7 @@ tools/         # web, memory, investigate, files/ (sandbox), execution/ (shell)
 cli/           # entry points: run_agent, demo, eval_agent, smoke_agent
 demo/          # demo runners and rendering
 tests/         # unittest suite, fully mocked
+commands.md    # copy-paste command cheat sheet
 ```
 
 `AGENTS.md` carries the full architecture map, the rules for where new code belongs and the
