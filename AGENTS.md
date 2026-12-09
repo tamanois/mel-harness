@@ -73,7 +73,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
 | `agents/command_reviewer.py` | Command-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_command_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
 | `agents/task_reviewer.py` | Post-run task-review Agent: read-only workspace/`.task/` verification (with the `investigate` sub-agent) plus the bound checklist tools; ticks proven work, unticks unsupported ticks, free-text assessment, and the executor feedback prompt used by `fix` mode |
-| `agents/browser_subagent.py` | Browser sub-agent: Playwright MCP tools plus `describe_image`, no writes or host reads; owns its instructions, deny policy and budgets |
+| `agents/browser_subagent.py` | Browser sub-agent: Playwright MCP tools plus a self-describing `browser_take_screenshot` wrapper (or `describe_image` when auto-describe is off), no writes or host reads; owns its instructions, deny policy and budgets |
 | `agents/investigator.py` | Read-only investigator sub-agent behind the `investigate` tool: allow-listed web/file tools, no writes or shell |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message |
@@ -83,7 +83,7 @@ Always use the venv interpreter; never `python3` from PATH.
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
 | `tools/mcp.py` | Minimal synchronous stdio MCP client: `initialize`, `tools/list`, `tools/call`, process-group `close` |
-| `tools/browser.py` | Playwright MCP browser toolset (dynamic `browser_*`) + the `browser_explore` delegation tool |
+| `tools/browser.py` | Playwright MCP browser toolset (dynamic `browser_*`), the `wrap_screenshot` auto-describe wrapper, and the `browser_explore` delegation tool |
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
@@ -217,10 +217,20 @@ when that discovery produced tools and the executor policy keeps it (a blank com
 `--llm-agent-tool-deny browser_explore`, skips the spawn entirely). The executor sees only
 `browser_explore(objective, url, context)` plus `BROWSER_DELEGATION_INSTRUCTIONS`; the raw MCP
 tools stay in the sub-agent (`agents/browser_subagent.py`: `BROWSER_SUBAGENT_INSTRUCTIONS`,
-`BROWSER_SUBAGENT_POLICY`, `build_browser_subagent`), which must screenshot and `describe_image`
-before claiming a page rendered. The sub-agent is denied writes, shell, memory, `investigate`,
-`browser_fetch` and host reads, and `browser_file_upload`/`browser_drop` are refused again at
-call time.
+`BROWSER_SUBAGENT_POLICY`, `build_browser_subagent`), which must screenshot before claiming a page
+rendered. With `llm_agent_browser_auto_describe` on (default), `wrap_screenshot` replaces
+`browser_take_screenshot` with a self-describing wrapper that requires `purpose` (+ optional
+`context`), calls the injected `describe_image` handler, and drops the separate tool; with it off,
+the old screenshot-then-`describe_image` instructions are used. Its budgets are
+`llm_agent_browser_max_loop`/`_max_calls` (20/15, per turn), and `browser_explore` logs
+`browser delegation started`/`done` (screenshots, describes, elapsed) and returns `evidence_ids`.
+`browser_explore` also takes an injected `on_event` callback; `_browser_explore_toolset` binds
+`_browser_event` so the console prints one `browser_explore →` start line and one
+`← … calls · shots · stop` completion line, while the INFO logs stay in the file (the console
+level is often WARNING). `_browser_explore_toolset` clears the server's stale `.playwright-mcp`
+scratch dir at build time.
+The sub-agent is denied writes, shell, memory, `investigate`, `browser_fetch` and host reads, and
+`browser_file_upload`/`browser_drop` are refused again at call time.
 
 **Tool shape and policy** — every tool is a `ToolSpec` (schema + handler, with the name read from
 `schema["function"]["name"]`, never repeated) and every producer returns a `ToolSet`
@@ -306,7 +316,11 @@ The library must stay silent when embedded — never call `configure_logging` fr
 `cli/run_agent.py`) — `off | only | auto | existing`. **Resume reuses the task's plan and state**:
 `--resume`/`--task-id` load the existing plan, reseed the same state (ticks kept) and ignore
 `llm_agent_plan_mode` (a warning is logged for `only`/`auto`); the goal is optional, and without one
-the executor gets `CONTINUE_PROMPT` while the plan addendum stays authoritative. A new boolean
+the executor gets `CONTINUE_PROMPT` while the plan addendum stays authoritative. Every resumed
+run's first turn is prefixed by a resume orientation (`_resume_intro`): it names the task, warns
+that the workspace may already contain work, tells the executor to check the plan/state,
+`.task/evidence/`, working memory and the files before redoing anything, and appends a bounded,
+explicitly **unverified** tail of the prior journals (`read_journal` + `_run_evidence`). A new boolean
 `llm_agent_replan` (`--replan`) regenerates the plan instead: `_plan_phase` is called with the
 existing plan as `base` (its text and progress frame `planner.replan_prompt`) and the same path as
 `target`, so `update_plan` rewrites that plan in place and `capture_plan(stale_text=…)` refuses to
@@ -354,7 +368,11 @@ already investigated; the loop then sends that one tools-withheld turn, so a lon
 with a prose assessment instead of `max_agent_loop`.
 It reads the plan, the state file and a capped summary of the executor's transcript
 (`_run_evidence`), treats the ticks as claims, verifies every step (ticked or unticked), and
-untick unproven work (`tick_checklist_item(..., checked=false)`). Its final answer is free
+untick unproven work (`tick_checklist_item(..., checked=false)`). The same prompt names the task's
+evidence directory (`llm_agent_evidence_dir`, rendered `.task/evidence/` when task storage is
+routed) so the reviewer lists it instead of guessing a path; `_task_review` prints one
+`task review (label): N/M steps ticked, verifying` line before each pass and one
+`task review (label) done: N/M steps ticked ({delta:+d}), status` line after. Its final answer is free
 prose — printed by `_report`, and fed to the executor in `fix` mode. Completion is derived from the
 state file after each pass (`checklist_status`), never parsed from the text. `review` audits once and
 reports; an incomplete state is left as-is by design. `fix` feeds the reviewer's prose back to the
@@ -392,6 +410,8 @@ earlier result unless that result was elided or a mutating tool ran since. At
 `llm_context_compact_ratio` the conversation is consolidated into a checkpoint (progress, findings,
 decisions, open questions, next actions) that is persisted through `on_compaction` **before** the
 context is rebuilt to system + first user + a notice + the last `llm_context_keep_last` turns; the
+tail may start at a `user` or `assistant` message but never a `tool` message, so a single goal
+turn with many tool groups can compact without orphaning a tool result; the
 checkpoint is free text and falls back to the prose summary, capped at
 `llm_context_summary_max_words`. `Agent.context_notes` carries the plan/state/evidence paths
 into that notice and, like `on_loop`, never enters the provider payload. Compaction that would not
@@ -500,8 +520,10 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   chat agent, not a broken one.
 - Resume never creates a second plan: `--resume`/`--task-id` reuse the existing plan and reseed the
   same state (ticks kept), and `--replan` rewrites that same plan file from the existing base. On
-  resume without a goal, `CONTINUE_PROMPT` is the first user turn. `read_journal` aggregates every
-  `journal-*.jsonl` in a task, so a resumed or review-only audit sees all runs, not just the last.
+  resume without a goal, `CONTINUE_PROMPT` is the first user turn, prefixed with the resume
+  orientation (task id, check-first instructions, unverified prior-transcript tail). `read_journal`
+  aggregates every `journal-*.jsonl` in a task, so a resumed run and a review-only audit see all
+  runs, not just the last.
 - `LOG_PAYLOADS` truncates `data:` image URLs; never log a raw base64 payload.
 - The context estimate is chars/4 and deliberately under-counts code and JSON. Preflight is a
   safety rail, not a measurement: the provider-error path compacts once and retries a single time

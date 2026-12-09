@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import atexit
 import base64
+import copy
 import logging
 import shlex
 import shutil
+import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
@@ -26,6 +29,26 @@ LOGGER = logging.getLogger(__name__)
 SCREENSHOT_HINT = (
     "Inspect a screenshot with describe_image(paths=[screenshot path], purpose='...')."
 )
+
+#: The MCP tool the auto-describe wrapper replaces.
+SCREENSHOT_TOOL_NAME = "browser_take_screenshot"
+
+
+@dataclass
+class BrowserStats:
+    """Per-delegation counters for one ``browser_explore`` run.
+
+    ``screenshots`` is filled by the screenshot sink, so the manual describe path
+    counts too; ``descriptions`` is filled only by the auto-describe wrapper. The
+    entry point resets both at the start of every delegation.
+    """
+
+    screenshots: list[str] = field(default_factory=list)
+    descriptions: list[str] = field(default_factory=list)
+
+    def reset(self) -> None:
+        self.screenshots.clear()
+        self.descriptions.clear()
 
 #: One MCP server per (command, timeout, cwd) for the life of the process: starting
 #: it is expensive, and a run builds its agent once. Tests inject ``_client_factory``
@@ -175,6 +198,97 @@ def _persist_images(
     return paths
 
 
+def _auto_describe_handler(
+    original: Callable[..., Any],
+    describe_handler: Callable[..., Any],
+    stats: BrowserStats | None,
+    *,
+    purpose: str | None = None,
+    context: str = "",
+    **arguments: Any,
+) -> dict[str, Any]:
+    """Screenshot and describe it in one call: the model no longer picks the vision step.
+
+    ``purpose``/``context`` are model-supplied but do not belong to the MCP tool, so
+    they are consumed here exactly like ``filename`` in :func:`_forward`. The raw
+    ``.playwright-mcp`` text path and the now-obsolete describe hint are dropped so the
+    model only sees the persisted evidence path and the description. A vision failure
+    is reported as ``description_error`` instead of losing the screenshot.
+    """
+    cleaned = str(purpose or "").strip()
+    if not cleaned:
+        raise ValueError(
+            "browser_take_screenshot requires a non-empty purpose for the vision reviewer"
+        )
+    result = original(**arguments)
+    result.pop("text", None)
+    result.pop("hint", None)
+    shots = list(result.get("screenshots") or [])
+    if result.get("status") != "ok" or not shots:
+        return result
+    try:
+        described = describe_handler(
+            paths=shots, purpose=cleaned, context=str(context or "").strip()
+        )
+    except Exception as exc:  # noqa: BLE001 - a tool error, not a raised failure
+        result["description_error"] = f"auto-describe failed: {exc}"
+        return result
+    result["description"] = str(described.get("description") or "")
+    if stats is not None:
+        stats.descriptions.extend(shots)
+    return result
+
+
+def wrap_screenshot(
+    toolset: ToolSet,
+    describe_handler: Callable[..., Any],
+    *,
+    stats: BrowserStats | None = None,
+) -> ToolSet:
+    """Replace ``browser_take_screenshot`` with a self-describing wrapper tool.
+
+    The new schema keeps every original parameter and adds a required ``purpose`` and
+    an optional ``context`` for the vision reviewer. The handler persists the
+    screenshot, calls ``describe_handler`` with those fields, and returns the evidence
+    path plus the description. ``describe_handler`` is injected, so this module never
+    imports the vision wiring.
+    """
+    spec = next(
+        (item for item in toolset.specs if item.name == SCREENSHOT_TOOL_NAME), None
+    )
+    if spec is None:
+        return toolset
+
+    schema = copy.deepcopy(spec.schema)
+    parameters = schema["function"].setdefault("parameters", {"type": "object"})
+    parameters.setdefault("type", "object")
+    properties = parameters.setdefault("properties", {})
+    properties["purpose"] = {
+        "type": "string",
+        "description": (
+            "What the vision reviewer must look for in this screenshot: visible text, "
+            "layout, styling, images, controls, error banners, blank areas, overlap or "
+            "clipping. Be specific; do not ask for a yes/no answer."
+        ),
+    }
+    properties["context"] = {
+        "type": "string",
+        "description": (
+            "Where this screenshot comes from (URL, page, step) and what it should "
+            "show, so the vision model can focus."
+        ),
+    }
+    required = parameters.setdefault("required", [])
+    if "purpose" not in required:
+        required.append("purpose")
+
+    handler = partial(_auto_describe_handler, spec.handler, describe_handler, stats)
+    replacement = ToolSpec.from_schema(schema, handler)
+    return ToolSet.of(
+        *(replacement if item.name == SCREENSHOT_TOOL_NAME else item for item in toolset.specs)
+    )
+
+
 BROWSER_EXPLORE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -182,8 +296,8 @@ BROWSER_EXPLORE_TOOL: dict[str, Any] = {
         "description": (
             "Delegate a browser exploration to a sub-agent that drives a real browser "
             "(navigate, click, fill, screenshot) and verifies what it sees with a vision "
-            "model. Use it to test or verify a site or UI. Only the report and "
-            "screenshot paths come back, so the caller's context stays small."
+            "model. Use it to test or verify a site or UI. Only the report and its evidence "
+            "ids (screenshot paths) come back, so the caller's context stays small."
         ),
         "parameters": {
             "type": "object",
@@ -211,37 +325,75 @@ BROWSER_EXPLORE_TOOL: dict[str, Any] = {
 }
 
 
+def _emit(
+    on_event: Callable[[dict[str, Any]], None] | None, **payload: Any
+) -> None:
+    """Notify the console observer, if any; a raising observer never breaks the run."""
+    if on_event is None:
+        return
+    try:
+        on_event(payload)
+    except Exception as exc:  # noqa: BLE001 - an observer must never break the run
+        LOGGER.warning("browser event observer failed: %s", exc)
+
+
 def browser_explore(
     runner: Callable[[str], Any],
     objective: str,
     url: str = "",
     context: str = "",
+    *,
+    stats: BrowserStats | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Run the browser sub-agent on ``objective`` and return its report."""
+    """Run the browser sub-agent on ``objective`` and return its report.
+
+    ``on_event`` receives ``{"phase": "start"|"done", ...}`` so the CLI can show the
+    delegation on the console; the library never prints on its own.
+    """
     objective = (objective or "").strip()
     if not objective:
         raise ValueError("browser_explore requires a non-empty objective")
+    url = (url or "").strip()
+    context = (context or "").strip()
     parts: list[str] = []
-    if (context or "").strip():
-        parts.append(f"Context:\n{context.strip()}")
-    if (url or "").strip():
-        parts.append(f"Start at {url.strip()}")
+    if context:
+        parts.append(f"Context:\n{context}")
+    if url:
+        parts.append(f"Start at {url}")
     parts.append(objective)
     prompt = "\n\n".join(parts)
 
+    # This is the delegation boundary: reset the counters so a reused stats object
+    # never reports another delegation's screenshots.
+    if stats is not None:
+        stats.reset()
+    _emit(on_event, phase="start", objective=objective, url=url)
+    LOGGER.info(
+        "browser delegation started objective=%r url=%r context=%s",
+        objective,
+        url,
+        "yes" if context else "no",
+    )
+    started = time.perf_counter()
     result = runner(prompt)  # a RunResult from the sub-agent session
+    elapsed = time.perf_counter() - started
+    tool_calls = int(getattr(result, "tool_calls_made", 0) or 0)
     text = str(getattr(result, "text", None) or "").strip()
     error = getattr(result, "error", None)
     status = getattr(getattr(result, "status", None), "value", None)
     stop_reason = getattr(result, "stop_reason", None)
+    stop = stop_reason or status or "?"
     truncated = status not in (None, "completed") or stop_reason is not None
+    evidence_ids = list(stats.screenshots) if stats is not None else []
     out: dict[str, Any] = {
         "report": text,
         "status": status,
         "stop_reason": stop_reason,
         "iterations": int(getattr(result, "iterations", 0) or 0),
-        "tool_calls": int(getattr(result, "tool_calls_made", 0) or 0),
+        "tool_calls": tool_calls,
         "truncated": truncated,
+        "evidence_ids": evidence_ids,
     }
     if error:
         out["error"] = str(error)
@@ -252,11 +404,41 @@ def browser_explore(
             else "The browser sub-agent stopped before finishing; narrow the objective, "
             "raise its budget, or run a smaller check."
         )
+    _emit(
+        on_event,
+        phase="done",
+        objective=objective,
+        url=url,
+        elapsed_s=elapsed,
+        tool_calls=tool_calls,
+        screenshots=len(evidence_ids),
+        describes=len(stats.descriptions) if stats is not None else 0,
+        stop=stop,
+    )
+    LOGGER.info(
+        "browser delegation done objective=%r url=%r tools=%d screenshots=%d "
+        "describes=%d elapsed=%.1fs stop=%s",
+        objective,
+        url,
+        tool_calls,
+        len(evidence_ids),
+        len(stats.descriptions) if stats is not None else 0,
+        elapsed,
+        stop,
+    )
     return out
 
 
-def browser_explore_tool(runner: Callable[[str], Any]) -> ToolSet:
-    """The ``browser_explore`` tool, bound to its sub-agent runner."""
+def browser_explore_tool(
+    runner: Callable[[str], Any],
+    *,
+    stats: BrowserStats | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> ToolSet:
+    """The ``browser_explore`` tool, bound to its sub-agent runner, stats and event sink."""
     return ToolSet.of(
-        ToolSpec.from_schema(BROWSER_EXPLORE_TOOL, partial(browser_explore, runner))
+        ToolSpec.from_schema(
+            BROWSER_EXPLORE_TOOL,
+            partial(browser_explore, runner, stats=stats, on_event=on_event),
+        )
     )

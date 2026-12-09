@@ -200,7 +200,29 @@ class TaskReviewerBuildTests(_SettingsCase):
         self.assertIn("ticked or unticked", text)
         self.assertIn("checked=false", text)
         self.assertIn("investigate", text)
+        self.assertIn("evidence directory", text)
         self.assertIn("JSON", text)  # explicitly told not to use it
+
+    def test_the_evidence_directory_reaches_the_context_notes(self) -> None:
+        agent = build_task_reviewer(
+            self._settings(),
+            plan_target=".task/plans/plan.md",
+            state_target=".task/plans/plan.state.md",
+            evidence_target=".task/evidence",
+        )
+
+        self.assertIn("Evidence: .task/evidence", agent.context_notes)
+
+    def test_no_evidence_target_leaves_the_notes_unchanged(self) -> None:
+        agent = self._build()
+
+        self.assertEqual(
+            agent.context_notes,
+            (
+                "Plan: .task/plans/plan.md",
+                "State: .task/plans/plan.state.md",
+            ),
+        )
 
     def test_the_reviewer_reads_task_plans_and_the_workspace(self) -> None:
         task_root = Path(self._tmp.name) / "task"
@@ -247,6 +269,19 @@ class TaskReviewPromptTests(unittest.TestCase):
         text = task_review_prompt("p.md", "p.state.md", done=0, total=2)
 
         self.assertIn("(no transcript summary available)", text)
+
+    def test_the_prompt_names_the_evidence_directory(self) -> None:
+        text = task_review_prompt(
+            "p.md", "p.state.md", evidence_target=".task/evidence", done=0, total=2
+        )
+
+        self.assertIn("Evidence: `.task/evidence/`", text)
+        self.assertIn("do not guess", text)
+
+    def test_the_prompt_omits_the_evidence_line_when_unset(self) -> None:
+        text = task_review_prompt("p.md", "p.state.md", done=0, total=2)
+
+        self.assertNotIn("Evidence:", text)
 
     def test_feedback_is_framed_as_input_not_commands(self) -> None:
         text = feedback_prompt("step 3 produced no report", round_number=2)

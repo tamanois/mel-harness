@@ -223,6 +223,27 @@ class CompactionTests(unittest.TestCase):
 
         _assert_paired(self, compacted)
 
+    def test_a_single_goal_turn_compacts_at_a_tool_group(self) -> None:
+        # One user goal, then two assistant/tool groups: the tail must start at the
+        # second assistant group, dropping the first, while keeping tool pairing.
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "do the whole task"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "tool_call_id": "1", "content": "first result"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "2"}]},
+            {"role": "tool", "tool_call_id": "2", "content": "second result"},
+            {"role": "assistant", "content": "done"},
+        ]
+
+        compacted = compact_history(messages, keep_last=1)
+
+        contents = "".join(str(message.get("content")) for message in compacted)
+        self.assertNotIn("first result", contents)
+        self.assertIn("second result", contents)
+        _assert_paired(self, compacted)
+        self.assertLess(len(compacted), len(messages))
+
     def test_system_message_is_not_duplicated(self) -> None:
         compacted = compact_history(self._conversation(), keep_last=50)
 

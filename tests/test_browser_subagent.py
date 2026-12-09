@@ -43,8 +43,8 @@ def _toolset(*names: str) -> ToolSet:
 
 
 class BuildBrowserSubagentTests(unittest.TestCase):
-    def test_writes_and_host_reads_are_dropped(self) -> None:
-        candidates = _toolset(
+    def _screenshot_candidates(self) -> ToolSet:
+        return _toolset(
             "browser_navigate",
             "browser_take_screenshot",
             "describe_image",
@@ -55,13 +55,48 @@ class BuildBrowserSubagentTests(unittest.TestCase):
             "browser_drop",
             "browser_fetch",
         )
-        agent = browser_subagent.build_browser_subagent(_settings(), candidates=candidates)
+
+    def test_auto_describe_wraps_the_screenshot_and_drops_describe_image(self) -> None:
+        agent = browser_subagent.build_browser_subagent(
+            _settings(), candidates=self._screenshot_candidates()
+        )
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
-        self.assertEqual(
-            names, ["browser_navigate", "browser_take_screenshot", "describe_image"]
+        self.assertEqual(names, ["browser_navigate", "browser_take_screenshot"])
+        self.assertNotIn("describe_image", names)
+        screenshot = next(
+            tool
+            for tool in agent.tools or []
+            if tool["function"]["name"] == "browser_take_screenshot"
         )
-        self.assertEqual(set(agent.handlers or {}), set(names))
+        parameters = screenshot["function"]["parameters"]
+        self.assertIn("purpose", parameters["properties"])
+        self.assertIn("context", parameters["properties"])
+        self.assertEqual(parameters["required"], ["purpose"])
+
+    def test_manual_mode_keeps_the_separate_describe_image(self) -> None:
+        agent = browser_subagent.build_browser_subagent(
+            _settings(llm_agent_browser_auto_describe=False),
+            candidates=self._screenshot_candidates(),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("browser_take_screenshot", names)
+        self.assertIn("describe_image", names)
+        self.assertIn("describe_image", agent.instructions)
+        self.assertIn("browser_snapshot alone", agent.instructions)
+        self.assertIn("DETAILED description", agent.instructions)
+
+    def test_auto_describe_instructions_are_dom_first(self) -> None:
+        agent = browser_subagent.build_browser_subagent(
+            _settings(), candidates=self._screenshot_candidates()
+        )
+
+        self.assertIn("browser_take_screenshot", agent.instructions)
+        self.assertIn("browser_snapshot", agent.instructions)
+        self.assertIn("purpose", agent.instructions)
+        self.assertIn("page shows as data", agent.instructions)
+        self.assertNotIn("describe_image", agent.instructions)
 
     def test_deny_reaches_the_browser_subagent(self) -> None:
         candidates = _toolset("browser_navigate", "describe_image")
@@ -76,8 +111,8 @@ class BuildBrowserSubagentTests(unittest.TestCase):
     def test_budgets_and_max_tokens_come_from_the_settings(self) -> None:
         agent = browser_subagent.build_browser_subagent(
             _settings(
-                llm_agent_subagent_max_loop=7,
-                llm_agent_subagent_max_calls=5,
+                llm_agent_browser_max_loop=7,
+                llm_agent_browser_max_calls=5,
                 llm_agent_subagent_max_tokens=321,
             ),
             candidates=_toolset("browser_navigate"),
@@ -86,6 +121,7 @@ class BuildBrowserSubagentTests(unittest.TestCase):
         self.assertEqual(agent.model_kwargs["max_agent_loop"], 7)
         self.assertEqual(agent.model_kwargs["max_tool_calls_per_loop"], 5)
         self.assertEqual(agent.model_kwargs["max_tokens"], 321)
+        self.assertIn("final_turn", agent.model_kwargs)
 
     def test_unset_max_tokens_sends_none(self) -> None:
         agent = browser_subagent.build_browser_subagent(
@@ -94,22 +130,12 @@ class BuildBrowserSubagentTests(unittest.TestCase):
 
         self.assertIsNone(agent.model_kwargs["max_tokens"])
 
-    def test_instructions_own_the_screenshot_rule(self) -> None:
-        agent = browser_subagent.build_browser_subagent(
-            _settings(), candidates=_toolset("browser_navigate")
-        )
-
-        self.assertIn("browser_take_screenshot", agent.instructions)
-        self.assertIn("describe_image", agent.instructions)
-        self.assertIn("browser_snapshot alone", agent.instructions)
-        self.assertIn("DETAILED description", agent.instructions)
-        self.assertIn("page shows as data", agent.instructions)
-
-    def test_empty_candidates_leave_a_plain_chat_agent(self) -> None:
+    def test_a_plain_chat_fallback_gets_no_final_turn(self) -> None:
         agent = browser_subagent.build_browser_subagent(_settings(), candidates=ToolSet())
 
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
+        self.assertNotIn("final_turn", agent.model_kwargs)
 
 
 if __name__ == "__main__":

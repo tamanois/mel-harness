@@ -208,6 +208,110 @@ class BrowserToolsTests(unittest.TestCase):
         self.assertIn("crash", result["error"])
 
 
+class AutoDescribeWrapperTests(unittest.TestCase):
+    SHOT_TOOL = {
+        "name": "browser_take_screenshot",
+        "description": "Take a screenshot",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"fullPage": {"type": "boolean"}},
+        },
+    }
+
+    def _wrapped(self, *, describe=None, stats=None):
+        results = {
+            "browser_take_screenshot": {
+                "content": [
+                    {"type": "text", "text": "shot at .playwright-mcp/page-1.png"},
+                    {"type": "image", "data": base64.b64encode(PNG_BYTES).decode()},
+                ],
+                "isError": False,
+            }
+        }
+        saved: list[bytes] = []
+
+        def sink(png: bytes) -> str:
+            saved.append(png)
+            return "evidence/shot-1.png"
+
+        toolset, captured = _build([self.SHOT_TOOL], results=results, sink=sink)
+        describe = describe or (lambda **kwargs: {"description": "a big heading"})
+        wrapped = browser_module.wrap_screenshot(toolset, describe, stats=stats)
+        return wrapped, captured, saved
+
+    def test_schema_gains_purpose_and_context(self) -> None:
+        wrapped, _captured, _saved = self._wrapped()
+
+        function = wrapped.schemas[0]["function"]
+        self.assertIn("purpose", function["parameters"]["properties"])
+        self.assertIn("context", function["parameters"]["properties"])
+        self.assertIn("purpose", function["parameters"]["required"])
+        # The original MCP parameters are preserved.
+        self.assertIn("fullPage", function["parameters"]["properties"])
+
+    def test_handler_describes_and_drops_the_scratch_path(self) -> None:
+        calls: list[dict] = []
+
+        def describe(**kwargs):
+            calls.append(kwargs)
+            return {"description": "a big heading"}
+
+        wrapped, captured, saved = self._wrapped(describe=describe)
+        result = wrapped.handlers["browser_take_screenshot"](
+            purpose="read the heading", context="home page"
+        )
+
+        self.assertEqual(result["description"], "a big heading")
+        self.assertEqual(result["screenshots"], ["evidence/shot-1.png"])
+        self.assertNotIn("text", result)
+        self.assertNotIn("hint", result)
+        self.assertEqual(saved, [PNG_BYTES])
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "paths": ["evidence/shot-1.png"],
+                    "purpose": "read the heading",
+                    "context": "home page",
+                }
+            ],
+        )
+        # purpose/context are harness-only and never reach the MCP server.
+        self.assertEqual(captured["client"].calls, [("browser_take_screenshot", {})])
+
+    def test_describe_failure_keeps_the_screenshot(self) -> None:
+        stats = browser_module.BrowserStats()
+
+        def describe(**kwargs):
+            raise RuntimeError("vision down")
+
+        wrapped, _captured, _saved = self._wrapped(describe=describe, stats=stats)
+        result = wrapped.handlers["browser_take_screenshot"](purpose="x")
+
+        self.assertEqual(result["screenshots"], ["evidence/shot-1.png"])
+        self.assertIn("vision down", result["description_error"])
+        self.assertEqual(stats.descriptions, [])
+
+    def test_blank_purpose_is_rejected(self) -> None:
+        wrapped, _captured, _saved = self._wrapped()
+
+        with self.assertRaises(ValueError):
+            wrapped.handlers["browser_take_screenshot"](purpose="   ")
+
+    def test_stats_accumulate_described_paths(self) -> None:
+        stats = browser_module.BrowserStats()
+        wrapped, _captured, _saved = self._wrapped(stats=stats)
+
+        wrapped.handlers["browser_take_screenshot"](purpose="x")
+
+        self.assertEqual(stats.descriptions, ["evidence/shot-1.png"])
+
+    def test_wrap_without_the_screenshot_tool_is_a_noop(self) -> None:
+        toolset, _captured = _build([NAV_TOOL])
+
+        self.assertIs(browser_module.wrap_screenshot(toolset, lambda **kwargs: {}), toolset)
+
+
 class BrowserExploreTests(unittest.TestCase):
     def test_schema_name_and_required_fields(self) -> None:
         function = BROWSER_EXPLORE_TOOL["function"]
@@ -295,6 +399,86 @@ class BrowserExploreTests(unittest.TestCase):
             browser_explore_tool(lambda prompt: "x").handlers["browser_explore"](
                 objective="   "
             )
+
+    def test_returns_the_delegation_evidence_ids(self) -> None:
+        stats = browser_module.BrowserStats()
+
+        def runner(prompt: str) -> RunResult:
+            stats.screenshots.extend(["evidence/a.png", "evidence/b.png"])
+            return RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        handler = browser_explore_tool(runner, stats=stats).handlers["browser_explore"]
+        result = handler(objective="check")
+
+        self.assertEqual(result["evidence_ids"], ["evidence/a.png", "evidence/b.png"])
+
+    def test_resets_the_stats_per_delegation(self) -> None:
+        stats = browser_module.BrowserStats()
+        stats.screenshots.append("stale.png")
+
+        def runner(prompt: str) -> RunResult:
+            stats.screenshots.append("fresh.png")
+            return RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        handler = browser_explore_tool(runner, stats=stats).handlers["browser_explore"]
+        result = handler(objective="check")
+
+        self.assertEqual(result["evidence_ids"], ["fresh.png"])
+
+    def test_logs_the_delegation_start_and_done(self) -> None:
+        stats = browser_module.BrowserStats()
+
+        def runner(prompt: str) -> RunResult:
+            stats.screenshots.append("evidence/a.png")
+            stats.descriptions.append("evidence/a.png")
+            return RunResult(
+                status=RunStatus.COMPLETED, text="ok", tool_calls_made=2
+            )
+
+        handler = browser_explore_tool(runner, stats=stats).handlers["browser_explore"]
+        with self.assertLogs("tools.browser", level="INFO") as logs:
+            handler(objective="check", url="https://example.com")
+
+        joined = "\n".join(logs.output)
+        self.assertIn("browser delegation started", joined)
+        self.assertIn("browser delegation done", joined)
+        self.assertIn("screenshots=1", joined)
+        self.assertIn("describes=1", joined)
+
+    def test_on_event_reports_start_and_done(self) -> None:
+        events: list[dict] = []
+        stats = browser_module.BrowserStats()
+
+        def runner(prompt: str) -> RunResult:
+            stats.screenshots.append("evidence/a.png")
+            return RunResult(status=RunStatus.COMPLETED, text="ok", tool_calls_made=3)
+
+        handler = browser_explore_tool(
+            runner, stats=stats, on_event=events.append
+        ).handlers["browser_explore"]
+        handler(objective="check the pricing page", url="https://example.com/pricing")
+
+        self.assertEqual([event["phase"] for event in events], ["start", "done"])
+        self.assertEqual(events[0]["objective"], "check the pricing page")
+        self.assertEqual(events[0]["url"], "https://example.com/pricing")
+        done = events[1]
+        self.assertEqual(done["tool_calls"], 3)
+        self.assertEqual(done["screenshots"], 1)
+        self.assertEqual(done["stop"], "completed")
+        self.assertGreaterEqual(done["elapsed_s"], 0.0)
+
+    def test_a_raising_event_observer_does_not_break_the_delegation(self) -> None:
+        def boom(event: dict) -> None:
+            raise RuntimeError("console exploded")
+
+        handler = browser_explore_tool(
+            lambda prompt: RunResult(status=RunStatus.COMPLETED, text="ok"),
+            on_event=boom,
+        ).handlers["browser_explore"]
+
+        result = handler(objective="check")
+
+        self.assertEqual(result["status"], "completed")
 
     def test_a_failed_subagent_is_marked_truncated(self) -> None:
         def runner(prompt: str) -> RunResult:

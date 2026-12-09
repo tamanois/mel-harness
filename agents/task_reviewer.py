@@ -50,6 +50,8 @@ TASK_REVIEWER_INSTRUCTIONS = (
     "You have read-only file tools for the shared workspace and this task's plan storage, the bound "
     "checklist tools for the plan's state file, the investigate tool for a focused read-only "
     "deep dive, and describe_image for inspecting an image the evidence refers to. "
+    "Evidence files live in the evidence directory named in the task prompt; list that directory "
+    "when you need them instead of guessing a path. "
     "Read the plan, then call checklist_status() to list every step with its index and tick state. "
     "The tick marks are the executor's claims, not proof: verify every step, ticked or unticked, "
     "against the run evidence and the workspace. Untick a step whose evidence is missing or wrong "
@@ -78,6 +80,7 @@ def build_task_reviewer(
     *,
     plan_target: str,
     state_target: str,
+    evidence_target: str = "",
     task_root: str | Path | None = None,
     extra_toolsets: Sequence[ToolSet] = (),
 ) -> Agent:
@@ -124,26 +127,41 @@ def build_task_reviewer(
         instructions=TASK_REVIEWER_INSTRUCTIONS,
         toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
-        context_notes=(f"Plan: {plan_target}", f"State: {state_target}"),
+        context_notes=_reviewer_notes(plan_target, state_target, evidence_target),
     )
+
+
+def _reviewer_notes(plan_target: str, state_target: str, evidence_target: str) -> tuple[str, ...]:
+    """Compaction hints: where the plan, its state and the evidence live."""
+    notes = [f"Plan: {plan_target}", f"State: {state_target}"]
+    if evidence_target:
+        notes.append(f"Evidence: {evidence_target}")
+    return tuple(notes)
 
 
 def task_review_prompt(
     plan_target: str,
     state_target: str,
     *,
+    evidence_target: str = "",
     done: int = 0,
     total: int = 0,
     evidence: str = "",
 ) -> str:
     """The user turn handed to the reviewer: what to verify, and how to report."""
     body = evidence.strip() or "(no transcript summary available)"
+    evidence_line = (
+        f"Evidence: `{evidence_target}/` (list this directory; do not guess an evidence path)\n"
+        if evidence_target
+        else ""
+    )
     return (
         "## Verify the plan before the run reports\n"
         "An executor agent just finished this plan. Verify the result; do not redo the work and do "
         "not create or edit files.\n\n"
         f"Plan: `{plan_target}`\n"
         f"Checklist: `{state_target}`\n"
+        f"{evidence_line}"
         f"Progress before this check: {done}/{total} steps ticked.\n\n"
         "1. Read the plan with read_file, then call checklist_status() to list every step, its "
         "index and whether it is ticked.\n"

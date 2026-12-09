@@ -117,6 +117,13 @@ class Settings(BaseSettings):
         gt=0,
         description="Seconds one browser tool call may take before it is aborted.",
     )
+    llm_agent_browser_auto_describe: bool = Field(
+        default=True,
+        description="After every browser screenshot, run the vision reviewer automatically and "
+        "return the description with the screenshot path. The browser sub-agent then calls only "
+        "browser_take_screenshot (with a required purpose) and no longer calls describe_image. "
+        "Set false to keep the separate describe_image step.",
+    )
 
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
@@ -550,7 +557,7 @@ class Settings(BaseSettings):
         description="Compact the conversation once the estimated prompt reaches this fraction of the budget.",
     )
     llm_context_elide_ratio: float = Field(
-        default=0.6,
+        default=0.9,
         ge=0.0,
         le=1.0,
         description="Elide old tool results only once the estimated prompt reaches this fraction of the "
@@ -630,6 +637,18 @@ class Settings(BaseSettings):
         ge=0,
         description="Completion token cap for one sub-agent turn; 0 sends no max_tokens "
         "(unlimited) and overrides any global DEFAULT_MAX_TOKENS.",
+    )
+    llm_agent_browser_max_loop: int = Field(
+        default=20,
+        ge=1,
+        description="Assistant turns the browser sub-agent may take; kept separate from the "
+        "generic delegated-investigation budget.",
+    )
+    llm_agent_browser_max_calls: int = Field(
+        default=15,
+        ge=1,
+        description="Tool executions the browser sub-agent may make per assistant turn (the cap "
+        "resets each turn); kept separate from the generic sub-agent budget.",
     )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------

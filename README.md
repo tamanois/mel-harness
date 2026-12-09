@@ -85,6 +85,16 @@ Two independent browser paths:
   the tool is left out with one warning instead of failing the run.
   The executor gets one `browser_explore(objective, url, context)` tool; the ~25 MCP tools and
   the screenshot review live in a sub-agent, so their output never enters the executor's context.
+  By default (`LLM_AGENT_BROWSER_AUTO_DESCRIBE=true`) every `browser_take_screenshot` call also
+  runs the vision reviewer: the sub-agent passes a required `purpose` (and optional `context`) and
+  gets back the screenshot's evidence path plus its description in one call, so the separate
+  `describe_image` tool is not offered to it. Set it to `false` to keep the two steps separate.
+  `LLM_AGENT_BROWSER_MAX_LOOP` (20) and `LLM_AGENT_BROWSER_MAX_CALLS` (15) budget the browser
+  sub-agent independently of the generic sub-agent. Each delegation logs a
+  `browser delegation started` / `browser delegation done` line (screenshots, descriptions,
+  elapsed), and the server's stale `.playwright-mcp` scratch directory is cleared at run start.
+  The console also shows one concise start line (the objective) and one completion line
+  (duration, tool calls, screenshots, stop reason) per delegation.
 
   Screenshot verification needs a multimodal vision endpoint:
 
@@ -250,7 +260,8 @@ Useful behaviours:
   targets a specific task (it implies resume). `--replan` regenerates the plan instead of reusing it.
 - **Review.** `--review-only` audits an existing task without running the goal; with
   `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` a read-only reviewer verifies the ticks and, in `fix`
-  mode, feeds unfinished work back to the executor.
+  mode, feeds unfinished work back to the executor. The console prints a `task review … verifying`
+  line when it starts and a `task review … done: N/M steps ticked` line when it finishes.
 - **Shell.** `LLM_AGENT_EXEC_MODE` enables `exec_command` and the background `job` tool: `manual`
   asks for each command, `review` auto-approves SAFE commands, `dangerous` skips approval and
   `disabled` hides the tool.

@@ -185,8 +185,10 @@ def compact_history(
 ) -> list[dict[str, Any]]:
     """Keep the system message, the first user turn, a notice, and a safe tail.
 
-    The tail starts on a ``user`` message, so a run of assistant/tool messages is
-    never cut in half and no ``tool_call_id`` is orphaned.
+    The tail starts on a ``user`` or ``assistant`` message, never a ``tool`` message,
+    so a tool result is never separated from the assistant call that produced it and
+    no ``tool_call_id`` is orphaned. Allowing an assistant start means one goal turn —
+    a single user message followed by many tool groups — can compact too.
     """
     system = [dict(message) for message in messages if message.get("role") == "system"]
     first_user = next(
@@ -194,7 +196,7 @@ def compact_history(
     )
 
     start = max(0, len(messages) - keep_last * 2)
-    while start > 0 and messages[start].get("role") != "user":
+    while start > 0 and messages[start].get("role") not in ("user", "assistant"):
         start -= 1
     tail = [dict(message) for message in messages[start:] if message.get("role") != "system"]
 

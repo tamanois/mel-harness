@@ -118,6 +118,7 @@ class BuildAgentTests(unittest.TestCase):
         settings = _settings(
             llm_agent_dir=self.agent_dir,
             browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+            llm_agent_browser_auto_describe=False,
         )
         with mock.patch.object(
             run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
@@ -552,6 +553,7 @@ class SubagentPolicyTests(unittest.TestCase):
         settings = _settings(
             llm_agent_dir=self.agent_dir,
             browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+            llm_agent_browser_auto_describe=False,
         )
         fake = ToolSet.of(
             *[
@@ -598,6 +600,53 @@ class SubagentPolicyTests(unittest.TestCase):
             "browser_drop",
         ):
             self.assertNotIn(forbidden, names)
+
+    def test_browser_subagent_auto_describes_and_drops_describe_image(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@latest --browser chromium",
+        )
+        fake = ToolSet.of(
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "browser_take_screenshot",
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+        )
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        agent = run_agent._browser_agent(settings, file_tools, evidence, fake)
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("browser_take_screenshot", names)
+        self.assertNotIn("describe_image", names)
+        self.assertNotIn("describe_image", agent.instructions)
+        self.assertIn("purpose", agent.instructions)
+
+    def test_stale_playwright_artifacts_are_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(
+                llm_agent_dir=tmp,
+                browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+            )
+            stale = Path(tmp) / ".playwright-mcp"
+            stale.mkdir()
+            (stale / "page-1.png").write_bytes(b"old")
+            file_tools = FileTools(settings.llm_agent_dir)
+            evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+
+            with mock.patch.object(
+                run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+            ):
+                run_agent._browser_explore_toolset(settings, file_tools, evidence)
+
+            self.assertFalse(stale.exists())
 
 
 class CommandReviewerWiringTests(unittest.TestCase):
@@ -1618,8 +1667,12 @@ class ResumeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         plan_phase.assert_not_called()
         self.assertIn("## Plan to implement", build.call_args.kwargs["extra_instructions"])
-        # No goal given: the executor is told to continue the plan from the state file.
-        self.assertEqual(self.turns[0]["text"], run_agent.CONTINUE_PROMPT)
+        # No goal given: the executor is told to continue the plan from the state file,
+        # after a resume intro that names the task and says to check what already exists.
+        first_turn = self.turns[0]["text"]
+        self.assertIn(run_agent.CONTINUE_PROMPT, first_turn)
+        self.assertIn("resuming task", first_turn)
+        self.assertIn("check what exists", first_turn)
 
     def test_resume_with_no_plan_and_no_goal_refuses_to_run(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
@@ -1643,7 +1696,26 @@ class ResumeDispatchTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
-        self.assertEqual(self.turns[0]["text"], "finish it")
+        self.assertIn("finish it", self.turns[0]["text"])
+        self.assertIn("resuming task", self.turns[0]["text"])
+
+    def test_resume_orientation_carries_the_prior_transcript(self) -> None:
+        prior = [
+            {"role": "assistant", "content": "I already fixed the hooks ordering bug."},
+            {"role": "user", "content": "continue"},
+        ]
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=self._plan()), \
+                mock.patch.object(run_agent, "read_journal", return_value=prior), \
+                mock.patch.object(run_agent, "_reconcile", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings(llm_agent_plan_mode="off"), {})
+
+        self.assertEqual(code, 0)
+        first_turn = self.turns[0]["text"]
+        self.assertIn("UNVERIFIED", first_turn)
+        self.assertIn("hooks ordering bug", first_turn)
 
     def test_replan_rewrites_the_same_plan_file_from_the_existing_base(self) -> None:
         plan = self._plan()
@@ -1689,6 +1761,59 @@ class ResumeDispatchTests(unittest.TestCase):
         self.assertTrue(run_agent._resume_requested(_settings(llm_agent_task_id="abc")))
         self.assertTrue(run_agent._resume_requested(_settings(llm_agent_resume=True)))
         self.assertFalse(run_agent._resume_requested(_settings()))
+
+
+class ResumeIntroTests(unittest.TestCase):
+    """The resume orientation names the task and tells the executor to check first."""
+
+    def test_non_resume_returns_the_turn_unchanged(self) -> None:
+        self.assertEqual(
+            run_agent._first_turn(
+                "do it", resume=False, task_id="t", prior_messages=[], has_plan=False
+            ),
+            "do it",
+        )
+
+    def test_resume_names_the_task_and_says_to_check_first(self) -> None:
+        text = run_agent._first_turn(
+            "do it",
+            resume=True,
+            task_id="2026-01-01-000000-x",
+            prior_messages=[],
+            has_plan=True,
+        )
+
+        self.assertIn("resuming task `2026-01-01-000000-x`", text)
+        self.assertIn("check what exists", text)
+        self.assertIn(".task/evidence/", text)
+        self.assertTrue(text.endswith("do it"))
+
+    def test_resume_without_a_plan_points_at_the_workspace(self) -> None:
+        text = run_agent._resume_intro("t", [], has_plan=False)
+
+        self.assertIn("list the workspace", text)
+        self.assertNotIn("plan state above", text)
+
+    def test_prior_transcript_is_labelled_unverified(self) -> None:
+        text = run_agent._resume_intro(
+            "t", [{"role": "assistant", "content": "fixed the bug"}], has_plan=False
+        )
+
+        self.assertIn("UNVERIFIED", text)
+        self.assertIn("fixed the bug", text)
+
+    def test_empty_prior_transcript_adds_no_block(self) -> None:
+        text = run_agent._resume_intro("t", [], has_plan=False)
+
+        self.assertNotIn("UNVERIFIED", text)
+
+    def test_only_the_transcript_tail_is_included(self) -> None:
+        prior = [{"role": "assistant", "content": f"message-{i}"} for i in range(100)]
+
+        text = run_agent._resume_intro("t", prior, has_plan=False)
+
+        self.assertNotIn("message-0", text)
+        self.assertIn("message-99", text)
 
 
 class TaskReviewDispatchTests(unittest.TestCase):
@@ -1775,6 +1900,24 @@ class TaskReviewDispatchTests(unittest.TestCase):
         self.assertEqual(fixes, [])
         self.assertEqual([label for label, _ in phases], ["review"])
         reconcile.assert_not_called()
+
+    def test_review_prints_start_and_done_lines(self) -> None:
+        _phases, _reviews, _fixes, _reconcile, out = self._run(
+            [("all verified", RunStatus.COMPLETED, None)],
+        )
+
+        self.assertIn("task review (review): 0/2 steps ticked, verifying", out)
+        self.assertIn(
+            "task review (review) done: 0/2 steps ticked (+0), completed", out
+        )
+
+    def test_the_review_prompt_names_the_evidence_directory(self) -> None:
+        _phases, reviews, _fixes, _reconcile, _out = self._run(
+            [("all verified", RunStatus.COMPLETED, None)],
+        )
+
+        self.assertIn("Evidence: `evidence/`", reviews[0]["prompt"])
+        self.assertIn("do not guess", reviews[0]["prompt"])
 
     def test_review_mode_leaves_an_incomplete_audit_as_is(self) -> None:
         phases, _, fixes, reconcile, _ = self._run(
@@ -2386,6 +2529,43 @@ class AgentMaxTokensWiringTests(unittest.TestCase):
         agent = run_agent._investigator_agent(settings, file_tools, evidence)
 
         self.assertEqual(agent.model_kwargs["max_tokens"], 1234)
+
+
+class BrowserConsoleTests(unittest.TestCase):
+    """The browser delegation prints one concise start line and one done line."""
+
+    def test_the_event_printer_is_one_line_each(self) -> None:
+        with redirect_stdout(io.StringIO()) as out:
+            run_agent._browser_event(
+                {"phase": "start", "objective": "check the pricing page", "url": "https://x"}
+            )
+            run_agent._browser_event(
+                {
+                    "phase": "done",
+                    "elapsed_s": 18.4,
+                    "tool_calls": 12,
+                    "screenshots": 3,
+                    "stop": "completed",
+                }
+            )
+
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("browser_explore", lines[0])
+        self.assertIn("check the pricing page", lines[0])
+        self.assertIn("https://x", lines[0])
+        self.assertIn("18.4s", lines[1])
+        self.assertIn("12 calls", lines[1])
+        self.assertIn("3 shots", lines[1])
+        self.assertIn("completed", lines[1])
+
+    def test_a_long_objective_is_shortened(self) -> None:
+        with redirect_stdout(io.StringIO()) as out:
+            run_agent._browser_event(
+                {"phase": "start", "objective": "x" * 400, "url": ""}
+            )
+
+        self.assertNotIn("x" * 400, out.getvalue())
 
 
 if __name__ == "__main__":

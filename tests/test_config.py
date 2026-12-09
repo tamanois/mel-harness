@@ -691,7 +691,7 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_context_tokens, 131_072)
         self.assertEqual(settings.llm_context_reserve_tokens, 4_096)
         self.assertEqual(settings.llm_context_compact_ratio, 0.75)
-        self.assertEqual(settings.llm_context_elide_ratio, 0.6)
+        self.assertEqual(settings.llm_context_elide_ratio, 0.9)
         self.assertEqual(settings.llm_context_keep_last, 10)
         self.assertEqual(settings.llm_context_summary_max_words, 1000)
         self.assertEqual(settings.llm_context_summary_model, "")
@@ -740,13 +740,19 @@ class BrowserSettingsTests(unittest.TestCase):
         )
         self.assertTrue(settings.browser_headless)
         self.assertEqual(settings.browser_timeout, 120.0)
+        self.assertTrue(settings.llm_agent_browser_auto_describe)
+        self.assertEqual(settings.llm_agent_browser_max_loop, 20)
+        self.assertEqual(settings.llm_agent_browser_max_calls, 15)
 
     def test_browser_settings_parse_from_env_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"
             env_file.write_text(
                 "API_KEY=none\nBROWSER_MCP_COMMAND=node /opt/mcp/cli.js\n"
-                "BROWSER_HEADLESS=false\nBROWSER_TIMEOUT=30\n",
+                "BROWSER_HEADLESS=false\nBROWSER_TIMEOUT=30\n"
+                "LLM_AGENT_BROWSER_AUTO_DESCRIBE=false\n"
+                "LLM_AGENT_BROWSER_MAX_LOOP=9\n"
+                "LLM_AGENT_BROWSER_MAX_CALLS=4\n",
                 encoding="utf-8",
             )
             with mock.patch.dict(os.environ, {}, clear=True):
@@ -755,6 +761,9 @@ class BrowserSettingsTests(unittest.TestCase):
         self.assertEqual(settings.browser_mcp_command, "node /opt/mcp/cli.js")
         self.assertFalse(settings.browser_headless)
         self.assertEqual(settings.browser_timeout, 30.0)
+        self.assertFalse(settings.llm_agent_browser_auto_describe)
+        self.assertEqual(settings.llm_agent_browser_max_loop, 9)
+        self.assertEqual(settings.llm_agent_browser_max_calls, 4)
 
     def test_browser_timeout_must_be_positive(self) -> None:
         with self.assertRaises(ValidationError):
