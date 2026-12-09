@@ -1031,5 +1031,47 @@ class UpdatePlanToolTests(unittest.TestCase):
         self.assertTrue(self.path.is_file())
 
 
+class FullAccessFileToolsTests(unittest.TestCase):
+    """In full mode the same tools accept absolute paths and '..' anywhere."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.files = FileTools(self.base / "workspace", access_mode="full")
+
+    def test_absolute_paths_round_trip(self) -> None:
+        target = self.base / "outside" / "note.txt"
+
+        self.files.write_file(str(target), "hello")
+
+        self.assertEqual(self.files.read_file(str(target))["content"], "hello")
+
+    def test_parent_traversal_is_allowed(self) -> None:
+        self.files.write_file("../note.txt", "hello")
+
+        self.assertTrue((self.base / "note.txt").is_file())
+
+    def test_absolute_result_renders_as_an_absolute_path(self) -> None:
+        self.files.write_file(str(self.base / "outside.txt"), "x")
+
+        result = self.files.list_files(str(self.base))
+
+        self.assertEqual(result["path"], str(self.base))
+
+    def test_schema_advertises_absolute_paths(self) -> None:
+        schema = {tool["function"]["name"]: tool for tool in self.files.tools}["read_file"]
+        description = schema["function"]["parameters"]["properties"]["path"]["description"]
+
+        self.assertIn("absolute", description)
+
+    def test_limited_schema_stays_relative(self) -> None:
+        limited = FileTools(self.base / "limited")
+        schema = {tool["function"]["name"]: tool for tool in limited.tools}["read_file"]
+        description = schema["function"]["parameters"]["properties"]["path"]["description"]
+
+        self.assertNotIn("absolute", description)
+
+
 if __name__ == "__main__":
     unittest.main()

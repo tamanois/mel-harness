@@ -99,6 +99,24 @@ class BuildAgentTests(unittest.TestCase):
         # Every declared schema needs a handler or complete() raises ValueError.
         self.assertEqual(set(agent.handlers or {}), set(names))
 
+    def test_limited_instructions_forbid_absolute_paths(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited"),
+            runtime_root=Path(self._tmp.name),
+        )
+
+        self.assertIn("never attempt absolute paths", agent.instructions)
+        self.assertIn("create a dedicated folder", agent.instructions)
+
+    def test_full_access_instructions_allow_absolute_paths(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full"),
+            runtime_root=Path(self._tmp.name),
+        )
+
+        self.assertIn("absolute paths anywhere on the system", agent.instructions)
+        self.assertIn("create a dedicated folder", agent.instructions)
+
     def test_browser_explore_is_offered_when_the_command_is_set(self) -> None:
         with mock.patch.object(
             run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
@@ -382,12 +400,18 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_instructions_default_and_override(self) -> None:
         self.assertEqual(
-            build_agent(_settings(llm_agent_dir=self.agent_dir)).instructions,
+            build_agent(
+                _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited")
+            ).instructions,
             DEFAULT_INSTRUCTIONS,
         )
         self.assertEqual(
             build_agent(
-                _settings(llm_agent_dir=self.agent_dir, llm_agent_instructions="Be terse"),
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    llm_agent_access_mode="limited",
+                    llm_agent_instructions="Be terse",
+                ),
             ).instructions,
             "Be terse",
         )
@@ -727,7 +751,7 @@ class BuildSessionTests(unittest.TestCase):
 
     def test_extra_instructions_reach_the_executor_agent(self) -> None:
         session = build_session(
-            _settings(llm_agent_dir=self.agent_dir),
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited"),
             extra_instructions="## Plan\nfollow it",
         )
         self.assertTrue(session.agent.instructions.endswith("## Plan\nfollow it"))

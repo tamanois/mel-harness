@@ -93,6 +93,8 @@ Rules:
 - Do not execute the plan: the plan is your only output.
 - Do not ask questions; record open points under Risks.
 - Be concrete. Another agent must be able to execute the steps line by line.
+- Name the output folder the steps will write into, reusing a matching existing workspace
+  folder when one fits (If the content is not for a completely different subject), so the executor keeps this task's files together.
 """
 
 
@@ -599,7 +601,11 @@ def build_planner(
     settings: Settings, *, plan_target: str, task_root: str | Path | None = None
 ) -> Agent:
     """Read-only planning agent whose single write, ``update_plan``, is the plan file."""
-    file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
+    file_tools = FileTools(
+        settings.llm_agent_dir,
+        task_root=task_root,
+        access_mode=settings.llm_agent_access_mode,
+    )
     candidates = clock_tool().merge(
         web_tools(
             settings.web_search_url,

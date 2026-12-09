@@ -20,7 +20,7 @@ from core import prompt as prompt_io
 from core.config import Settings
 from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
-from tools.files.paths import PathSandbox
+from tools.files.paths import FullSandbox, PathSandbox
 
 
 def _popen(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock:
@@ -255,6 +255,25 @@ class ExecHandlerTests(unittest.TestCase):
         popen.assert_not_called()
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "execution_disabled")
+
+    def test_sudo_is_blocked_before_any_approval(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("a blocked command must not ask the user")
+
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(command="sudo whoami", mode="dangerous", prompt=prompt)
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "privilege_escalation_blocked")
+
+    def test_a_filename_containing_sudo_is_not_escalation(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ):
+            result = self._call(command="cat /etc/sudoers", mode="dangerous")
+
+        self.assertEqual(result["status"], "completed")
 
     # --- validation and execution outcomes -----------------------------
 
@@ -514,6 +533,33 @@ class ExecToolLoopTests(unittest.TestCase):
         self.assertEqual(payload["status"], "rejected")
         self.assertEqual(payload["reason"], "user_denied")
         self.assertFalse(payload["executed"])
+
+
+class ExecSchemaTests(unittest.TestCase):
+    def _cwd_description(self, sandbox: PathSandbox) -> str:
+        tools = exec_tools(
+            "review",
+            sandbox=sandbox,
+            default_timeout=10,
+            approval_timeout=10,
+            max_output_chars=100,
+        )
+        schemas = {tool["function"]["name"]: tool for tool in tools.schemas}
+        return schemas["exec_command"]["function"]["parameters"]["properties"]["cwd"][
+            "description"
+        ]
+
+    def test_limited_mode_keeps_the_relative_cwd_description(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            description = self._cwd_description(PathSandbox(tmp))
+
+        self.assertNotIn("absolute", description)
+
+    def test_full_mode_advertises_an_absolute_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            description = self._cwd_description(FullSandbox(tmp))
+
+        self.assertIn("absolute", description)
 
 
 if __name__ == "__main__":

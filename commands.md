@@ -1,7 +1,7 @@
 # Command cheat sheet
 
 Copy-paste commands for the common jobs. Everything runs from the repository root with the
-virtualenv interpreter; `agent_dir` is the default `LLM_AGENT_DIR`, so adjust the paths if your
+virtualenv interpreter; `.agent-dir` is the default `LLM_AGENT_DIR`, so adjust the paths if your
 `.env` points somewhere else.
 
 Two names appear below:
@@ -54,10 +54,11 @@ LLM_SHOW_THINKING=1 .venv/bin/python main.py              # show thinking text
 .venv/bin/python cli/run_agent.py --goal "<goal>" --llm-agent-verbose-loop true
 .venv/bin/python cli/run_agent.py --goal-file brief.md                       # read the goal from a file
 .venv/bin/python cli/run_agent.py --goal "<goal>" --workspace /path/to/work  # share a different workspace
+.venv/bin/python cli/run_agent.py --goal "<goal>" --full                     # full filesystem access (~/mel-workspace)
 ```
 
-The run prints the task id and writes `agent_dir/tasks/<id>/runtime/task.json` (the goal and the
-plan it bound to) and `agent_dir/tasks/<id>/runtime/runs/<run_id>.json` (the outcome of this run).
+The run prints the task id and writes `.agent-dir/tasks/<id>/runtime/task.json` (the goal and the
+plan it bound to) and `.agent-dir/tasks/<id>/runtime/runs/<run_id>.json` (the outcome of this run).
 
 ## Planning
 
@@ -119,7 +120,9 @@ LLM_AGENT_EXEC_MODE=dangerous .venv/bin/python cli/run_agent.py --goal "<goal>" 
 ```
 
 `manual` and `review` approval need a TTY. VS Code tasks, CI and piped runs reject with
-`approval_unavailable`; use `review` or `dangerous` there.
+`approval_unavailable`; use `review` or `dangerous` there. In full-access mode (`--full`) the
+default is `review` unless `LLM_AGENT_EXEC_MODE` is set explicitly. Privilege escalation (`sudo`,
+`doas`, `pkexec`, `su`) is refused in every mode.
 
 ## Narrow the toolset
 
@@ -137,22 +140,23 @@ LLM_AGENT_EXEC_MODE=dangerous .venv/bin/python cli/run_agent.py --goal "<goal>" 
 ## Inspect a task on disk
 
 ```bash
-ls agent_dir/tasks/                                   # every task
-cat agent_dir/tasks/<id>/runtime/task.json            # goal, plan binding, latest run
-ls agent_dir/tasks/<id>/runtime/runs/                 # one record per invocation
-cat agent_dir/tasks/<id>/runtime/runs/<run_id>.json   # status, phases, tokens, stop reason
-ls agent_dir/tasks/<id>/runtime/journal/              # journal-*.jsonl with run markers
-ls agent_dir/tasks/<id>/storage/plans/                # plan-*.md and plan-*.state.md
-cat agent_dir/tasks/<id>/storage/plans/*.state.md     # ticked checklist
+ls .agent-dir/tasks/                                   # every task
+cat .agent-dir/tasks/<id>/runtime/task.json            # goal, plan binding, latest run
+ls .agent-dir/tasks/<id>/runtime/runs/                 # one record per invocation
+cat .agent-dir/tasks/<id>/runtime/runs/<run_id>.json   # status, phases, tokens, stop reason
+ls .agent-dir/tasks/<id>/runtime/journal/              # journal-*.jsonl with run markers
+ls .agent-dir/tasks/<id>/storage/plans/                # plan-*.md and plan-*.state.md
+cat .agent-dir/tasks/<id>/storage/plans/*.state.md     # ticked checklist
 ```
 
-If `LLM_AGENT_DIR` is set in `.env`, substitute that path for `agent_dir`.
+If `LLM_AGENT_DIR` is set in `.env`, substitute that path for `.agent-dir`.
 
 ## Useful environment variables
 
 ```bash
 LLM_AGENT_DIR=.agent-dir            # where tasks and the shared workspace live
-LLM_AGENT_WORKSPACE=shared_workspace # chat with a different shared workspace
+LLM_AGENT_ACCESS_MODE=limited       # limited (sandboxed) or full (whole filesystem)
+LLM_AGENT_WORKSPACE=shared-workspace # explicit workspace (default is mode-dependent)
 LLM_AGENT_PLAN_MODE=auto            # default plan mode
 LLM_AGENT_TASK_REVIEWER_MODE=review # default post-run review
 LOG_LEVEL=DEBUG                     # console verbosity

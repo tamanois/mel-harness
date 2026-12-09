@@ -16,6 +16,7 @@ fails closed instead of hanging.
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +24,16 @@ from typing import Any
 
 from core.prompt import can_time_out, read_line
 from core.text import shorten
+
+#: Privilege-escalation commands the agent may never run, in any mode.
+#: Best-effort word matching, not a security boundary: a shell can always try
+#: something else, and the command still runs with this process's permissions.
+_ESCALATION = re.compile(r"\b(?:sudo|doas|pkexec|su)\b", re.IGNORECASE)
+
+
+def block_privilege_escalation(command: str) -> bool:
+    """True when the command tries to switch user or gain privileges."""
+    return bool(_ESCALATION.search(command or ""))
 
 CommandReviewer = Callable[[dict[str, Any]], dict[str, Any] | None]
 Prompter = Callable[[dict[str, Any], int], str]
@@ -53,6 +64,8 @@ def authorize(
     approval_timeout: int = 300,
 ) -> Decision:
     """Map one execution ``request`` to a :class:`Decision`."""
+    if block_privilege_escalation(str(request.get("command") or "")):
+        return Decision(False, "privilege_escalation_blocked")
     if mode == "dangerous":
         return Decision(True, "dangerous_mode")
     if mode == "disabled":

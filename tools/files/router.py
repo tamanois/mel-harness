@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from tools.files.paths import PathSandbox
+from tools.files.paths import FullSandbox, PathSandbox
 
 #: Reserved logical prefix that addresses the active task's storage.
 TASK_PREFIX = ".task"
@@ -27,8 +27,14 @@ class RoutedSandbox:
     ``.task/`` prefix so the model never needs to know the task id.
     """
 
-    def __init__(self, workspace: str | Path, task: str | Path) -> None:
-        self.workspace = PathSandbox(workspace)
+    def __init__(
+        self, workspace: str | Path, task: str | Path, *, access_mode: str = "limited"
+    ) -> None:
+        self.workspace: PathSandbox = (
+            FullSandbox(workspace) if access_mode == "full" else PathSandbox(workspace)
+        )
+        # Task storage stays confined even in full mode: .task/ is the harness's own
+        # namespace, and absolute paths reach the rest of the system regardless.
         self.task = PathSandbox(task)
 
     @property

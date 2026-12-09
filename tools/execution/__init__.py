@@ -8,14 +8,16 @@ the authorization policy; the command reviewer is an Agent and lives in
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from functools import partial
+from typing import Any
 
 from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize, prompt_approval
 from tools.execution.executor import run_command
 from tools.execution.jobs import JOB_TOOL, JobRegistry, job_tool
 from tools.execution.tool import EXEC_TOOL, exec_command, rejected, validate_request
-from tools.files.paths import PathSandbox
+from tools.files.paths import FullSandbox, PathSandbox
 from tools.spec import ToolSet, ToolSpec
 
 __all__ = [
@@ -31,6 +33,20 @@ __all__ = [
     "run_command",
     "validate_request",
 ]
+
+
+def _mode_schema(schema: dict[str, Any], full: bool) -> dict[str, Any]:
+    """A schema copy whose ``cwd`` description matches the access mode."""
+    if not full:
+        return schema
+    patched = copy.deepcopy(schema)
+    properties = patched.get("function", {}).get("parameters", {}).get("properties", {})
+    cwd = properties.get("cwd")
+    if isinstance(cwd, dict):
+        cwd["description"] = (
+            "Working directory: relative to the workspace root, or an absolute path."
+        )
+    return patched
 
 
 def exec_tools(
@@ -57,6 +73,7 @@ def exec_tools(
     if mode == "disabled":
         return ToolSet()
 
+    full = isinstance(sandbox, FullSandbox)
     handler = partial(
         exec_command,
         _mode=mode,
@@ -68,7 +85,7 @@ def exec_tools(
         _prompt=prompt,
         _narration=narration,
     )
-    specs = [ToolSpec.from_schema(EXEC_TOOL, handler)]
+    specs = [ToolSpec.from_schema(_mode_schema(EXEC_TOOL, full), handler)]
     if jobs is not None:
         job_handler = partial(
             job_tool,
@@ -82,5 +99,5 @@ def exec_tools(
             _prompt=prompt,
             _narration=narration,
         )
-        specs.append(ToolSpec.from_schema(JOB_TOOL, job_handler))
+        specs.append(ToolSpec.from_schema(_mode_schema(JOB_TOOL, full), job_handler))
     return ToolSet.of(*specs)

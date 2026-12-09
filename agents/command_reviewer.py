@@ -114,7 +114,11 @@ def build_command_reviewer(settings: Settings, workspace: FileTools | str | Path
         only=settings.llm_agent_tool_only,
         deny=settings.llm_agent_tool_deny,
     )
-    toolset = resolve(FileTools(root).toolset(), policy, label="command-reviewer")
+    toolset = resolve(
+        FileTools(root, access_mode=settings.llm_agent_access_mode).toolset(),
+        policy,
+        label="command-reviewer",
+    )
     if not toolset:
         # Every tool was denied: keep the single-turn grammar path instead of
         # installing loop hooks that require handlers.

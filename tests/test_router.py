@@ -99,5 +99,42 @@ class CrossNamespaceMoveTests(unittest.TestCase):
         self.assertEqual(moved, {"source": "report.md", "destination": "renamed.md"})
 
 
+class FullAccessRoutingTests(unittest.TestCase):
+    """Full mode frees the workspace side but keeps .task/ storage confined."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.workspace = root / "workspace"
+        self.task = root / "task"
+        self.sandbox = RoutedSandbox(self.workspace, self.task, access_mode="full")
+
+    def test_relative_paths_still_resolve_under_the_workspace(self) -> None:
+        lexical, _ = self.sandbox.resolve("report.md")
+        self.assertEqual(lexical, self.workspace.resolve() / "report.md")
+
+    def test_absolute_paths_are_accepted(self) -> None:
+        outside = Path(self._tmp.name) / "outside.txt"
+
+        lexical, _ = self.sandbox.resolve(str(outside))
+
+        self.assertEqual(lexical, outside)
+
+    def test_parent_traversal_from_the_workspace_is_accepted(self) -> None:
+        _, resolved = self.sandbox.resolve("../outside.txt")
+
+        self.assertEqual(resolved, self.workspace.resolve().parent / "outside.txt")
+
+    def test_task_storage_stays_confined(self) -> None:
+        with self.assertRaises(ValueError):
+            self.sandbox.resolve(".task/../../escape")
+
+    def test_absolute_result_outside_the_roots_renders_absolute(self) -> None:
+        outside = (Path(self._tmp.name) / "outside.txt").resolve()
+
+        self.assertEqual(self.sandbox.relative(outside), str(outside))
+
+
 if __name__ == "__main__":
     unittest.main()

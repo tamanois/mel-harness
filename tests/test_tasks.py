@@ -36,6 +36,7 @@ def _settings(agent_dir: Path, **overrides: object) -> Settings:
         "api_key": "none",
         "model_name": "test-model",
         "llm_agent_dir": agent_dir,
+        "llm_agent_access_mode": "limited",
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
@@ -55,7 +56,7 @@ class ResolveTaskTests(unittest.TestCase):
         self.assertTrue(layout.runtime.is_dir())
         self.assertTrue(layout.workspace.is_dir())
         self.assertEqual(layout.container, self.container)
-        self.assertEqual(layout.workspace, self.container / "shared_workspace")
+        self.assertEqual(layout.workspace, self.container / "shared-workspace")
         self.assertEqual(layout.storage, self.container / "tasks" / layout.task_id / "storage")
         self.assertEqual(layout.runtime, self.container / "tasks" / layout.task_id / "runtime")
 
@@ -262,7 +263,7 @@ class BindWorkspaceTests(unittest.TestCase):
         bound = bind_workspace(settings, layout)
 
         self.assertEqual(bound.llm_agent_dir, layout.workspace)
-        self.assertEqual(bound.llm_agent_dir, self.container / "shared_workspace")
+        self.assertEqual(bound.llm_agent_dir, self.container / "shared-workspace")
         self.assertNotEqual(bound.llm_agent_dir, layout.storage)
         self.assertEqual(bound.llm_agent_workspace, settings.llm_agent_workspace)
         self.assertEqual(bound.llm_agent_plan_mode, settings.llm_agent_plan_mode)
@@ -319,7 +320,7 @@ class ResolveWorkspaceTests(unittest.TestCase):
     def test_default_resolves_under_the_container(self) -> None:
         self.assertEqual(
             resolve_workspace(_settings(self.container)),
-            (self.container / "shared_workspace").resolve(),
+            (self.container / "shared-workspace").resolve(),
         )
 
     def test_absolute_workspace_is_used_as_is(self) -> None:
@@ -332,6 +333,23 @@ class ResolveWorkspaceTests(unittest.TestCase):
         settings = _settings(self.container, llm_agent_workspace="my_ws")
 
         self.assertEqual(resolve_workspace(settings), (self.container / "my_ws").resolve())
+
+    def test_full_mode_defaults_to_mel_workspace(self) -> None:
+        settings = _settings(self.container, llm_agent_access_mode="full")
+
+        self.assertEqual(
+            resolve_workspace(settings), Path("~/mel-workspace").expanduser().resolve()
+        )
+
+    def test_explicit_workspace_wins_in_full_mode(self) -> None:
+        external = Path(self._tmp.name) / "external_ws"
+        settings = _settings(
+            self.container,
+            llm_agent_access_mode="full",
+            llm_agent_workspace=str(external),
+        )
+
+        self.assertEqual(resolve_workspace(settings), external.resolve())
 
 
 class SharedWorkspaceTests(unittest.TestCase):

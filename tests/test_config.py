@@ -20,6 +20,7 @@ from core.config import (
     command_reviewer_settings,
     compaction_settings,
     planner_settings,
+    resolve_exec_mode,
     task_reviewer_settings,
     vision_settings,
 )
@@ -78,11 +79,11 @@ class DemoFlagTests(unittest.TestCase):
 
         self.assertEqual(settings.api_key.get_secret_value(), "none")
 
-    def test_agent_dir_defaults_to_agent_dir(self) -> None:
+    def test_agent_dir_defaults_to_dot_agent_dir(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
 
-        self.assertEqual(settings.llm_agent_dir, Path("agent_dir"))
+        self.assertEqual(settings.llm_agent_dir, Path(".agent-dir"))
 
     def test_agent_dir_parses_from_env_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,11 +94,11 @@ class DemoFlagTests(unittest.TestCase):
 
         self.assertEqual(settings.llm_agent_dir, Path("/tmp/agent-root"))
 
-    def test_agent_workspace_defaults_to_shared_workspace(self) -> None:
+    def test_agent_workspace_defaults_to_auto(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
 
-        self.assertEqual(settings.llm_agent_workspace, Path("shared_workspace"))
+        self.assertIsNone(settings.llm_agent_workspace)
 
     def test_agent_workspace_parses_from_env_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -651,13 +652,19 @@ class ExecSettingsTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             return Settings(_cli_parse_args=[], _env_file=None, **values)
 
-    def test_exec_defaults_to_manual_approval(self) -> None:
+    def test_exec_defaults_to_the_mode_default(self) -> None:
         settings = self._settings()
 
-        self.assertEqual(settings.llm_agent_exec_mode, "manual")
+        self.assertIsNone(settings.llm_agent_exec_mode)
+        self.assertEqual(resolve_exec_mode(settings), "review")
         self.assertEqual(settings.llm_agent_exec_timeout, 60)
         self.assertEqual(settings.llm_agent_exec_approval_timeout, 300)
         self.assertEqual(settings.llm_agent_exec_max_output_chars, 8_000)
+
+    def test_limited_mode_defaults_exec_to_manual(self) -> None:
+        settings = self._settings(llm_agent_access_mode="limited")
+
+        self.assertEqual(resolve_exec_mode(settings), "manual")
 
     def test_exec_mode_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -669,11 +676,50 @@ class ExecSettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.llm_agent_exec_mode, "review")
 
+    def test_full_mode_defaults_exec_to_review(self) -> None:
+        settings = self._settings(llm_agent_access_mode="full")
+
+        self.assertEqual(resolve_exec_mode(settings), "review")
+
+    def test_explicit_exec_mode_wins_in_full_mode(self) -> None:
+        settings = self._settings(
+            llm_agent_access_mode="full", llm_agent_exec_mode="dangerous"
+        )
+
+        self.assertEqual(resolve_exec_mode(settings), "dangerous")
+
     def test_unknown_exec_mode_is_rejected(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValidationError):
                 Settings(
                     _cli_parse_args=["--llm-agent-exec-mode", "sometimes"],
+                    _env_file=None,
+                    api_key="none",
+                )
+
+
+class AccessModeSettingsTests(unittest.TestCase):
+    def test_access_mode_defaults_to_full(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.llm_agent_access_mode, "full")
+
+    def test_access_mode_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-access-mode", "full"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertEqual(settings.llm_agent_access_mode, "full")
+
+    def test_unknown_access_mode_is_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValidationError):
+                Settings(
+                    _cli_parse_args=["--llm-agent-access-mode", "half"],
                     _env_file=None,
                     api_key="none",
                 )

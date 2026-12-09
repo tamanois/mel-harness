@@ -57,8 +57,9 @@ Then talk to the configured endpoint:
 ```
 
 The first command is the chat demo. The second runs one agent goal against the shared workspace
-(`LLM_AGENT_WORKSPACE`, default `agent_dir/shared_workspace`, created on demand). Every `Settings`
-field is also a CLI flag, so `--help` on any entry point lists the options.
+(`LLM_AGENT_WORKSPACE`; default `.agent-dir/shared-workspace` in limited mode and `~/mel-workspace`
+in full mode, created on demand). Every `Settings` field is also a CLI flag, so `--help` on any
+entry point lists the options.
 
 ## Browser tools
 
@@ -121,15 +122,27 @@ The most useful settings:
 | `API_BASE` | unset → `LLM_HOST` | OpenAI-compatible base URL (local servers usually need `/v1`) |
 | `API_KEY` | `none` | Provider key; `none` is fine for local servers |
 | `MAX_AGENT_LOOP` | `500` | Hard stop after this many assistant turns in a run |
-| `LLM_AGENT_DIR` | `agent_dir` | Container for the shared workspace and per-task state |
-| `LLM_AGENT_WORKSPACE` | `shared_workspace` | Shared workspace the agent reads and writes |
-| `LLM_AGENT_EXEC_MODE` | `manual` | `disabled`, `manual`, `review` or `dangerous` shell execution |
+| `LLM_AGENT_ACCESS_MODE` | `full` | `limited` (sandboxed) or `full` (whole filesystem, the default) |
+| `LLM_AGENT_DIR` | `.agent-dir` | Container for the shared workspace and per-task state |
+| `LLM_AGENT_WORKSPACE` | mode default | `.agent-dir/shared-workspace` in limited mode, `~/mel-workspace` in full mode |
+| `LLM_AGENT_EXEC_MODE` | mode default | `disabled`, `manual`, `review` or `dangerous`; `manual` in limited mode, `review` in full mode |
 | `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto` or `existing` planning |
 | `LOG_LEVEL` | `INFO` | Console log level |
 | `LOG_FILE_LEVEL` | `INFO` | File log level (independent of the console) |
 
 That is a fraction of the surface. `.env.example` is the annotated list of every setting, and each
 one is also available as a CLI flag.
+
+### Full-access mode
+
+`LLM_AGENT_ACCESS_MODE=full` (or `--full`) removes the file-tool sandbox: paths may be absolute,
+`..` and symlinks anywhere are accepted, and the default workspace becomes `~/mel-workspace`. The
+planner, task reviewer, investigator and command reviewer also read the whole filesystem (their
+roles stay read-only). `sudo`/`doas`/`pkexec`/`su` are refused in every mode, and the task harness
+(`LLM_AGENT_DIR`: `tasks/`, journal, memory) still lives under its own container. `exec_command`
+defaults to `review` in full mode; `manual`, `dangerous` and `disabled` still work. Switching modes
+does not migrate existing tasks. `full` is the default; `limited` restores the original sandboxed
+behavior exactly.
 
 ## Usage
 
@@ -384,7 +397,7 @@ commands above. Code agents should read `AGENTS.md` first.
 - **`Field required` / `Extra inputs are not permitted`** — `.env` is read relative to the current directory, and every key must map to a `Settings` field.
 - **`MAX_TOOL_ITERATIONS` is rejected** — it was renamed to `MAX_AGENT_LOOP`; update existing `.env` files.
 - **Unknown CLI flag terminates the app** — `cli_parse_args=True` uses a strict parser; prefer env vars.
-- **File tool path rejected** — only paths inside the workspace or `.task/` are allowed; absolute paths, `..` and escaping symlinks are refused.
+- **File tool path rejected** — in limited mode (the default) only paths inside the workspace or `.task/` are allowed; absolute paths, `..` and escaping symlinks are refused. Set `LLM_AGENT_ACCESS_MODE=full` to lift the sandbox.
 - **A command is rejected with `approval_unavailable`** — `manual`/`review` need a TTY; use `review` or `dangerous` for unattended runs.
 - **`web_search` / `web_fetch` missing** — a blank endpoint withdraws the tool; set `WEB_SEARCH_URL` and/or `WEB_FETCH_URL`.
 - **`write_file` refuses an existing file** — pass `overwrite=true`, use `edit_file`, or pick a new path.

@@ -109,3 +109,37 @@ class PathSandbox:
     def require_int(value: Any, name: str, minimum: int) -> None:
         if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
             raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+class FullSandbox(PathSandbox):
+    """Unrestricted counterpart of :class:`PathSandbox` for full-access mode.
+
+    It keeps the same public API, so every file handler works unchanged, but the
+    confinement checks are gone: absolute paths, ``..`` components and symlinks that
+    leave the root are all accepted. Relative paths still resolve under ``root`` and
+    ``relative`` renders a path back relative to it when possible (an absolute string
+    otherwise). ``require_not_root`` still protects the workspace root itself.
+    """
+
+    def resolve(self, raw_path: str) -> tuple[Path, Path]:
+        """Return ``(lexical_path, resolved_target)`` without confinement checks."""
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("path must be a non-empty string")
+        if "\x00" in raw_path:
+            raise ValueError("path must not contain NUL bytes")
+
+        supplied = Path(raw_path).expanduser()
+        lexical = supplied if supplied.is_absolute() else self.root.joinpath(*supplied.parts)
+        try:
+            resolved = lexical.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"cannot resolve path: {exc}") from exc
+        return lexical, resolved
+
+    def relative(self, path: Path) -> str:
+        """Render ``path`` relative to the root, or absolute when it lies outside it."""
+        try:
+            relative = path.relative_to(self.root)
+        except ValueError:
+            return str(path)
+        return "." if not relative.parts else relative.as_posix()

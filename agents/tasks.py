@@ -127,8 +127,19 @@ def task_id_for(goal: str, *, now: datetime | None = None) -> str:
 
 
 def resolve_workspace(settings: Settings) -> Path:
-    """The shared workspace root: absolute as given, else relative to ``llm_agent_dir``."""
-    raw = Path(str(settings.llm_agent_workspace).strip() or "shared_workspace").expanduser()
+    """The shared workspace root.
+
+    An explicit ``llm_agent_workspace`` is honoured (absolute as given, else relative
+    to ``llm_agent_dir``). When it is unset, the default depends on the access mode:
+    ``llm_agent_dir/shared-workspace`` in limited mode and ``~/mel-workspace`` in full
+    mode, so a full-access run starts outside the sandbox container.
+    """
+    if settings.llm_agent_workspace is None:
+        if settings.llm_agent_access_mode == "full":
+            return Path("~/mel-workspace").expanduser().resolve()
+        return (settings.llm_agent_dir / "shared-workspace").resolve()
+
+    raw = Path(str(settings.llm_agent_workspace)).expanduser()
     if raw.is_absolute():
         return raw.resolve()
     return (settings.llm_agent_dir / raw).resolve()

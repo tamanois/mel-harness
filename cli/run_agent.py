@@ -56,6 +56,7 @@ from core.config import (  # noqa: E402
     Settings,
     planner_settings,
     command_reviewer_settings,
+    resolve_exec_mode,
     task_reviewer_settings,
     vision_settings,
 )
@@ -89,6 +90,7 @@ DEFAULT_INSTRUCTIONS = (
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
     "When an image must be inspected, call describe_image with its workspace or .task/ path, or an http(s) URL, and the purpose; it uses a dedicated vision model and returns a description. "
     "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
+    "Organize your work: create a dedicated folder for this task and keep its files inside it, unless the workspace already contains a folder or files clearly belonging to this task — then reuse them; a resumed task continues in the folder the earlier run used. "
     "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are unsure, call list_files('.task/evidence') first and copy the returned name. "
     "Use search_names/search_content to locate files or information before opening files; search_names accepts match='glob' (e.g. '*.md') and search_content accepts include='*.md' to narrow the scan. "
     "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
@@ -108,6 +110,14 @@ DEFAULT_INSTRUCTIONS = (
 
 #: The executor may use every tool this run built.
 EXECUTOR_POLICY = ToolPolicy()
+
+#: Replaces the limited-mode path sentence in :data:`DEFAULT_INSTRUCTIONS` when the run
+#: is in full-access mode, where file tools reach the whole system.
+FULL_MODE_PATHS = (
+    "File tools accept both workspace-relative and absolute paths anywhere on the system; "
+    "use an absolute path only when the task needs that specific location, and be careful "
+    "with destructive operations outside the workspace. "
+)
 
 #: Added to the executor when the browser_explore tool is offered. Exploration is
 #: delegated so raw snapshots and screenshots never enter the executor's transcript.
@@ -131,7 +141,7 @@ CONTINUE_PROMPT = (
 
 def _warn_exec_mode(settings: Settings) -> None:
     """Tell the operator how exec commands will be authorized before the run starts."""
-    mode = settings.llm_agent_exec_mode
+    mode = resolve_exec_mode(settings)
     if mode == "disabled" or not settings.llm_agent_tools:
         return
     if mode == "dangerous":
@@ -279,9 +289,10 @@ def build_toolset(
         file_tools.toolset(),
         _vision_toolset(settings, file_tools.sandbox),
     ]
+    exec_mode = resolve_exec_mode(settings)
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
-    if with_exec and settings.llm_agent_exec_mode != "disabled":
+    if with_exec and exec_mode != "disabled":
         registry = (
             JobRegistry(
                 runtime_root,
@@ -296,14 +307,14 @@ def build_toolset(
             atexit.register(registry.stop_all)
         parts.append(
             exec_tools(
-                settings.llm_agent_exec_mode,
-                sandbox=PathSandbox(file_tools.root),
+                exec_mode,
+                sandbox=file_tools.workspace_sandbox,
                 default_timeout=settings.llm_agent_exec_timeout,
                 approval_timeout=settings.llm_agent_exec_approval_timeout,
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
                 command_reviewer=(
                     _command_reviewer(settings, goal, file_tools)
-                    if settings.llm_agent_exec_mode == "review"
+                    if exec_mode == "review"
                     else None
                 ),
                 narration=narration,
@@ -476,7 +487,11 @@ def build_agent(
     """
     toolset: ToolSet | None = None
     if settings.llm_agent_tools:
-        file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
+        file_tools = FileTools(
+            settings.llm_agent_dir,
+            task_root=task_root,
+            access_mode=settings.llm_agent_access_mode,
+        )
         evidence = EvidenceSink(
             file_tools.task_sandbox or file_tools.sandbox,
             settings.llm_agent_evidence_dir,
@@ -506,6 +521,15 @@ def build_agent(
         toolset = resolve(candidates, policy, label="executor")
 
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
+    if (
+        not settings.llm_agent_instructions
+        and settings.llm_agent_access_mode == "full"
+    ):
+        instructions = DEFAULT_INSTRUCTIONS.replace(
+            "File tools operate only on paths relative to the agent workspace; never attempt "
+            "absolute paths or paths outside it. ",
+            FULL_MODE_PATHS,
+        )
     if toolset is not None and BROWSER_EXPLORE_TOOL["function"]["name"] in toolset.names:
         instructions = f"{instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
     if extra_instructions:
@@ -796,7 +820,7 @@ def _run_fields(
         "model": model or settings.model_name,
         "api_base": api_base or settings.api_base or settings.llm_host,
         "tools": settings.llm_agent_tools,
-        "exec_mode": settings.llm_agent_exec_mode,
+        "exec_mode": resolve_exec_mode(settings),
         "max_agent_loop": settings.max_agent_loop,
         "max_tool_calls_per_loop": settings.max_tool_calls_per_loop,
     }
@@ -1293,7 +1317,11 @@ def _task_review(
     if not total:
         return []
 
-    file_tools = FileTools(settings.llm_agent_dir, task_root=task_root)
+    file_tools = FileTools(
+        settings.llm_agent_dir,
+        task_root=task_root,
+        access_mode=settings.llm_agent_access_mode,
+    )
     evidence_dir = settings.llm_agent_evidence_dir.strip().strip("/")
     evidence_target = (
         f"{'.task/' if file_tools.task_sandbox else ''}{evidence_dir}" if evidence_dir else ""
@@ -1990,6 +2018,10 @@ def _normalize_cli_flags(argv: list[str]) -> list[str]:
             out.append("--llm-agent-replan=" + token.split("=", 1)[1])
         elif token == "--replan":
             out.append("--llm-agent-replan=true")
+        elif token.startswith("--full="):
+            out.append("--llm-agent-access-mode=" + token.split("=", 1)[1])
+        elif token == "--full":
+            out.append("--llm-agent-access-mode=full")
         elif token.startswith("--review-only="):
             out.append("--llm-agent-task-review-only=" + token.split("=", 1)[1])
         elif token == "--review-only":

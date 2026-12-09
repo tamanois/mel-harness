@@ -12,6 +12,9 @@ PlanMode = Literal["off", "only", "auto", "existing"]
 # Command-execution authorization modes accepted by ``llm_agent_exec_mode``.
 ExecMode = Literal["disabled", "manual", "review", "dangerous"]
 
+# Filesystem access modes accepted by ``llm_agent_access_mode``.
+AccessMode = Literal["limited", "full"]
+
 # Post-run review modes accepted by ``llm_agent_task_reviewer_mode``.
 TaskReviewerMode = Literal["off", "review", "fix"]
 
@@ -208,15 +211,24 @@ class Settings(BaseSettings):
     )
 
     # --- Agent entry point (scripts/run_agent.py) --------------------------
+    llm_agent_access_mode: AccessMode = Field(
+        default="full",
+        description="Filesystem access mode. 'limited' confines every file tool to the shared "
+        "workspace plus this task's .task/ storage and rejects absolute paths, '..' and "
+        "escaping symlinks. 'full' removes the sandbox so file tools reach the whole system, "
+        "defaults the workspace to ~/mel-workspace, and blocks privilege escalation (sudo).",
+    )
     llm_agent_dir: Path = Field(
-        default=Path("agent_dir"),
+        default=Path(".agent-dir"),
         description="Container holding the shared workspace and one directory per task "
         "(tasks/<id>/storage and tasks/<id>/runtime); paths outside it are rejected.",
     )
-    llm_agent_workspace: Path = Field(
-        default=Path("shared_workspace"),
+    llm_agent_workspace: Path | None = Field(
+        default=None,
         description="Shared, persistent workspace the agent browses and writes (user inputs and "
-        "outputs). Relative paths resolve against llm_agent_dir; an absolute path is used as-is.",
+        "outputs). Empty selects the mode default: llm_agent_dir/shared-workspace in limited "
+        "mode, ~/mel-workspace in full mode. A set value is used as-is when absolute, else "
+        "resolved against llm_agent_dir, in both modes.",
     )
     llm_agent_goal: str | None = Field(
         default=None,
@@ -422,11 +434,12 @@ class Settings(BaseSettings):
     )
 
     # --- Command execution (tools/execution) ------------------------------
-    llm_agent_exec_mode: ExecMode = Field(
-        default="manual",
+    llm_agent_exec_mode: ExecMode | None = Field(
+        default=None,
         description="Authorization policy for exec_command: 'disabled' hides the tool, "
         "'manual' asks the user for every command, 'review' lets a command reviewer "
-        "auto-approve SAFE commands and asks for MEDIUM ones, 'dangerous' runs everything.",
+        "auto-approve SAFE commands and asks for MEDIUM ones, 'dangerous' runs everything. "
+        "Empty selects the mode default: 'manual' in limited mode, 'review' in full mode.",
     )
     llm_agent_exec_timeout: int = Field(
         default=60,
@@ -682,6 +695,18 @@ class Settings(BaseSettings):
         default_factory=list,
         description="Chat demo image sources (local paths, HTTP(S) URLs or data URLs).",
     )
+
+
+def resolve_exec_mode(settings: Settings) -> str:
+    """The effective exec authorization mode for this run.
+
+    An explicit ``llm_agent_exec_mode`` always wins. When it is unset, limited mode keeps
+    the historical ``manual`` default, while full mode defaults to ``review`` so commands
+    still pass through the command reviewer unless the operator opts out.
+    """
+    if settings.llm_agent_exec_mode is not None:
+        return settings.llm_agent_exec_mode
+    return "review" if settings.llm_agent_access_mode == "full" else "manual"
 
 
 def _layer_model_overrides(
