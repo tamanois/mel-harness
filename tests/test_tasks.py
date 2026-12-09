@@ -111,6 +111,13 @@ class ResolveTaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_task(_settings(self.container), "goal", resume=True, task_id="missing")
 
+    def test_resume_rejects_unsafe_single_component_ids(self) -> None:
+        for task_id in ("..", ".", "../escape", r"..\escape", "C:relative", "/root",
+                        "NUL.txt", "name.", "name ", "task:stream"):
+            with self.subTest(task_id=task_id), self.assertRaises(ValueError):
+                resolve_task(_settings(self.container), "", resume=True, task_id=task_id)
+        self.assertFalse(self.container.exists())
+
     def test_task_id_without_resume_has_no_effect(self) -> None:
         first = resolve_task(
             _settings(self.container), "alpha", now=datetime(2026, 1, 1, 10, 0, 0)
@@ -157,6 +164,17 @@ class TaskManifestTests(unittest.TestCase):
         self.assertEqual(manifest.workspace, str(layout.workspace))
         self.assertFalse(manifest.backfilled)
         self.assertTrue(manifest_path(layout).is_file())
+
+    def test_failed_manifest_replace_keeps_original_and_cleans_temporary(self) -> None:
+        layout = resolve_task(_settings(self.container), "original")
+        target = manifest_path(layout)
+        original = target.read_bytes()
+        manifest = read_task_manifest(layout)
+        assert manifest is not None
+        with mock.patch("tools.files.operations.os.replace", side_effect=OSError("sharing violation")):
+            self.assertIsNone(write_task_manifest(layout, dataclasses.replace(manifest, goal="new")))
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
     def test_resume_keeps_the_original_goal_and_appends_an_amendment(self) -> None:
         first = resolve_task(

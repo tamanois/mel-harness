@@ -7,6 +7,7 @@ from typing import Any
 
 from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize
 from tools.execution.executor import run_command
+from tools.execution.shell import ShellSpec, resolve_shell
 from tools.files.paths import PathSandbox
 
 EXEC_TOOL: dict[str, Any] = {
@@ -28,7 +29,7 @@ EXEC_TOOL: dict[str, Any] = {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute (interpreted by bash -c).",
+                    "description": "Command text to execute in the selected execution shell.",
                 },
                 "purpose": {
                     "type": "string",
@@ -65,6 +66,7 @@ def exec_command(
     _command_reviewer: CommandReviewer | None = None,
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
+    _shell: ShellSpec | None = None,
 ) -> dict[str, Any]:
     """Authorize and (when allowed) execute one command.
 
@@ -74,6 +76,10 @@ def exec_command(
     request so the approval prompt shows the model's own words next to the command.
     """
     request = validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
+    shell = resolve_shell(_shell or "auto") if _mode != "disabled" else None
+    if shell is not None:
+        request["shell"] = shell.executable
+        request["shell_dialect"] = shell.dialect
     narration = (_narration() if _narration is not None else "").strip()
     if narration:
         request["narration"] = narration
@@ -92,6 +98,7 @@ def exec_command(
         request["cwd_path"],
         request["timeout"],
         _max_output_chars,
+        shell=shell,
     )
     return {
         **result,

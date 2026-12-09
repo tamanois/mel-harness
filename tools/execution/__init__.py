@@ -16,6 +16,7 @@ from typing import Any
 from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize, prompt_approval
 from tools.execution.executor import run_command
 from tools.execution.jobs import JOB_TOOL, JobRegistry, job_tool
+from tools.execution.shell import ShellSpec, resolve_shell
 from tools.execution.tool import EXEC_TOOL, exec_command, rejected, validate_request
 from tools.files.paths import FullSandbox, PathSandbox
 from tools.spec import ToolSet, ToolSpec
@@ -24,6 +25,8 @@ __all__ = [
     "EXEC_TOOL",
     "JOB_TOOL",
     "JobRegistry",
+    "ShellSpec",
+    "resolve_shell",
     "Decision",
     "exec_command",
     "exec_tools",
@@ -35,14 +38,18 @@ __all__ = [
 ]
 
 
-def _mode_schema(schema: dict[str, Any], full: bool) -> dict[str, Any]:
+def _mode_schema(schema: dict[str, Any], full: bool, shell: ShellSpec) -> dict[str, Any]:
     """A schema copy whose ``cwd`` description matches the access mode."""
-    if not full:
-        return schema
     patched = copy.deepcopy(schema)
+    patched["function"]["description"] += (
+        f" Execution shell: {shell.executable} (dialect: {shell.dialect})."
+    )
     properties = patched.get("function", {}).get("parameters", {}).get("properties", {})
+    properties["command"]["description"] = (
+        f"Exact command text interpreted by {shell.dialect} ({shell.executable})."
+    )
     cwd = properties.get("cwd")
-    if isinstance(cwd, dict):
+    if full and isinstance(cwd, dict):
         cwd["description"] = (
             "Working directory: relative to the workspace root, or an absolute path."
         )
@@ -60,6 +67,7 @@ def exec_tools(
     prompt: Prompter | None = None,
     narration: Callable[[], str] | None = None,
     jobs: JobRegistry | None = None,
+    shell: ShellSpec | None = None,
 ) -> ToolSet:
     """The exec tools for this policy: ``exec_command`` plus optional ``job``.
 
@@ -73,6 +81,22 @@ def exec_tools(
     if mode == "disabled":
         return ToolSet()
 
+    shell = resolve_shell(shell or (jobs.shell if jobs is not None else "auto"))
+    if jobs is not None and jobs.shell != shell:
+        raise ValueError("Foreground and job execution must use the same shell")
+
+    def with_shell(callback: Callable | None) -> Callable | None:
+        if callback is None:
+            return None
+
+        def call(request: dict[str, Any], *args: Any) -> Any:
+            return callback({**request, "shell": shell.executable,
+                             "shell_dialect": shell.dialect}, *args)
+
+        return call
+
+    command_reviewer = with_shell(command_reviewer)
+    prompt = with_shell(prompt)
     full = isinstance(sandbox, FullSandbox)
     handler = partial(
         exec_command,
@@ -84,8 +108,9 @@ def exec_tools(
         _command_reviewer=command_reviewer,
         _prompt=prompt,
         _narration=narration,
+        _shell=shell,
     )
-    specs = [ToolSpec.from_schema(_mode_schema(EXEC_TOOL, full), handler)]
+    specs = [ToolSpec.from_schema(_mode_schema(EXEC_TOOL, full, shell), handler)]
     if jobs is not None:
         job_handler = partial(
             job_tool,
@@ -99,5 +124,5 @@ def exec_tools(
             _prompt=prompt,
             _narration=narration,
         )
-        specs.append(ToolSpec.from_schema(_mode_schema(JOB_TOOL, full), job_handler))
+        specs.append(ToolSpec.from_schema(_mode_schema(JOB_TOOL, full, shell), job_handler))
     return ToolSet.of(*specs)

@@ -13,12 +13,14 @@ import atexit
 import base64
 import copy
 import logging
+import os
 import shlex
 import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from tools.mcp import McpClient
@@ -56,6 +58,62 @@ class BrowserStats:
 _CLIENTS: dict[tuple[tuple[str, ...], float, str | None], tuple[Any, list[dict[str, Any]]]] = {}
 
 
+def _close_client(client: Any) -> None:
+    try:
+        client.close()
+    except Exception as exc:
+        LOGGER.warning("browser client cleanup failed (%s)", type(exc).__name__)
+
+
+def _command_argv(command: str) -> list[str]:
+    if os.name != "nt":
+        return shlex.split(command)
+    import ctypes
+    from ctypes import wintypes
+
+    quoted = False
+    backslashes = 0
+    for character in command:
+        if character == '"' and backslashes % 2 == 0:
+            quoted = not quoted
+        backslashes = backslashes + 1 if character == "\\" else 0
+    if quoted:
+        raise ValueError("Unclosed double quote in browser command")
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    parse = shell32.CommandLineToArgvW
+    parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    parsed = parse("browser " + command, ctypes.byref(count))
+    if not parsed:
+        raise ValueError("Cannot parse browser command")
+    try:
+        return [parsed[index] for index in range(1, count.value)]
+    finally:
+        kernel32.LocalFree(parsed)
+
+
+def _resolve_argv(argv: list[str]) -> list[str]:
+    resolved = shutil.which(argv[0])
+    if resolved is None:
+        raise ValueError("Browser launcher is not on PATH; install Node.js or use an executable path")
+    executable = Path(resolved)
+    if os.name == "nt" and executable.suffix.lower() in {".cmd", ".bat"}:
+        node = executable.parent / "node.exe"
+        script = executable.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
+        if not node.is_file():
+            located = shutil.which("node.exe")
+            if located is not None:
+                node = Path(located)
+        if executable.stem.lower() == "npx" and node.is_file() and script.is_file():
+            return [str(node), str(script), *argv[1:]]
+        raise ValueError("Batch browser launchers are unsupported; use node.exe with the absolute npx-cli.js path")
+    return [resolved, *argv[1:]]
+
+
 def browser_tools(
     command: str,
     *,
@@ -80,16 +138,25 @@ def browser_tools(
     if not command:
         return ToolSet()
 
-    argv = shlex.split(command)
-    if headless:
-        argv.append("--headless")
     cacheable = _client_factory is None
-    if cacheable and shutil.which(argv[0]) is None:
-        LOGGER.warning("browser tools unavailable: %r is not on PATH", argv[0])
+    try:
+        argv = _command_argv(command)
+        if not argv or not argv[0] or any("\x00" in argument for argument in argv):
+            raise ValueError("Browser command requires a non-empty executable and no NUL characters")
+        if cacheable:
+            argv = _resolve_argv(argv)
+        if headless:
+            argv.append("--headless")
+    except Exception:
+        LOGGER.warning("browser tools unavailable: invalid command or launcher; use npx.cmd from an npm installation, or node.exe with an absolute npx-cli.js path")
         return ToolSet()
 
     key = (tuple(argv), timeout, cwd)
     cached = _CLIENTS.get(key) if cacheable else None
+    if cached is not None and not getattr(cached[0], "alive", True):
+        _CLIENTS.pop(key, None)
+        _close_client(cached[0])
+        cached = None
     if cached is not None:
         client, tools = cached
     else:
@@ -99,15 +166,21 @@ def browser_tools(
             # inside the agent workspace instead of the repository root.
             kwargs["cwd"] = cwd
         factory = _client_factory or McpClient
+        client = None
         try:
             client = factory(argv, **kwargs)
             tools = client.list_tools()
+            specs = [ToolSpec.from_schema(_schema(tool), partial(_forward, client, tool["name"], sink))
+                     for tool in tools]
         except Exception as exc:  # noqa: BLE001 - a missing server must not fail the run
-            LOGGER.warning("browser tools unavailable: %s", exc)
+            if client is not None:
+                _close_client(client)
+            LOGGER.warning("browser tools unavailable (%s): check Node.js, MCP package and browser installation", type(exc).__name__)
             return ToolSet()
-        atexit.register(client.close)
+        atexit.register(_close_client, client)
         if cacheable:
             _CLIENTS[key] = (client, tools)
+        return ToolSet.of(*specs)
 
     return ToolSet.of(
         *[
@@ -153,21 +226,21 @@ def _forward(
     arguments.pop("filename", None)
     try:
         result = client.call(name, arguments)
+        if not isinstance(result, dict) or not isinstance(result.get("content", []), list):
+            raise ValueError("Invalid MCP tool result")
+        if result.get("isError"):
+            return {"error": _text(result), "status": "failed"}
+        output: dict[str, Any] = {"status": "ok"}
+        text = _text(result)
+        if text:
+            output["text"] = text
+        screenshots = _persist_images(result, sink)
+        if screenshots:
+            output["screenshots"] = screenshots
+            output["hint"] = SCREENSHOT_HINT
+        return output
     except Exception as exc:  # noqa: BLE001 - returned as a tool error, not raised
         return {"error": f"{name} failed: {exc}", "status": "failed"}
-
-    if result.get("isError"):
-        return {"error": _text(result), "status": "failed"}
-
-    output: dict[str, Any] = {"status": "ok"}
-    text = _text(result)
-    if text:
-        output["text"] = text
-    screenshots = _persist_images(result, sink)
-    if screenshots:
-        output["screenshots"] = screenshots
-        output["hint"] = SCREENSHOT_HINT
-    return output
 
 
 def _text(result: dict[str, Any]) -> str:

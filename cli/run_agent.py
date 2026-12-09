@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import atexit
 import logging
-import posixpath
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -28,6 +27,12 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cli.bootstrap import bootstrap_cli  # noqa: E402
+from cli.stdio import configure_stdio  # noqa: E402
+
+bootstrap_cli()
+configure_stdio()
 
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
@@ -70,11 +75,11 @@ from tools.browser import (  # noqa: E402
     browser_explore_tool,
     browser_tools,
 )
-from tools.execution import JobRegistry, exec_tools  # noqa: E402
+from tools.execution import JobRegistry, exec_tools, resolve_shell  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
-from tools.files.paths import PathSandbox  # noqa: E402
-from tools.files.router import RoutedSandbox  # noqa: E402
+from tools.files.paths import PathSandbox, is_link, path_is_within, same_path  # noqa: E402
+from tools.files.router import RoutedSandbox, task_path  # noqa: E402
 from tools.investigate import investigate_tool  # noqa: E402
 from tools.memory import memory_tool  # noqa: E402
 from tools.policy import ToolPolicy, apply_overrides, parse_tool_names, resolve  # noqa: E402
@@ -302,10 +307,12 @@ def build_toolset(
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
     if with_exec and exec_mode != "disabled":
+        shell = resolve_shell(settings.llm_agent_exec_shell)
         registry = (
             JobRegistry(
                 runtime_root,
                 max_log_bytes=settings.llm_agent_exec_job_max_bytes,
+                shell=shell,
             )
             if runtime_root is not None
             else None
@@ -328,6 +335,7 @@ def build_toolset(
                 ),
                 narration=narration,
                 jobs=registry,
+                shell=shell,
             )
         )
     if memory_store is not None:
@@ -341,9 +349,9 @@ def build_toolset(
     toolset = ToolSet().merge(*parts)
     if protected_paths:
         guarded = {
-            name: _protect(handler, name, protected_paths)
+            name: _protect(handler, name, protected_paths, file_tools.sandbox)
             for name, handler in toolset.handlers.items()
-            if name in ("write_file", "edit_file")
+            if name in ("write_file", "edit_file", "delete_path", "move_path")
         }
         toolset = toolset.map_handlers(guarded)
     return toolset
@@ -856,30 +864,39 @@ def _plan_fields(settings: Settings) -> dict[str, Any]:
     }
 
 
-def _same_path(path: str, protected: tuple[str, ...]) -> bool:
-    """Compare workspace-relative paths after normalising ``.`` and ``..``."""
-    candidate = posixpath.normpath(path.strip())
-    return any(candidate == posixpath.normpath(item.strip()) for item in protected)
-
-
-def _protect(handler: Any, tool: str, protected: tuple[str, ...]) -> Any:
-    """Refuse to let ``tool`` rewrite the plan or its state file.
-
-    A small model does not reliably follow a "do not overwrite this file" rule, and
-    losing the plan mid-run kills the checklist, so the rule is enforced here and
-    returned to the model as a normal tool error.
-    """
+def _protect(
+    handler: Any, tool: str, protected: tuple[str, ...], sandbox: PathSandbox | RoutedSandbox
+) -> Any:
+    """Protect bound run records, including aliases and destructive ancestors."""
     if not protected:
         return handler
 
     def guarded(**arguments: Any) -> Any:
-        path = arguments.get("path")
-        if isinstance(path, str) and _same_path(path, protected):
-            raise ValueError(
-                f"{tool} may not modify {path!r}: it is this run's plan or state record. "
-                "Report progress with tick_checklist_item instead, and put your output in its "
-                "own file."
-            )
+        keys = ("source", "destination") if tool == "move_path" else ("path",)
+        destructive = tool in ("delete_path", "move_path")
+        for key in keys:
+            path = arguments.get(key)
+            if not isinstance(path, str):
+                continue
+            lexical, resolved = sandbox.resolve(path)
+            for target in protected:
+                target_lexical, target_resolved = sandbox.resolve(target)
+                candidate_object = lexical.parent.resolve() / lexical.name
+                target_object = target_lexical.parent.resolve() / target_lexical.name
+                identical_name = candidate_object == target_object
+                if destructive and is_link(lexical) and not identical_name:
+                    continue
+                if identical_name or same_path(resolved, target_resolved) or (
+                    destructive and (
+                        path_is_within(target_resolved, resolved)
+                        or path_is_within(target_object.parent, resolved)
+                    )
+                ):
+                    raise ValueError(
+                        f"{tool} may not modify {path!r}: it contains or aliases this run's "
+                        "protected state record. Report progress with tick_checklist_item "
+                        "instead, and put your output in its own file."
+                    )
         return handler(**arguments)
 
     return guarded
@@ -1203,8 +1220,12 @@ def _load_existing_plan(
     """Load the manifest's plan, the configured one, else the newest plan on disk."""
     sandbox = _plan_sandbox(settings, task_root)
     configured = (target or settings.llm_agent_plan_file).strip()
-    if configured and task_root is not None and not configured.startswith(".task/"):
-        configured = f".task/{configured}"
+    if configured and task_root is not None:
+        try:
+            configured = task_path(configured)
+        except ValueError as exc:
+            print(f"error: cannot read plan {configured!r}: {exc}", file=sys.stderr)
+            return None
     selected = configured or planner.latest_plan(settings, task_root=task_root)
     if not selected:
         print(
@@ -1216,6 +1237,8 @@ def _load_existing_plan(
 
     try:
         text = planner.read_plan(sandbox, selected)
+        lexical, _ = sandbox.resolve(selected)
+        selected = sandbox.relative(lexical)
     except (OSError, ValueError) as exc:
         print(f"error: cannot read plan {selected!r}: {exc}", file=sys.stderr)
         return None
@@ -1524,7 +1547,7 @@ def _resolve_goal(settings: Settings) -> str | None:
     The two sources are mutually exclusive. A file path resolves against the
     process working directory, like ``.env``.
     """
-    inline = (settings.llm_agent_goal or "").strip()
+    inline = (settings.llm_agent_goal or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     goal_file = settings.llm_agent_goal_file.strip()
     if inline and goal_file:
         raise ValueError(
@@ -1542,7 +1565,7 @@ def _resolve_goal(settings: Settings) -> str | None:
     if len(data) > limit:
         raise ValueError(f"goal file is too large ({len(data)} bytes; limit {limit})")
     try:
-        text = data.decode("utf-8").strip()
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
     except UnicodeDecodeError as exc:
         raise ValueError(f"goal file {goal_file!r} is not valid UTF-8 text") from exc
     if not text:

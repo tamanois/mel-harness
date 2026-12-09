@@ -445,6 +445,13 @@ class Settings(BaseSettings):
         "everything. Empty selects the mode default: 'review', in both limited and full "
         "mode.",
     )
+    llm_agent_exec_shell: str = Field(
+        default="auto",
+        min_length=1,
+        description="Execution shell: auto selects PowerShell 7 then Windows PowerShell "
+        "5.1 on Windows, /bin/bash on Linux. Or specify bash, pwsh, powershell, or "
+        "a path to one of those executables.",
+    )
     llm_agent_exec_timeout: int = Field(
         default=60,
         ge=1,

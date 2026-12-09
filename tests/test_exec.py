@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import io
 import os
-import signal
 import subprocess
 import tempfile
 import unittest
@@ -16,10 +15,10 @@ from unittest import mock
 
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
-from core import prompt as prompt_io
 from core.config import Settings
 from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
+from tools.execution.shell import ShellSpec
 from tools.files.paths import FullSandbox, PathSandbox
 
 
@@ -27,7 +26,9 @@ def _popen(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock
     process = mock.Mock()
     process.pid = 4321
     process.returncode = code
-    process.communicate.return_value = (stdout, stderr)
+    process.stdout = io.BufferedReader(io.BytesIO(stdout))
+    process.stderr = io.BufferedReader(io.BytesIO(stderr))
+    process.wait.return_value = code
     process.poll.return_value = code
     return process
 
@@ -38,6 +39,9 @@ class ExecHandlerTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.sandbox = PathSandbox(self.root)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(executor, "close_process").start()
+        mock.patch.object(executor, "terminate_process_tree").start()
 
     def _call(
         self,
@@ -67,13 +71,14 @@ class ExecHandlerTests(unittest.TestCase):
             _command_reviewer=reviewer,
             _prompt=prompt,
             _narration=lambda: narration,
+            _shell=ShellSpec("/bin/bash", "bash"),
         )
 
     # --- manual mode ---------------------------------------------------
 
     def test_manual_approved_runs_the_command(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"hi\n")
+            executor, "spawn_process", return_value=_popen(b"hi\n")
         ) as popen:
             result = self._call(prompt=lambda request, timeout: "approved")
 
@@ -85,10 +90,10 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(popen.call_args.args[0], ["/bin/bash", "-c", "echo hi"])
         self.assertEqual(popen.call_args.kwargs["cwd"], str(self.root))
         self.assertIs(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        executor.close_process.assert_called_once()
 
     def test_manual_denied_does_not_execute(self) -> None:
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(prompt=lambda request, timeout: "denied")
 
         popen.assert_not_called()
@@ -153,7 +158,9 @@ class ExecHandlerTests(unittest.TestCase):
         stdin.isatty.return_value = True
         stdin.readline.return_value = "y\n"
         with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
-            prompt_io.select, "select", return_value=([stdin], [], [])
+            authorization, "can_time_out", return_value=True
+        ), mock.patch.object(
+            authorization, "read_line", return_value="y"
         ), redirect_stdout(out):
             outcome = authorization.prompt_approval(
                 {
@@ -177,7 +184,7 @@ class ExecHandlerTests(unittest.TestCase):
             raise AssertionError("SAFE commands must not ask the user")
 
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="review",
@@ -189,7 +196,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_review_medium_asks_the_user(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="review",
@@ -200,7 +207,7 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
 
     def test_review_risky_is_rejected_with_justification(self) -> None:
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(
                 mode="review",
                 reviewer=lambda request: {
@@ -242,7 +249,7 @@ class ExecHandlerTests(unittest.TestCase):
             raise AssertionError("SAFE commands must not ask the user")
 
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="permissive",
@@ -258,7 +265,7 @@ class ExecHandlerTests(unittest.TestCase):
             raise AssertionError("MEDIUM commands must not ask in permissive mode")
 
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="permissive",
@@ -275,7 +282,7 @@ class ExecHandlerTests(unittest.TestCase):
             seen.append(dict(request))
             return "denied"
 
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(
                 mode="permissive",
                 prompt=prompt,
@@ -295,7 +302,7 @@ class ExecHandlerTests(unittest.TestCase):
             return "approved"
 
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(
                 mode="permissive",
@@ -312,7 +319,7 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(seen[0]["on_timeout"], "approve")
 
     def test_permissive_risky_denied_is_rejected(self) -> None:
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(
                 mode="permissive",
                 prompt=lambda request, timeout: "denied",
@@ -326,7 +333,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_permissive_risky_timeout_runs_the_command(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ), self.assertLogs("tools.execution.authorization", level="WARNING") as logs:
             result = self._call(
                 mode="permissive",
@@ -340,7 +347,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_permissive_risky_without_a_tty_runs_the_command(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ), self.assertLogs("tools.execution.authorization", level="WARNING") as logs:
             result = self._call(
                 mode="permissive",
@@ -373,7 +380,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_permissive_reviewer_failure_runs_when_nobody_answers(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ), self.assertLogs("tools.execution.authorization", level="WARNING"):
             result = self._call(
                 mode="permissive",
@@ -387,7 +394,7 @@ class ExecHandlerTests(unittest.TestCase):
         def prompt(request: dict[str, Any], timeout: int) -> str:
             raise AssertionError("a blocked command must not ask the user")
 
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(
                 command="sudo whoami",
                 mode="permissive",
@@ -405,7 +412,9 @@ class ExecHandlerTests(unittest.TestCase):
         stdin.isatty.return_value = True
         stdin.readline.return_value = "n\n"
         with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
-            prompt_io.select, "select", return_value=([stdin], [], [])
+            authorization, "can_time_out", return_value=True
+        ), mock.patch.object(
+            authorization, "read_line", return_value="n"
         ), redirect_stdout(out):
             outcome = authorization.prompt_approval(
                 {
@@ -431,14 +440,14 @@ class ExecHandlerTests(unittest.TestCase):
             raise AssertionError("dangerous mode must not ask the user")
 
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(mode="dangerous", prompt=prompt)
 
         self.assertEqual(result["status"], "completed")
 
     def test_disabled_mode_rejects(self) -> None:
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(mode="disabled")
 
         popen.assert_not_called()
@@ -449,7 +458,7 @@ class ExecHandlerTests(unittest.TestCase):
         def prompt(request: dict[str, Any], timeout: int) -> str:
             raise AssertionError("a blocked command must not ask the user")
 
-        with mock.patch.object(executor.subprocess, "Popen") as popen:
+        with mock.patch.object(executor, "spawn_process") as popen:
             result = self._call(command="sudo whoami", mode="dangerous", prompt=prompt)
 
         popen.assert_not_called()
@@ -458,7 +467,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_a_filename_containing_sudo_is_not_escalation(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"ok")
+            executor, "spawn_process", return_value=_popen(b"ok")
         ):
             result = self._call(command="cat /etc/sudoers", mode="dangerous")
 
@@ -491,27 +500,20 @@ class ExecHandlerTests(unittest.TestCase):
             self._call(command="echo \x00", prompt=lambda request, timeout: "approved")
 
     def test_execution_timeout_is_reported(self) -> None:
-        process = mock.Mock()
-        process.pid = 4321
-        process.returncode = None
-        process.communicate.side_effect = [
-            subprocess.TimeoutExpired(cmd=["/bin/bash", "-c", "sleep"], timeout=5),
-            (b"partial", b""),
-        ]
-        with mock.patch.object(executor.subprocess, "Popen", return_value=process), \
-            mock.patch.object(executor.os, "getpgid", return_value=4321) as getpgid, \
-            mock.patch.object(executor.os, "killpg") as killpg:
+        process = _popen(b"partial")
+        process.wait.side_effect = subprocess.TimeoutExpired(cmd="sleep", timeout=5)
+        with mock.patch.object(executor, "spawn_process", return_value=process):
             result = self._call(timeout=5, prompt=lambda request, timeout: "approved")
 
         self.assertEqual(result["status"], "timeout")
         self.assertEqual(result["timeout_seconds"], 5)
         self.assertEqual(result["stdout"], "partial")
-        getpgid.assert_called_once_with(4321)
-        killpg.assert_called_once_with(4321, signal.SIGKILL)
+        executor.terminate_process_tree.assert_called_once_with(process)
+        executor.close_process.assert_called_once_with(process)
 
     def test_output_is_truncated(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", return_value=_popen(b"abcdefghij")
+            executor, "spawn_process", return_value=_popen(b"abcdefghij")
         ):
             result = self._call(
                 prompt=lambda request, timeout: "approved", max_output_chars=5
@@ -522,7 +524,7 @@ class ExecHandlerTests(unittest.TestCase):
 
     def test_os_error_is_reported(self) -> None:
         with mock.patch.object(
-            executor.subprocess, "Popen", side_effect=OSError("missing shell")
+            executor, "spawn_process", side_effect=OSError("missing shell")
         ):
             result = self._call(prompt=lambda request, timeout: "approved")
 
@@ -549,6 +551,43 @@ class ToolsetTests(unittest.TestCase):
         self.assertEqual(toolset.schemas, [])
         self.assertEqual(toolset.handlers, {})
 
+    def test_disabled_does_not_resolve_shell(self) -> None:
+        with mock.patch("tools.execution.resolve_shell", side_effect=AssertionError("resolved")):
+            self.assertFalse(exec_tools("disabled", sandbox=self.sandbox, default_timeout=10,
+                                        approval_timeout=10, max_output_chars=100))
+
+    def test_foreground_and_job_share_shell_and_exact_reviewed_command(self) -> None:
+        shell = ShellSpec("/bin/bash", "bash")
+        registry = JobRegistry(Path(self._tmp.name), shell=shell)
+        seen = []
+        command = "  echo 'quotes \" $ ; |'\n  "
+        toolset = exec_tools(
+            "review", sandbox=self.sandbox, default_timeout=10, approval_timeout=10,
+            max_output_chars=100, shell=shell, jobs=registry,
+            command_reviewer=lambda request: seen.append(request) or {"risk": "SAFE"},
+        )
+        with mock.patch("tools.execution.tool.run_command", return_value={"status": "completed"}) as run, \
+             mock.patch.object(registry, "start", return_value={"action": "start"}) as start:
+            toolset.handlers["exec_command"](command=command, purpose="test")
+            toolset.handlers["job"](action="start", command=command, purpose="test")
+        self.assertIs(run.call_args.kwargs["shell"], registry.shell)
+        self.assertEqual(start.call_args.args[0], command)
+        self.assertEqual(run.call_args.args[0], command)
+        for request in seen:
+            self.assertEqual(request["command"], command)
+            self.assertEqual(request["shell"], shell.executable)
+            self.assertEqual(request["shell_dialect"], shell.dialect)
+        for schema in toolset.schemas:
+            self.assertIn(shell.executable, schema["function"]["description"])
+
+    def test_mismatched_job_shell_is_rejected(self) -> None:
+        registry = JobRegistry(Path(self._tmp.name), shell=ShellSpec("/bin/bash", "bash"))
+        with self.assertRaisesRegex(ValueError, "same shell"):
+            exec_tools("manual", sandbox=self.sandbox, default_timeout=10, approval_timeout=10,
+                       max_output_chars=100, jobs=registry,
+                       shell=ShellSpec("powershell.exe", "powershell"))
+
+
     def test_enabled_mode_binds_the_policy(self) -> None:
         toolset = exec_tools(
             "manual",
@@ -559,7 +598,7 @@ class ToolsetTests(unittest.TestCase):
             prompt=lambda request, timeout: "denied",
         )
 
-        self.assertEqual(toolset.schemas, [EXEC_TOOL])
+        self.assertIn("Execution shell:", toolset.schemas[0]["function"]["description"])
         result = toolset.handlers["exec_command"](command="echo hi", purpose="test")
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "user_denied")
@@ -582,7 +621,8 @@ class ToolsetTests(unittest.TestCase):
             jobs=registry,
         )
 
-        self.assertEqual(toolset.schemas, [EXEC_TOOL, JOB_TOOL])
+        self.assertEqual([schema["function"]["name"] for schema in toolset.schemas],
+                 ["exec_command", "job"])
         self.assertEqual(set(toolset.handlers), {"exec_command", "job"})
 
     def test_job_start_authorizes_but_read_and_stop_do_not(self) -> None:
@@ -648,6 +688,67 @@ class ToolsetTests(unittest.TestCase):
                 "force",
             },
         )
+
+
+class ForegroundCaptureTests(unittest.TestCase):
+    def test_capture_bounds_during_continuous_draining(self) -> None:
+        capture = executor._Capture(5)
+        test = self
+
+        class Stream:
+            def __init__(self):
+                self.remaining = 1000
+
+            def read(self, size):
+                test.assertLessEqual(len(capture.text), 5)
+                self.remaining -= 1
+                return b"abcdefgh" if self.remaining >= 0 else b""
+
+        capture.read(Stream())
+        self.assertEqual(capture.text, "abcde")
+        self.assertTrue(capture.truncated)
+
+    def test_split_utf8_and_uncapped_capture(self) -> None:
+        capture = executor._Capture(0)
+        stream = mock.Mock()
+        stream.read.side_effect = [b"caf\xc3", b"\xa9", b""]
+        capture.read(stream)
+        self.assertEqual(capture.text, "caf\u00e9")
+        self.assertFalse(capture.truncated)
+
+    def test_interruption_closes_owned_process(self) -> None:
+        process = _popen()
+        process.wait.side_effect = KeyboardInterrupt
+        with mock.patch.object(executor, "spawn_process", return_value=process), \
+             mock.patch.object(executor, "close_process") as close:
+            with self.assertRaises(KeyboardInterrupt):
+                executor.run_command("echo test", ".", 10, 100, ShellSpec("bash", "bash"))
+        close.assert_called_once_with(process)
+
+    def test_native_dual_streams_are_drained_and_bounded(self) -> None:
+        shell = executor.resolve_shell()
+        command = (
+            "[Console]::Write('x' * 200000); [Console]::Error.Write('y' * 200000)"
+            if shell.dialect == "powershell" else
+            "printf '%200000s' | tr ' ' x; printf '%200000s' | tr ' ' y >&2"
+        )
+        result = executor.run_command(command, ".", 10, 100, shell)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["stdout"], "x" * 100)
+        self.assertEqual(result["stderr"], "y" * 100)
+        self.assertTrue(result["truncated"])
+
+    def test_native_timeout_keeps_output(self) -> None:
+        shell = executor.resolve_shell()
+        command = (
+            "[Console]::Write('partial'); Start-Sleep -Seconds 30"
+            if shell.dialect == "powershell" else "printf partial; sleep 30"
+        )
+        result = executor.run_command(command, ".", 2, 100, shell)
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["stdout"], "partial")
+        self.assertIsNone(result["exit_code"])
 
 
 class _Function:

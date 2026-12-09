@@ -15,9 +15,10 @@ import logging
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
+import uuid
 
 from tools.files.operations import atomic_write_bytes
-from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
+from tools.files.paths import MAX_WRITE_BYTES, PathSandbox, validate_component
 
 LOGGER = logging.getLogger(__name__)
 
@@ -110,10 +111,13 @@ class MemoryStore:
         Called *before* the context is rebuilt, so a failed compaction still leaves
         the recovered knowledge on disk.
         """
+        if run_id:
+            validate_component(run_id, "run_id")
         body = (text or "").strip()
         if not body:
             return ""
-        name = f"checkpoint-{run_id or _stamp().replace(' ', '-')}.md"
+        identifier = run_id or datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        name = f"checkpoint-{identifier}-{uuid.uuid4().hex}.md"
         relative = self._relative(name)
         lexical, resolved = self._target(relative)
         atomic_write_bytes(resolved, body.encode("utf-8"))

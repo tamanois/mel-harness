@@ -24,9 +24,9 @@ from core.config import Settings, vision_settings
 from core.text import slug
 from tools.files import FileTools, operations
 from tools.files.checklist import checklist_items, checklist_progress, checklist_text
-from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
+from tools.files.paths import MAX_WRITE_BYTES, PathSandbox, confined_parts
 from tools.files.plan import plan_tool
-from tools.files.router import TASK_PREFIX, RoutedSandbox
+from tools.files.router import RoutedSandbox, task_path
 from tools.policy import ToolPolicy, apply_overrides, resolve
 from tools.vision import vision_tool
 from tools.web import clock_tool, web_tools
@@ -288,8 +288,7 @@ def plan_path(
     sandbox: PathSandbox | RoutedSandbox
     if task_root is not None:
         sandbox = RoutedSandbox(settings.llm_agent_dir, task_root)
-        if candidate != TASK_PREFIX and not candidate.startswith(TASK_PREFIX + "/"):
-            candidate = f"{TASK_PREFIX}/{candidate}"
+        candidate = task_path(candidate)
     else:
         sandbox = PathSandbox(settings.llm_agent_dir)
     lexical, _ = sandbox.resolve(candidate)
@@ -308,7 +307,7 @@ def latest_plan(
     target = folder
     if task_root is not None:
         sandbox = RoutedSandbox(settings.llm_agent_dir, task_root)
-        target = f"{TASK_PREFIX}/{folder}"
+        target = task_path(folder)
     else:
         sandbox = PathSandbox(settings.llm_agent_dir)
 
@@ -339,14 +338,14 @@ def read_plan(sandbox: PathSandbox | RoutedSandbox, plan_target: str) -> str:
     if len(data) > MAX_WRITE_BYTES:
         raise ValueError(f"plan file is too large ({len(data)} bytes; limit {MAX_WRITE_BYTES})")
     try:
-        return data.decode("utf-8")
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as exc:
         raise ValueError("plan file is not valid UTF-8 text") from exc
 
 
 def strip_fences(text: str) -> str:
     """Drop a Markdown fence wrapping the whole answer."""
-    body = (text or "").strip()
+    body = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not body.startswith("```") or not body.endswith("```"):
         return body
     lines = body.splitlines()
@@ -419,7 +418,7 @@ def capture_plan(
     lexical, _ = sandbox.resolve(plan_target)
     if lexical.is_file() and lexical.stat().st_size > 0:
         existing = read_plan(sandbox, plan_target)
-        if stale_text is None or existing != stale_text:
+        if stale_text is None or existing != stale_text.replace("\r\n", "\n").replace("\r", "\n"):
             return Plan(path=sandbox.relative(lexical), text=existing)
 
     text = strip_fences(answer or "")
@@ -447,6 +446,7 @@ _STEP_LIMIT = 140
 
 def plan_state_path(plan_target: str) -> str:
     """``plans/plan-x.md`` -> ``plans/plan-x.state.md``: the executor's progress record."""
+    plan_target = "/".join(confined_parts(plan_target))
     folder, _, name = plan_target.rpartition("/")
     stem = name[:-3] if name.endswith(".md") else name
     state = f"{stem}{_STATE_SUFFIX}"

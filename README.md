@@ -14,20 +14,60 @@ against a local `llama.cpp` server here, but any provider litellm supports will 
 
 ## Requirements
 
-Python 3.10+. Any litellm provider. Node 20+ only if you want the browser tools.
+Target platforms are native Windows 10/11 x64 and Linux with CPython 3.10 through 3.14.
+CI covers `windows-latest` and `ubuntu-latest` at each Python version; this is not a claim that
+every Windows release, shell or Python version has been tested locally. Any litellm provider works.
+Node.js 20+ is needed only for `browser_explore`.
+
+Windows uses PowerShell 7 (`pwsh`) when available, then Windows PowerShell 5.1 (`powershell`).
+Linux keeps `/bin/bash`. No WSL or Unix compatibility shell is needed on Windows. The Windows-only
+`pywin32~=311.0` dependency supports Job Objects; the implementation also has a ctypes fallback.
 
 ## Getting started
 
+### Windows (PowerShell)
+
+From the repository root, with your chosen Python 3.10-3.14 installed:
+
+```powershell
+py -3.14 cli/setup.py
+# Full setup, after installing Node.js LTS (20+ with npm/npx on PATH):
+py -3.14 cli/setup.py --browsers
+```
+
+The setup command creates or reuses `.venv`, installs every Python dependency from
+`requirements.txt` (including `pywin32` on Windows), and creates `.env` only if missing.
+`--browsers` also installs Python Playwright's Chromium and the pinned MCP server/browser.
+It stops with a nonzero exit code on installation failure; an existing `.env` is never replaced.
+Rerun it after updating dependencies. Use a full CPython installation with `venv` support for
+first setup, not an embeddable Python distribution.
+
+Set `MODEL_NAME` and, for a local server, `API_BASE` / `API_KEY` in `.env`. No virtualenv
+activation or execution-policy change is required.
+
+```powershell
+$env:LITELLM_LOCAL_MODEL_COST_MAP = 'True'
+& .\.venv\Scripts\python.exe -m unittest discover -s tests -q
+& .\.venv\Scripts\python.exe main.py --llm-prompt "What time is it?"
+& .\.venv\Scripts\python.exe cli/run_agent.py --goal "Create notes.txt containing hello, then read it back."
+```
+
+### Linux (Bash)
+
 ```bash
 git clone <repository-url> && cd mel-harness
-python -m venv .venv
-.venv/bin/pip install -r requirements.txt
-cp .env.example .env        # set MODEL_NAME, plus API_BASE / API_KEY for a local server
+python3 cli/setup.py
+# Optional full setup, with Node.js LTS installed:
+python3 cli/setup.py --browsers
 ```
+
+On Linux, install your distribution's Python venv package if `python3 -m venv` is unavailable.
+Set `MODEL_NAME`, plus `API_BASE` / `API_KEY` for a local server, in the generated `.env`.
 
 The test suite is mocked end to end, so you can check the wiring before trusting an endpoint:
 
 ```bash
+export LITELLM_LOCAL_MODEL_COST_MAP=True
 .venv/bin/python -m unittest discover -s tests -q
 ```
 
@@ -58,6 +98,7 @@ The ones you will actually touch:
 | `LLM_AGENT_ACCESS_MODE` | `full` | `full` reaches the whole filesystem, `limited` sandboxes the file tools |
 | `LLM_AGENT_WORKSPACE` | mode default | `~/mel-workspace`, or `.agent-dir/shared-workspace` in limited mode |
 | `LLM_AGENT_EXEC_MODE` | `review` | `disabled`, `manual`, `review`, `permissive`, `dangerous` |
+| `LLM_AGENT_EXEC_SHELL` | `auto` | Windows: `pwsh`, then `powershell`; Linux: `/bin/bash`; override with `bash`, `pwsh`, `powershell` or a supported executable path |
 | `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto`, `existing` |
 | `MAX_AGENT_LOOP` | `500` | assistant turns before the run is stopped |
 
@@ -73,6 +114,12 @@ storage. In both modes `sudo`, `doas`, `pkexec` and `su` are refused, and the ha
 (`LLM_AGENT_DIR`: `tasks/`, journal, memory) stays in its own container. Switching modes never
 migrates existing tasks.
 
+On Windows, `.task\evidence\file.txt` and `.task/evidence/file.txt` route to the same confined
+task storage, including supported case/dot aliases. Traversal, drive/UNC/device paths and unsafe
+Windows filename aliases are rejected in confined paths. Full workspace access does not widen
+`.task/` access. Atomic file edits preserve Windows read-only attributes, not arbitrary ACLs or
+POSIX ownership/permission semantics; an open file's sharing rules can still prevent replacement.
+
 ### Shell access
 
 `exec_command` and the background `job` tool follow `llm_agent_exec_mode`, from least to most
@@ -86,6 +133,18 @@ autonomous:
 
 `review` is the default in both access modes. `permissive` and `dangerous` warn at startup. The
 subprocess keeps your permissions either way, so this is authorization, not isolation.
+
+`LLM_AGENT_EXEC_SHELL=auto` selects the platform shell described above. An explicit unavailable
+shell fails rather than silently changing dialect. Foreground commands and background jobs use
+the same shell and managed process ownership: Linux process groups, Windows kill-on-close Job
+Objects. Output is drained with bounded capture, and job logs stay bounded even without polling.
+MCP uses the same managed process lifecycle behind its synchronous API.
+
+Use PowerShell syntax for Windows commands, not Bash syntax. CLI standard streams are configured
+for UTF-8 without changing streams when the library is embedded. PowerShell execution also requests
+UTF-8 output; legacy native programs can still emit another encoding. Approval remains synchronous
+and needs a TTY in `manual`/`review`; recognized elevation commands are blocked, but neither the
+reviewer nor the file sandbox is an OS security boundary.
 
 ## Using the library
 
@@ -201,6 +260,14 @@ attempt next turn). `ChatSession.reset()` drops everything back to the system me
 `cli/run_agent.py` takes a goal or opens an interactive session. Its arguments are `Settings`
 fields, so anything you can put in `.env` also works as a flag.
 
+```powershell
+& .\.venv\Scripts\python.exe cli/run_agent.py --goal "Summarise Hamlet in 3 bullets" --llm-agent-tools false
+& .\.venv\Scripts\python.exe cli/run_agent.py --llm-agent-interactive true
+& .\.venv\Scripts\python.exe cli/run_agent.py --goal "Create a product CRUD API" --plan-mode auto
+& .\.venv\Scripts\python.exe cli/run_agent.py --resume
+& .\.venv\Scripts\python.exe cli/run_agent.py --review-only --task-id "<id>" --llm-agent-task-reviewer-mode review
+```
+
 ```bash
 .venv/bin/python cli/run_agent.py --llm-agent-goal "Summarise Hamlet in 3 bullets" --llm-agent-tools false
 .venv/bin/python cli/run_agent.py --llm-agent-interactive true
@@ -249,7 +316,10 @@ attempt.
 ## Logging
 
 The CLI entry points configure logging; the library never calls `basicConfig`. Output goes to the
-terminal and to `logs/agent-YYYY-MM-DD.log`, rotated at 5 MiB with 5 backups.
+terminal and to `logs/agent-YYYY-MM-DD-PID.log` on Windows, or `logs/agent-YYYY-MM-DD.log` on Linux,
+rotated at 5 MiB with 5 backups. The Windows PID suffix separates simultaneous processes.
+An explicit `LOG_FILE` uses exactly that path on either platform: keep it single-writer because
+rotation is not coordinated across processes.
 
 `LOG_LEVEL` sets the console, `LOG_FILE_LEVEL` the file, so `--log-level warning` quiets the
 terminal without losing the run record. Set `LOG_DIR=` empty to disable the file. Every turn is
@@ -264,12 +334,20 @@ Two paths, for different jobs.
 **`browser_fetch`** fetches one page with Python Playwright when plain `web_fetch` gets blocked.
 The package is in `requirements.txt`; the browser binary is not:
 
+```powershell
+& .\.venv\Scripts\python.exe -m playwright install chromium
+```
+
 ```bash
 .venv/bin/python -m playwright install chromium
 ```
 
 **`browser_explore`** drives the `@playwright/mcp` server and is on by default. It needs Node 20+,
 `npx` and its own Chromium:
+
+```powershell
+npx.cmd --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing
+```
 
 ```bash
 npx --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing
@@ -279,6 +357,32 @@ The default command is `npx --yes @playwright/mcp@0.0.86 --browser chromium`. Ov
 `BROWSER_MCP_COMMAND` to pin another server, or set it empty to drop the tool. The
 `--browser chromium` flag is not optional: the server otherwise uses the system Chrome channel. If
 `npx` is missing you get one warning and no tool, not a failed run.
+
+Native Node/npm's `npx.cmd` launcher is supported on Windows with the normal default command;
+no WSL wrapper or special `BROWSER_MCP_COMMAND` is needed. These are two separate browser
+installations: Python Playwright's Chromium does not replace MCP's `chrome-for-testing`.
+Browser installation downloads are automated by `cli/setup.py --browsers`; live model/browser
+checks remain separate. Neither is required for the offline unit suite. Node.js itself is an
+external prerequisite: install Node.js LTS from https://nodejs.org/ (or your platform's package
+manager) and reopen the terminal so `node` and `npx` are on PATH. PowerShell 7 is optional;
+Windows PowerShell 5.1 is already supported without an extra installation.
+
+If browser downloads fail with `SELF_SIGNED_CERT_IN_CHAIN` on a network whose CA is already
+trusted by the OS, use a current Node.js LTS version and opt into its system certificate store:
+
+```powershell
+py -3.14 cli/setup.py --browsers --use-system-ca
+```
+
+```bash
+python3 cli/setup.py --browsers --use-system-ca
+```
+
+This scopes `NODE_USE_SYSTEM_CA=1` to installation subprocesses and never disables TLS
+verification. Node's system-CA support requires a compatible version (for example Node 24 LTS).
+For other trust errors, configure the correct trusted CA through your network administrator;
+connection resets, such as the observed pywin32 wheel download failure, can still require another
+network. Do not add these installer options or Node environment variables to the harness `.env`.
 
 The executor sees a single `browser_explore(objective, url, context)`. The ~25 MCP tools and the
 screenshot review stay in a sub-agent, so their output never enters the executor's context. With
@@ -314,7 +418,19 @@ commands.md    # copy-paste command cheat sheet
 
 ## Development
 
+```powershell
+$env:LITELLM_LOCAL_MODEL_COST_MAP = 'True'
+& .\.venv\Scripts\python.exe -m compileall -q main.py agents cli client core demo tools tests
+& .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+& .\.venv\Scripts\python.exe cli/smoke_agent.py --offline
+& .\.venv\Scripts\python.exe main.py --llm-demo-stream true
+& .\.venv\Scripts\python.exe main.py --llm-demo-tools true
+& .\.venv\Scripts\python.exe main.py --llm-demo-image ./photo.jpg
+& .\.venv\Scripts\python.exe cli/smoke_agent.py  # optional real endpoint
+```
+
 ```bash
+export LITELLM_LOCAL_MODEL_COST_MAP=True
 .venv/bin/python -m unittest discover -s tests -v   # all tests, no network
 .venv/bin/python main.py                            # chat demo
 LLM_DEMO_STREAM=true .venv/bin/python main.py       # streaming demo
@@ -337,6 +453,32 @@ Only the chat demo reads script arguments:
 The smoke test runs two live turns and stays out of `unittest`, so the suite never touches the
 network. VS Code tasks mirror these commands.
 
+CI creates a fresh venv for each OS/Python combination and invokes its executable directly, without
+activation. It checks dependencies, compiles only source and tests (not `.venv`), and runs the full
+offline suite. No live endpoint, Node or browser installation is required for these tests.
+
+### LiteLLM metadata
+
+`cli/bootstrap.py` defaults `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing LiteLLM, using
+its bundled metadata instead of a startup download. An explicit process environment value is
+honored. Library imports do not apply this CLI default, so set the variable before running tests
+or embedding the library when you need offline metadata. It is a third-party environment variable,
+not a `Settings` field: do not add it to the harness `.env` or pass it as a CLI flag.
+
+```powershell
+$env:LITELLM_LOCAL_MODEL_COST_MAP = 'False'  # explicit opt-in to remote metadata
+& .\.venv\Scripts\python.exe main.py
+Remove-Item Env:LITELLM_LOCAL_MODEL_COST_MAP  # restore CLI default for future launches
+```
+
+```bash
+LITELLM_LOCAL_MODEL_COST_MAP=False .venv/bin/python main.py
+```
+
+Bundled metadata does not disable TLS verification or make model requests offline. For certificate
+errors on a real endpoint or a metadata download, fix the trust/proxy configuration rather than
+disabling verification.
+
 ## Troubleshooting
 
 - **`LLM Provider NOT provided`** — `MODEL_NAME` needs a provider prefix: `openai/gemma4-e4b`.
@@ -355,4 +497,5 @@ network. VS Code tasks mirror these commands.
 - **Image download returns 403** — the host blocks the default User-Agent; set `IMAGE_USER_AGENT`.
 - **`tenacity import failed`** — litellm imports it lazily and no longer declares it; keep it
   pinned while `NUM_RETRIES > 0`.
-- **Pillow install fails** — 13.x needs Python 3.11; the pin is `pillow~=12.3` for this 3.10 venv.
+- **Pillow install fails** — 13.x needs Python 3.11; `pillow~=12.3` preserves the target minimum
+  of Python 3.10 across the supported version range.

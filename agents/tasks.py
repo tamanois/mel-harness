@@ -12,7 +12,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +20,8 @@ from typing import Any
 
 from core.config import Settings
 from core.text import slug
+from tools.files.operations import atomic_write_bytes
+from tools.files.paths import is_link, path_is_within, validate_component
 
 LOGGER = logging.getLogger(__name__)
 
@@ -166,9 +167,12 @@ def resolve_task(
     workspace = resolve_workspace(settings)
 
     # ``task_id`` only selects a task together with ``resume``; on its own it is ignored.
-    chosen = task_id.strip() if resume else ""
+    chosen = task_id if resume else ""
     if chosen:
+        validate_component(chosen, "task_id")
         task_dir = tasks_root / chosen
+        if not path_is_within(task_dir, tasks_root):
+            raise ValueError("task path escapes the tasks root")
         if not task_dir.is_dir():
             raise ValueError(f"no task with id {chosen!r} under {tasks_root}")
     elif resume:
@@ -191,6 +195,9 @@ def resolve_task(
 
     storage = task_dir / STORAGE_DIR
     runtime = task_dir / RUNTIME_DIR
+    for target in (task_dir, storage, runtime):
+        if not path_is_within(target, tasks_root):
+            raise ValueError("task path escapes the tasks root")
     storage.mkdir(parents=True, exist_ok=True)
     runtime.mkdir(parents=True, exist_ok=True)
     workspace.mkdir(parents=True, exist_ok=True)
@@ -308,11 +315,7 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> Path | None:
     """Write JSON through a same-directory temp file plus ``os.replace``."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        os.replace(temporary, path)
+        atomic_write_bytes(path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     except OSError as exc:  # noqa: BLE001 - identity bookkeeping must not kill a run
         LOGGER.warning("task record write failed (%s): %s", path, exc)
         return None
@@ -347,7 +350,11 @@ def _latest_task_id(tasks_root: Path) -> str | None:
         return None
     best: tuple[str, str] | None = None
     for entry in tasks_root.iterdir():
-        if not entry.is_dir():
+        if is_link(entry) or not entry.is_dir():
+            continue
+        try:
+            validate_component(entry.name, "task_id")
+        except ValueError:
             continue
         manifest = _read_manifest_file(entry / RUNTIME_DIR / TASK_MANIFEST_FILENAME)
         stamp = manifest.updated_at if manifest and manifest.updated_at else ""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -359,6 +360,117 @@ class BuildAgentTests(unittest.TestCase):
         (agent.handlers or {})["write_file"](path="plans/p.md", content="ok")
 
         self.assertTrue((self.agent_dir / "plans" / "p.md").is_file())
+
+    def test_existing_task_plan_alias_loads_as_a_canonical_logical_path(self) -> None:
+        storage = self.agent_dir.parent / "storage"
+        (storage / "plans").mkdir(parents=True)
+        (storage / "plans/p.md").write_bytes(b"# Plan\r\n")
+        spellings = ["./.task/./plans/p.md"]
+        if os.name == "nt":
+            spellings.append(r".TASK\plans\p.md")
+        for spelling in spellings:
+            plan = run_agent._load_existing_plan(_settings(llm_agent_dir=self.agent_dir), task_root=storage, target=spelling)
+            self.assertIsNotNone(plan)
+            assert plan is not None
+            self.assertEqual(plan.path, ".task/plans/p.md")
+            self.assertEqual(plan.text, "# Plan\n")
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(run_agent._load_existing_plan(_settings(llm_agent_dir=self.agent_dir), task_root=storage, target=str(storage / "plans/p.md")))
+
+    def test_state_identity_and_destructive_ancestors_are_protected(self) -> None:
+        for access_mode in ("full", "limited"):
+            with self.subTest(access_mode=access_mode):
+                agent = build_agent(
+                    _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode=access_mode),
+                    state_target="plans/p.state.md",
+                    protected_paths=("plans/p.state.md",),
+                )
+                handlers = agent.handlers or {}
+                state = self.agent_dir / "plans/p.state.md"
+                state.parent.mkdir(parents=True, exist_ok=True)
+                state.write_bytes(b"- [ ] step\r\n")
+                handlers["write_file"](path="plans/p.md", content="# editable", overwrite=True)
+                for name, arguments in (
+                    ("write_file", {"path": "./plans/p.state.md", "content": "wipe", "overwrite": True}),
+                    ("edit_file", {"path": "plans/p.state.md", "start_line": 1, "end_line": 1, "content": "wipe"}),
+                    ("delete_path", {"path": "plans", "recursive": True}),
+                    ("move_path", {"source": "plans", "destination": "moved"}),
+                    ("move_path", {"source": "plans/p.md", "destination": "plans/p.state.md"}),
+                ):
+                    with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                        handlers[name](**arguments)
+                alias = self.agent_dir / "state-hardlink.md"
+                os.link(state, alias)
+                try:
+                    with self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                        handlers["write_file"](path=alias.name, content="wipe", overwrite=True)
+                finally:
+                    alias.unlink()
+                if access_mode == "full":
+                    for path in (str(state), str(state.parent), str(self.agent_dir / "../" / self.agent_dir.name / "plans")):
+                        with self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                            handlers["delete_path"](path=path, recursive=True)
+                if os.name == "nt":
+                    with self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                        handlers["write_file"](path=r"PLANS\P.STATE.MD", content="wipe", overwrite=True)
+                self.assertEqual(state.read_bytes(), b"- [ ] step\r\n")
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows junctions")
+    def test_routed_state_junction_alias_is_protected_but_link_removal_is_safe(self) -> None:
+        storage = self.agent_dir.parent / "storage"
+        plans = storage / "plans"
+        plans.mkdir(parents=True)
+        state = plans / "p.state.md"
+        state.write_bytes(b"- [ ] step\r\n")
+        self.agent_dir.mkdir(parents=True, exist_ok=True)
+        alias = self.agent_dir / "alias"
+        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(alias), str(plans)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full"),
+            task_root=storage,
+            state_target=".task/plans/p.state.md",
+            protected_paths=(".task/plans/p.state.md",),
+        )
+        handlers = agent.handlers or {}
+        for path in (r".TASK\plans\P.STATE.MD", "alias/p.state.md", str(state)):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                handlers["write_file"](path=path, content="wipe", overwrite=True)
+        for path in (".task/plans", str(plans)):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                handlers["delete_path"](path=path, recursive=True)
+        handlers["write_file"](path=".task/plans/p.md", content="# editable")
+        handlers["delete_path"](path="alias", recursive=True)
+        self.assertFalse(alias.exists())
+        self.assertEqual(state.read_bytes(), b"- [ ] step\r\n")
+
+    def test_bound_state_symlink_and_its_directory_are_protected(self) -> None:
+        plans = self.agent_dir / "plans"
+        plans.mkdir(parents=True)
+        backing = self.agent_dir.parent / "backing.md"
+        backing.write_bytes(b"- [ ] step\n")
+        state = plans / "p.state.md"
+        try:
+            state.symlink_to(backing)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full"),
+            protected_paths=("plans/p.state.md",),
+        )
+        handlers = agent.handlers or {}
+        for path in ("plans/p.state.md", "plans"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                handlers["delete_path"](path=path, recursive=True)
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "tick_checklist_item"):
+                handlers["move_path"](source=path, destination="moved")
+        alias = self.agent_dir / "unrelated.md"
+        alias.symlink_to(backing)
+        handlers["delete_path"](path="unrelated.md")
+        self.assertTrue(state.is_symlink())
+        self.assertEqual(backing.read_bytes(), b"- [ ] step\n")
 
     def test_budgets_and_sampling_are_forwarded(self) -> None:
         agent = build_agent(
@@ -2563,6 +2675,15 @@ class GoalResolutionTests(unittest.TestCase):
             run_agent._resolve_goal(
                 _settings(llm_agent_goal="inline", llm_agent_goal_file=str(path))
             )
+
+    def test_goal_newlines_are_logical_lf_without_rewriting_the_file(self) -> None:
+        path = self.root / "brief.md"
+        original = b"  # Brief\r\n\r\nFirst\rSecond\nThird\r\n"
+        path.write_bytes(original)
+        expected = "# Brief\n\nFirst\nSecond\nThird"
+        self.assertEqual(run_agent._resolve_goal(_settings(llm_agent_goal_file=str(path))), expected)
+        self.assertEqual(run_agent._resolve_goal(_settings(llm_agent_goal=original.decode())), expected)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_missing_goal_file_raises(self) -> None:
         with self.assertRaises(ValueError):

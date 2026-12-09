@@ -10,6 +10,17 @@ Selected by the ``LLM_DEMO_*`` settings, see ``.env.example``:
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cli.bootstrap import bootstrap_cli
+from cli.stdio import configure_stdio
+
+bootstrap_cli()
+configure_stdio()
+
 from client.llm_client import LLMClient
 from core.config import Settings
 from core.logging_setup import configure_logging

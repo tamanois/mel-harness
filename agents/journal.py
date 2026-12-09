@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-from tools.files.paths import PathSandbox
+from tools.files.paths import PathSandbox, validate_component
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +45,8 @@ class Journal:
     ) -> None:
         self.sandbox = sandbox
         directory = directory.strip()
+        if stamp:
+            validate_component(stamp, "journal stamp")
         name = f"journal-{stamp or datetime.now().strftime('%Y-%m-%d-%H%M%S')}.jsonl"
         relative = f"{directory}/{name}" if directory else name
         lexical, _ = sandbox.resolve(relative)
@@ -107,18 +110,11 @@ def read_journal(
     messages: list[dict[str, Any]] = []
     for journal in candidates:
         try:
-            with journal.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(entry, dict) and entry.get("type") not in _MARKER_TYPES:
-                        messages.append(entry)
-        except OSError as exc:  # noqa: BLE001 - a read failure must not break the review
+            sandbox.resolve(sandbox.relative(journal))
+            for entry in _entries(journal):
+                if entry.get("type") not in _MARKER_TYPES:
+                    messages.append(entry)
+        except (OSError, ValueError) as exc:  # noqa: BLE001 - a read failure must not break the review
             LOGGER.warning("journal read failed (%s): %s", sandbox.relative(journal), exc)
     if limit > 0 and len(messages) > limit:
         messages = messages[-limit:]
@@ -153,36 +149,38 @@ def journal_runs(
     )
     for journal in candidates:
         try:
-            with journal.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(entry, dict):
-                        continue
-                    kind = entry.get("type")
-                    if kind not in _MARKER_TYPES:
-                        continue
-                    run_id = str(entry.get("run_id") or journal.stem)
-                    record = runs.get(run_id)
-                    if record is None:
-                        record = {"run_id": run_id, "file": sandbox.relative(journal)}
-                        runs[run_id] = record
-                        order.append(run_id)
-                    if kind == RUN_START:
-                        record.setdefault("task_id", str(entry.get("task_id") or ""))
-                        record.setdefault("label", str(entry.get("label") or ""))
-                        record["started_at"] = str(entry.get("ts") or "")
-                    else:
-                        record["status"] = str(entry.get("status") or "")
-                        record["ended_at"] = str(entry.get("ts") or "")
-        except OSError as exc:  # noqa: BLE001 - a read failure must not break the review
+            sandbox.resolve(sandbox.relative(journal))
+            for entry in _entries(journal):
+                kind = entry.get("type")
+                if kind not in _MARKER_TYPES:
+                    continue
+                run_id = str(entry.get("run_id") or journal.stem)
+                record = runs.get(run_id)
+                if record is None:
+                    record = {"run_id": run_id, "file": sandbox.relative(journal)}
+                    runs[run_id] = record
+                    order.append(run_id)
+                if kind == RUN_START:
+                    record.setdefault("task_id", str(entry.get("task_id") or ""))
+                    record.setdefault("label", str(entry.get("label") or ""))
+                    record["started_at"] = str(entry.get("ts") or "")
+                else:
+                    record["status"] = str(entry.get("status") or "")
+                    record["ended_at"] = str(entry.get("ts") or "")
+        except (OSError, ValueError) as exc:  # noqa: BLE001 - a read failure must not break the review
             LOGGER.warning("journal read failed (%s): %s", sandbox.relative(journal), exc)
     result = [runs[run_id] for run_id in order]
     if limit > 0 and len(result) > limit:
         result = result[-limit:]
     return result
+
+
+def _entries(path: Path) -> Iterator[dict[str, Any]]:
+    with path.open("rb") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(entry, dict):
+                yield entry

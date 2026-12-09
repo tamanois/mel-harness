@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 from datetime import datetime
 from pathlib import Path
 
 from core.config import Settings
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_WINDOWS = os.name == "nt"
 
 
 def log_path(settings: Settings, *, today: datetime | None = None) -> Path | None:
@@ -37,7 +39,8 @@ def log_path(settings: Settings, *, today: datetime | None = None) -> Path | Non
 
     day = (today or datetime.now()).strftime("%Y-%m-%d")
     prefix = settings.log_file_prefix.strip() or "agent"
-    return Path(directory).expanduser() / f"{prefix}-{day}.log"
+    discriminator = f"-{os.getpid()}" if _WINDOWS else ""
+    return Path(directory).expanduser() / f"{prefix}-{day}{discriminator}.log"
 
 
 def _level(name: str, default: int) -> int:

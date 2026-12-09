@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from agents.session import RunResult, RunStatus
@@ -140,6 +143,14 @@ class BrowserToolsTests(unittest.TestCase):
             raise RuntimeError("npx missing")
 
         self.assertFalse(browser_tools("npx foo", _client_factory=factory))
+
+    def test_discovery_and_cleanup_failure_still_returns_empty(self):
+        client = _FakeClient([])
+        client.list_tools = mock.Mock(side_effect=ValueError("bad discovery"))
+        client.close = mock.Mock(side_effect=OSError("cleanup failed"))
+        with self.assertLogs(browser_module.LOGGER, level="WARNING"):
+            self.assertFalse(browser_tools("npx foo", _client_factory=lambda *args, **kwargs: client))
+        client.close.assert_called_once_with()
 
     def test_handler_forwards_and_returns_text(self):
         toolset, _captured = _build([NAV_TOOL])
@@ -509,6 +520,52 @@ class BrowserStartupTests(unittest.TestCase):
 
         self.assertFalse(toolset)
         factory.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows command-line parsing")
+    def test_windows_quoting_and_literal_shell_metacharacters(self) -> None:
+        self.assertEqual(browser_module._command_argv(
+            '"C:\\Program Files\\node.exe" "C:\\npm dir\\npx-cli.js" "a&b" "%PATH%"'
+        ), [r"C:\Program Files\node.exe", r"C:\npm dir\npx-cli.js", "a&b", "%PATH%"])
+        with self.assertRaises(ValueError):
+            browser_module._command_argv('npx "unterminated')
+
+    def test_npx_batch_resolves_to_node_without_shell(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            prefix = Path(root)
+            launcher = prefix / "npx.cmd"
+            script = prefix / "node_modules" / "npm" / "bin" / "npx-cli.js"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            node = prefix / "separate" / "node.exe"
+            node.parent.mkdir()
+            node.touch()
+            with mock.patch.object(browser_module, "Path", type(prefix)), \
+                    mock.patch.object(browser_module.os, "name", "nt"), mock.patch.object(
+                browser_module.shutil, "which", side_effect=[str(launcher), str(node)]
+            ):
+                argv = browser_module._resolve_argv(["npx.cmd", "a&b", "%PATH%"])
+            self.assertEqual(argv, [str(node), str(script), "a&b", "%PATH%"])
+
+    def test_unknown_batch_wrapper_is_not_launched(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            prefix = Path(root)
+            with mock.patch.object(browser_module, "Path", type(prefix)), \
+                    mock.patch.object(browser_module.os, "name", "nt"), \
+                    mock.patch.object(browser_module.shutil, "which", return_value=str(prefix / "other.cmd")):
+                with self.assertRaises(ValueError):
+                    browser_module._resolve_argv(["other.cmd", "a&b"])
+
+    def test_dead_cache_is_replaced_even_when_cleanup_fails(self) -> None:
+        stale = mock.Mock(alive=False)
+        stale.close.side_effect = OSError("cleanup failed")
+        fresh = _FakeClient([NAV_TOOL])
+        key = (("resolved", "--headless"), 5.0, None)
+        browser_module._CLIENTS[key] = (stale, [NAV_TOOL])
+        with mock.patch.object(browser_module, "_resolve_argv", return_value=["resolved"]), \
+                mock.patch.object(browser_module, "McpClient", return_value=fresh):
+            self.assertTrue(browser_tools("npx", timeout=5.0))
+        self.assertIs(browser_module._CLIENTS[key][0], fresh)
+        stale.close.assert_called_once_with()
 
     def test_a_second_call_reuses_the_server(self) -> None:
         constructed: list[object] = []

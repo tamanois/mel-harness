@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 import uuid
 from collections.abc import Mapping
@@ -14,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from core.metrics import format_duration
+from tools.files.operations import atomic_write_bytes
+from tools.files.paths import validate_component
 
 RUN_LOGGER = "agent.run"
 LOGGER = logging.getLogger(__name__)
@@ -157,6 +158,7 @@ def start_record(
     """Begin the invocation record, writing a ``running`` snapshot before the first turn."""
     global _ACTIVE
     identifier = run_id or new_run_id()
+    validate_component(identifier, "run_id")
     record = RunRecord(
         run_id=identifier,
         path=Path(directory) / f"{identifier}.json",
@@ -245,10 +247,8 @@ def _persist(record: RunRecord) -> None:
     """Write the record atomically; a failure is logged and never breaks the run."""
     try:
         record.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = record.path.with_name(f".{record.path.name}.{os.getpid()}.tmp")
-        temporary.write_text(
-            json.dumps(_payload(record), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        atomic_write_bytes(
+            record.path, (json.dumps(_payload(record), indent=2, sort_keys=True) + "\n").encode("utf-8")
         )
-        os.replace(temporary, record.path)
     except OSError as exc:  # noqa: BLE001 - bookkeeping must not kill the run
         LOGGER.warning("run record write failed (%s): %s", record.path, exc)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -40,13 +41,19 @@ class FileToolsTests(unittest.TestCase):
     def _write(self, relative: str, text: str) -> Path:
         path = self.files.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text.encode("utf-8"))
         return path
 
     def _link(self, target: str | Path, relative: str) -> Path:
         link = self.files.root / relative
         link.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(target), link)
+        resolved_target = Path(target) if Path(target).is_absolute() else link.parent / target
+        try:
+            os.symlink(str(target), link, target_is_directory=resolved_target.is_dir())
+        except OSError as exc:
+            if exc.winerror == 1314 if hasattr(exc, "winerror") else False:
+                self.skipTest("Windows symlink privilege unavailable")
+            raise
         return link
 
     def test_root_is_created(self) -> None:
@@ -74,6 +81,44 @@ class FileToolsTests(unittest.TestCase):
     def test_absolute_paths_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
             self.files.write_file(str(self.base / "outside.txt"), "x")
+
+    def test_full_mode_destructive_root_ancestors_are_rejected(self) -> None:
+        files = FileTools(self.root, access_mode="full")
+        for path in ("..", str(self.base), "../agent_dir"):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    files.delete_path(path, recursive=True)
+                with self.assertRaises(ValueError):
+                    files.move_path(path, str(self.base / "moved"))
+        self.assertTrue(self.root.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows junctions")
+    def test_junction_walk_move_and_delete_preserve_the_target(self) -> None:
+        target = self._write("real/target.txt", "secret")
+        link = self.root / "junction"
+        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target.parent)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(self.files.read_file("junction/target.txt")["content"], "secret")
+        listing = self.files.list_files(recursive=True)
+        self.assertNotIn("junction/target.txt", [entry["path"] for entry in listing["entries"]])
+        self.assertEqual([entry["path"] for entry in self.files.search_names("target")["results"]], ["real/target.txt"])
+        self.assertEqual([entry["path"] for entry in self.files.search_content("secret")["results"]], ["real/target.txt"])
+        self.files.move_path("junction", "nested/junction")
+        self.assertEqual((self.root / "nested/junction/target.txt").read_bytes(), b"secret")
+        self.files.delete_path("nested/junction", recursive=True)
+        self.assertEqual(target.read_bytes(), b"secret")
+
+    @unittest.skipUnless(os.name == "nt", "Native Windows junctions")
+    def test_recursive_directory_delete_does_not_follow_a_junction(self) -> None:
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_bytes(b"secret")
+        parent = self.root / "parent"
+        parent.mkdir()
+        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(parent / "escape"), str(outside)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.files.delete_path("parent", recursive=True)
+        self.assertEqual((outside / "secret.txt").read_bytes(), b"secret")
 
     def test_parent_traversal_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -411,10 +456,11 @@ class FileToolsTests(unittest.TestCase):
     def test_overwrite_preserves_the_file_mode(self) -> None:
         target = self._write("notes.txt", "hello")
         os.chmod(target, 0o640)
+        expected = S_IMODE(target.stat().st_mode)
 
         self.files.write_file("notes.txt", "bye", overwrite=True)
 
-        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(S_IMODE(target.stat().st_mode), expected)
 
     def test_write_file_requires_boolean_flags(self) -> None:
         self.files.write_file("notes.txt", "hello")
@@ -601,13 +647,37 @@ class FileToolsTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.files.edit_file("notes.txt", 1, 1, "two")
         self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "one\n")
-        self.assertEqual(list(self.files.root.glob(".edit-*.tmp")), [])
+        self.assertEqual(list(self.files.root.glob(".atomic-*.tmp")), [])
 
     def test_edit_file_preserves_mode(self) -> None:
         path = self._write("notes.txt", "one\n")
         path.chmod(0o640)
+        expected = S_IMODE(path.stat().st_mode)
         self.files.edit_file("notes.txt", 1, 1, "two")
-        self.assertEqual(S_IMODE(path.stat().st_mode), 0o640)
+        self.assertEqual(S_IMODE(path.stat().st_mode), expected)
+
+    def test_atomic_cleanup_does_not_mask_replace_error(self) -> None:
+        target = self._write("notes.txt", "original")
+        with mock.patch.object(files_operations.os, "replace", side_effect=OSError("replace failed")), \
+                mock.patch.object(Path, "unlink", side_effect=OSError("cleanup failed")):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                files_operations.atomic_write_bytes(target, b"new", mode=0o444)
+        self.assertEqual(target.read_bytes(), b"original")
+        for temporary in target.parent.glob(".atomic-*.tmp"):
+            temporary.chmod(0o600)
+            temporary.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-only attributes")
+    def test_readonly_replace_keeps_original_and_cleans_temp(self) -> None:
+        target = self._write("notes.txt", "original")
+        target.chmod(0o444)
+        try:
+            with self.assertRaises(PermissionError):
+                self.files.write_file("notes.txt", "new", overwrite=True)
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(list(target.parent.glob(".atomic-*.tmp")), [])
+        finally:
+            target.chmod(0o600)
 
     def test_create_directory_is_idempotent(self) -> None:
         first = self.files.create_directory("a/b")
@@ -709,6 +779,22 @@ class FileToolsTests(unittest.TestCase):
         self.assertEqual(Path(os.readlink(moved)), target.resolve())
         self.assertTrue(target.exists())
         self.assertFalse((self.files.root / "link.txt").is_symlink())
+
+    def test_move_directory_symlink_keeps_target_type(self) -> None:
+        self._write("real/target.txt", "x")
+        self._link("real", "linkdir")
+        self.files.move_path("linkdir", "nested/linkdir")
+        self.assertEqual((self.root / "nested/linkdir/target.txt").read_bytes(), b"x")
+        self.files.delete_path("nested/linkdir", recursive=True)
+        self.assertTrue((self.root / "real/target.txt").exists())
+
+    def test_failed_symlink_creation_does_not_remove_source(self) -> None:
+        self._write("target.txt", "x")
+        source = self._link("target.txt", "link.txt")
+        with mock.patch.object(files_operations.os, "symlink", side_effect=OSError("no privilege")):
+            with self.assertRaises(OSError):
+                self.files.move_path("link.txt", "nested/link.txt")
+        self.assertTrue(source.is_symlink())
 
     def test_move_reports_cross_device_error(self) -> None:
         self._write("source.txt", "x")
@@ -812,10 +898,11 @@ class ChecklistToolTests(unittest.TestCase):
 
     def test_file_mode_is_preserved(self) -> None:
         self.path.chmod(0o640)
+        expected = S_IMODE(self.path.stat().st_mode)
 
         tick_checklist_item(self.sandbox, "plans/p.md", 1)
 
-        self.assertEqual(S_IMODE(self.path.stat().st_mode), 0o640)
+        self.assertEqual(S_IMODE(self.path.stat().st_mode), expected)
 
     def test_schema_declares_the_expected_parameters(self) -> None:
         function = CHECKLIST_TOOL["function"]
@@ -980,10 +1067,11 @@ class UpdatePlanToolTests(unittest.TestCase):
     def test_file_mode_is_preserved_when_replacing(self) -> None:
         update_plan(self.sandbox, self.target, "first")
         self.path.chmod(0o640)
+        expected = S_IMODE(self.path.stat().st_mode)
 
         update_plan(self.sandbox, self.target, "second")
 
-        self.assertEqual(S_IMODE(self.path.stat().st_mode), 0o640)
+        self.assertEqual(S_IMODE(self.path.stat().st_mode), expected)
 
     def test_append_keeps_the_earlier_text(self) -> None:
         update_plan(self.sandbox, self.target, "## Goal\n\nship it\n")

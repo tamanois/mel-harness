@@ -10,13 +10,24 @@ before, and the model only ever sees logical paths.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 from typing import Any
 
-from tools.files.paths import FullSandbox, PathSandbox
+from tools.files.paths import (
+    FullSandbox, PathSandbox, confined_parts, is_link, path_is_within, same_path,
+)
 
 #: Reserved logical prefix that addresses the active task's storage.
 TASK_PREFIX = ".task"
+
+
+def task_path(raw_path: str) -> str:
+    """Validate a configured task subpath before adding its logical namespace."""
+    parts = confined_parts(raw_path)
+    if parts and (parts[0].casefold() == TASK_PREFIX if os.name == "nt" else parts[0] == TASK_PREFIX):
+        parts = parts[1:]
+    return "/".join((TASK_PREFIX, *parts))
 
 
 class RoutedSandbox:
@@ -50,9 +61,13 @@ class RoutedSandbox:
             raise ValueError("path must be a non-empty string")
         if "\x00" in raw_path:
             raise ValueError("path must not contain NUL bytes")
-        if raw_path == TASK_PREFIX or raw_path.startswith(TASK_PREFIX + "/"):
-            sub = raw_path[len(TASK_PREFIX):].lstrip("/")
-            return self.task, (sub or ".")
+        supplied = Path(raw_path)
+        parts = supplied.parts
+        if not supplied.anchor and parts and (
+            parts[0].casefold() == TASK_PREFIX if os.name == "nt" else parts[0] == TASK_PREFIX
+        ):
+            parts = confined_parts(raw_path)
+            return self.task, ("/".join(parts[1:]) or ".")
         return self.workspace, raw_path
 
     def resolve(self, raw_path: str) -> tuple[Path, Path]:
@@ -62,6 +77,7 @@ class RoutedSandbox:
 
     def relative(self, path: Path) -> str:
         """Render ``path`` in the logical namespace (``.task/…`` or workspace-relative)."""
+        path = Path(os.path.abspath(path))
         try:
             relative = path.relative_to(self.task.root)
         except ValueError:
@@ -72,25 +88,28 @@ class RoutedSandbox:
 
     def require_not_root(self, path: Path, action: str) -> None:
         """Reject an operation that would act on either root itself."""
-        if path in (self.workspace.root, self.task.root):
+        if any(
+            same_path(path, root) or (
+                action in ("delete", "move") and not is_link(path) and path_is_within(root, path)
+            )
+            for root in (self.workspace.root, self.task.root)
+        ):
             raise ValueError(f"cannot {action} the agent workspace root")
 
     def require_same_namespace(self, first: Path, second: Path) -> None:
         """Reject moving an entry between the shared workspace and ``.task/`` storage."""
-        if self._namespace(first) is not self._namespace(second):
+        first_logical = Path(os.path.abspath(first)).is_relative_to(self.task.root)
+        second_logical = Path(os.path.abspath(second)).is_relative_to(self.task.root)
+        if first_logical != second_logical or self._namespace(first) is not self._namespace(second):
             raise ValueError("cannot move between the shared workspace and .task/ storage")
 
     def _namespace(self, path: Path) -> PathSandbox:
-        try:
-            path.relative_to(self.task.root)
-        except ValueError:
-            return self.workspace
-        return self.task
+        return self.task if path_is_within(path, self.task.root) else self.workspace
 
     def entry(self, path: Path) -> dict[str, Any]:
         """Describe one directory entry without following symlinks."""
         relative = self.relative(path)
-        if path.is_symlink():
+        if is_link(path):
             entry_type = "symlink"
         elif path.is_dir():
             entry_type = "directory"
@@ -101,7 +120,7 @@ class RoutedSandbox:
 
         entry: dict[str, Any] = {"path": relative, "type": entry_type}
         try:
-            stat = path.lstat() if path.is_symlink() else path.stat()
+            stat = path.lstat()
         except OSError:
             return entry
 

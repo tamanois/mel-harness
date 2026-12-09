@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -23,6 +25,72 @@ _SEARXNG_PAYLOAD = {
 
 _SEARCH_URL = "http://searx.test/search"
 _FETCH_URL = "http://crawler.test/fetch"
+
+
+class CliBootstrapTests(unittest.TestCase):
+    def _run(self, script: str, override: str | None = None) -> None:
+        environment = dict(os.environ)
+        environment.pop("LITELLM_LOCAL_MODEL_COST_MAP", None)
+        if override is not None:
+            environment["LITELLM_LOCAL_MODEL_COST_MAP"] = override
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=Path(__file__).resolve().parent.parent,
+            env=environment, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_helper_import_is_inert_and_call_sets_default(self) -> None:
+        self._run('''
+import os, sys
+from cli.bootstrap import bootstrap_cli
+assert 'LITELLM_LOCAL_MODEL_COST_MAP' not in os.environ
+assert 'litellm' not in sys.modules
+bootstrap_cli()
+assert os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] == 'True'
+bootstrap_cli()
+assert os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] == 'True'
+''')
+
+    def test_helper_honors_explicit_override_including_empty(self) -> None:
+        for override in ("False", ""):
+            with self.subTest(override=override):
+                self._run(f'''
+import os
+from cli.bootstrap import bootstrap_cli
+bootstrap_cli()
+assert os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] == {override!r}
+''', override)
+
+    def test_entrypoints_set_policy_before_provider_import(self) -> None:
+        for entry in ("cli.demo", "cli.smoke_agent", "cli.eval_agent", "main"):
+            for override in (None, "False"):
+                with self.subTest(entry=entry, override=override):
+                    self._run(f'''
+import importlib, importlib.abc, os, sys
+class ReachedProvider(Exception):
+    pass
+class CheckPolicy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == 'client.llm_client':
+            assert os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] == {(override or 'True')!r}
+            raise ReachedProvider()
+sys.meta_path.insert(0, CheckPolicy())
+try:
+    importlib.import_module({entry!r})
+except ReachedProvider:
+    pass
+else:
+    raise AssertionError('provider boundary was not reached')
+''', override)
+
+    def test_default_cli_imports_with_network_connections_refused(self) -> None:
+        self._run('''
+import importlib, socket
+from unittest import mock
+with mock.patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')):
+    for entry in ('cli.demo', 'cli.smoke_agent', 'cli.eval_agent'):
+        importlib.import_module(entry)
+''')
 
 
 class _Response:
@@ -213,6 +281,23 @@ class DemoWeatherTests(unittest.TestCase):
 
 
 class BrowserFetchTests(unittest.TestCase):
+    def test_missing_playwright_returns_failed(self) -> None:
+        with mock.patch.dict(sys.modules, {"playwright.sync_api": None}):
+            result = web_tools.browser_fetch("http://local.test")
+        self.assertEqual(result["status"], "failed")
+
+    def test_page_creation_failure_closes_browser_and_bounds_launch(self) -> None:
+        api = mock.MagicMock()
+        browser = api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        browser.new_page.side_effect = RuntimeError("page failed")
+        with mock.patch.dict(sys.modules, {"playwright.sync_api": api}):
+            result = web_tools.browser_fetch("http://local.test", _timeout=3)
+        self.assertEqual(result["status"], "failed")
+        browser.close.assert_called_once_with()
+        api.sync_playwright.return_value.__enter__.return_value.chromium.launch.assert_called_once_with(
+            headless=True, timeout=3000
+        )
+
     def test_html_to_text_strips_tags(self) -> None:
         html = '<html><body><p>Hello <b>world</b></p><script>bad()</script></body></html>'
         result = web_tools._browser_html_to_text(html, max_characters=100)

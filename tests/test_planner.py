@@ -97,6 +97,25 @@ class RoutedPlanPathTests(unittest.TestCase):
 
         self.assertEqual(target, ".task/custom/run.md")
 
+    def test_configured_task_alias_is_not_prefixed_twice(self) -> None:
+        spellings = ["./.task/./custom/run.md"]
+        if os.name == "nt":
+            spellings.append(r".TASK\custom\run.md")
+        for spelling in spellings:
+            settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_file=spelling)
+            self.assertEqual(planner.plan_path(settings, "goal", task_root=self.storage), ".task/custom/run.md")
+
+    def test_absolute_task_plan_configuration_is_rejected_before_prefixing(self) -> None:
+        settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_file=str(self.storage / "p.md"))
+        with self.assertRaises(ValueError):
+            planner.plan_path(settings, "goal", task_root=self.storage)
+
+    def test_latest_plan_accepts_an_already_prefixed_directory(self) -> None:
+        (self.storage / "plans").mkdir(parents=True)
+        (self.storage / "plans/plan-one.md").write_bytes(b"# Plan\r\n")
+        settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_dir="./.task/plans")
+        self.assertEqual(planner.latest_plan(settings, task_root=self.storage), ".task/plans/plan-one.md")
+
     def test_latest_plan_reads_task_storage(self) -> None:
         settings = _settings(llm_agent_dir=self.workspace, llm_agent_plan_dir="plans")
         (self.storage / "plans").mkdir(parents=True)
@@ -191,6 +210,27 @@ class CapturePlanTests(unittest.TestCase):
             (self.agent_dir / "plans" / "p.md").read_text(encoding="utf-8"),
             "## Goal\n\nship it",
         )
+
+    def test_existing_crlf_plan_is_normalized_without_rewriting(self) -> None:
+        target = self.agent_dir / "p.md"
+        original = b"# Plan\r\n\r\n## Steps\r\n1. Do it\r\n"
+        target.write_bytes(original)
+        plan = planner.capture_plan(self.sandbox, "p.md", "ignored")
+        self.assertEqual(plan.text, original.decode().replace("\r\n", "\n"))
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_newline_only_change_does_not_count_as_replanning(self) -> None:
+        target = self.agent_dir / "p.md"
+        target.write_bytes(b"# Old\n\nDo it\n")
+        with self.assertRaisesRegex(ValueError, "no plan text"):
+            planner.capture_plan(self.sandbox, "p.md", "", stale_text="# Old\r\n\r\nDo it\r\n")
+        self.assertEqual(target.read_bytes(), b"# Old\n\nDo it\n")
+
+    def test_fallback_crlf_answer_is_saved_as_lf(self) -> None:
+        with self.assertLogs("agents.planner", level="WARNING"):
+            plan = planner.capture_plan(self.sandbox, "p.md", "# Plan\r\n\r\nDo it\r\n")
+        self.assertEqual(plan.text, "# Plan\n\nDo it")
+        self.assertEqual((self.agent_dir / "p.md").read_bytes(), b"# Plan\n\nDo it")
 
     def test_fallback_strips_a_wrapping_markdown_fence(self) -> None:
         with self.assertLogs("agents.planner", level="WARNING"):

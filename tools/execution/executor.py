@@ -11,22 +11,25 @@ that tries to read from the terminal fails instead of blocking the run.
 
 from __future__ import annotations
 
-import os
-import signal
+import codecs
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
-#: Shell used to interpret the command string. ``-c`` lets pipes and redirects
-#: work, which is what the tool schema promises.
-SHELL = "/bin/bash"
+from tools.execution.processes import close_process, spawn_process, terminate_process_tree
+from tools.execution.shell import ShellSpec, resolve_shell
 
 #: Grace period for draining output after a timeout kill. Bounded so a grandchild
 #: that escaped the process group cannot hang the tool call forever.
 _DRAIN_TIMEOUT = 5
 
 
-def run_command(command: str, cwd: str | Path, timeout: int, max_output_chars: int) -> dict[str, Any]:
+def run_command(
+    command: str, cwd: str | Path, timeout: int, max_output_chars: int,
+    shell: ShellSpec | None = None,
+) -> dict[str, Any]:
     """Execute ``command`` in ``cwd`` and return a structured result.
 
     The process is started in a new session, so a timeout kills the whole process
@@ -38,67 +41,67 @@ def run_command(command: str, cwd: str | Path, timeout: int, max_output_chars: i
     never raises for an expected subprocess failure.
     """
     try:
-        process = subprocess.Popen(
-            [SHELL, "-c", command],
+        process = spawn_process(
+            resolve_shell(shell or "auto").argv(command),
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
+            bufsize=0,
         )
     except OSError as exc:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
+    captures = [_Capture(max_output_chars), _Capture(max_output_chars)]
+    readers = [
+        threading.Thread(target=capture.read, args=(stream,), daemon=True)
+        for capture, stream in zip(captures, (process.stdout, process.stderr))
+    ]
+    status = "completed"
+    exit_code = None
     try:
-        stdout_bytes, stderr_bytes = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_group(process)
-        # The group is dead; a second communicate drains what arrived before the kill.
-        stdout_bytes, stderr_bytes = _drain(process)
-        return _bounded(
-            "timeout",
-            None,
-            _decode(stdout_bytes),
-            _decode(stderr_bytes),
-            max_output_chars,
-            timeout_seconds=timeout,
-        )
-
-    return _bounded(
-        "completed",
-        process.returncode,
-        _decode(stdout_bytes),
-        _decode(stderr_bytes),
-        max_output_chars,
-    )
-
-
-def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
-    """SIGKILL the command's process group, falling back to the shell itself."""
-    try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+        for reader in readers:
+            reader.start()
         try:
-            process.kill()
-        except OSError:
-            pass
+            exit_code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+        terminate_process_tree(process)
+        deadline = time.monotonic() + _DRAIN_TIMEOUT
+        for reader in readers:
+            reader.join(max(0, deadline - time.monotonic()))
+        result = _bounded(
+            status, exit_code, captures[0].text, captures[1].text,
+            max_output_chars, timeout_seconds=timeout if status == "timeout" else None,
+        )
+        result["truncated"] = any(capture.truncated for capture in captures)
+        return result
+    finally:
+        close_process(process)
 
 
-def _drain(process: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
-    """Collect output buffered before the kill, bounded by ``_DRAIN_TIMEOUT``."""
-    try:
-        stdout, stderr = process.communicate(timeout=_DRAIN_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return b"", b""
-    return stdout or b"", stderr or b""
+class _Capture:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.text = ""
+        self.truncated = False
 
+    def read(self, stream: Any) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    self.append(decoder.decode(b"", final=True))
+                    return
+                self.append(decoder.decode(chunk))
+        except (OSError, ValueError):
+            return
 
-def _decode(data: bytes | str | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
+    def append(self, text: str) -> None:
+        remaining = max(0, self.limit - len(self.text)) if self.limit > 0 else len(text)
+        self.text += text[:remaining]
+        self.truncated |= len(text) > remaining
 
 
 def _bounded(

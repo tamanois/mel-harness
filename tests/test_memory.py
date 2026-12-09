@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -134,11 +135,35 @@ class CheckpointTests(unittest.TestCase):
     def test_checkpoint_is_written_to_its_own_file(self) -> None:
         path = self.store.record_checkpoint("progress: 3/10", run_id="abc")
 
-        self.assertEqual(path, "memory/checkpoint-abc.md")
+        self.assertTrue(path.startswith("memory/checkpoint-abc-"))
         self.assertEqual(Path(self._tmp.name, path).read_text(encoding="utf-8"), "progress: 3/10")
 
     def test_empty_checkpoint_writes_nothing(self) -> None:
         self.assertEqual(self.store.record_checkpoint("  "), "")
+
+    def test_default_and_repeated_run_checkpoints_are_unique(self) -> None:
+        for run_id in ("", "abc"):
+            first = self.store.record_checkpoint("first", run_id=run_id)
+            second = self.store.record_checkpoint("second", run_id=run_id)
+            self.assertNotEqual(first, second)
+            self.assertNotIn(":", first)
+            self.assertEqual(Path(self._tmp.name, first).read_bytes(), b"first")
+            self.assertEqual(Path(self._tmp.name, second).read_bytes(), b"second")
+
+    def test_unsafe_run_ids_are_rejected(self) -> None:
+        for run_id in ("../escape", r"..\escape", "C:relative", "NUL", "name.", "name ", "/root"):
+            with self.subTest(run_id=run_id), self.assertRaises(ValueError):
+                self.store.record_checkpoint("checkpoint", run_id=run_id)
+
+    def test_failed_checkpoint_replace_cleans_temp_and_records_nothing(self) -> None:
+        with mock.patch("tools.files.operations.os.replace", side_effect=OSError("sharing violation")):
+            with self.assertRaises(OSError):
+                self.store.record_checkpoint("checkpoint")
+        self.assertEqual(list(Path(self._tmp.name, "memory").iterdir()), [])
+
+    def test_unsafe_id_is_validated_even_for_empty_checkpoint(self) -> None:
+        with self.assertRaises(ValueError):
+            self.store.record_checkpoint("", run_id="../escape")
 
 
 if __name__ == "__main__":

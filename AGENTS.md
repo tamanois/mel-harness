@@ -27,16 +27,67 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
 8. **No dead code**: remove unused imports, prints, commented blocks.
 9. **Images leave as data URLs.** Local paths, HTTP(S) URLs and `data:` URLs are normalized in
    `client/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
-10. **File tools see the shared workspace plus this task's `.task/` storage.** Reject absolute paths
-    and `..`; symlinks are allowed only when their resolved target is inside the selected root.
+10. **File tools see the shared workspace plus this task's `.task/` storage.** In confined paths,
+  reject absolute paths and `..`; symlinks are allowed only when their resolved target is inside the selected root.
     Ordinary paths resolve in `LLM_AGENT_WORKSPACE` (default `.agent-dir/shared-workspace`),
     `.task/…` in `tasks/<id>/storage`. Delete/move act on the link itself, and `move_path` refuses
     to cross the two namespaces. Confinement lives in `tools/files/paths.py::PathSandbox` and the
     routing in `tools/files/router.py::RoutedSandbox` — add new file tools through them.
 
+## Platform contract
+
+- Target native Windows 10/11 x64 and Linux with CPython 3.10-3.14. CI runs all five versions on
+  `windows-latest` and `ubuntu-latest`; do not claim all OS releases or versions were tested locally.
+  Windows needs no WSL or Unix compatibility shell.
+- `llm_agent_exec_shell=auto` selects PowerShell 7 (`pwsh`) then Windows PowerShell 5.1
+  (`powershell`) on Windows, `/bin/bash` on Linux. Explicit supported shell names or executable
+  paths do not silently fall back when unavailable. Foreground commands and jobs share `ShellSpec`.
+- Preserve synchronous public APIs. Managed processes own descendants through Linux process groups
+  or Windows kill-on-close Job Objects, using the Windows-only `pywin32~=311.0` pin with a ctypes
+  fallback. Command capture, job logs and MCP output remain bounded while pipes are drained.
+- Native Node.js 20+/npm's `npx.cmd` works with the normal browser MCP default. Keep Python
+  Playwright's Chromium and MCP's `chrome-for-testing` installation commands separate. The offline
+  test suite requires neither Node/browser installation nor live endpoint checks.
+- `cli/bootstrap.py` defaults `LITELLM_LOCAL_MODEL_COST_MAP=True` before provider imports and
+  honors an explicit process override. It is not a `Settings` field or a harness `.env` key. Set it
+  before library/test imports for offline metadata; do not disable TLS verification to fix trust.
+- `cli/stdio.py` configures CLI standard streams for UTF-8; embedded library imports must not
+  reconfigure host streams. Legacy native commands can still emit another encoding.
+- Confined `.task/` storage accepts supported Windows slash/backslash, case and dot aliases without
+  widening access. Reject traversal and unsafe Windows drive/UNC/device/filename aliases before
+  normalization can hide them. Full workspace mode does not widen task storage. Do not traverse
+  symlinks or junctions in recursive search.
+- Windows atomic writes preserve read-only attributes, not arbitrary ACLs or POSIX mode/owner
+  semantics. Sharing violations can prevent replacement. File tools and command review do not
+  provide OS isolation or a comprehensive elevation detector.
+- Default logs are `logs/agent-YYYY-MM-DD-PID.log` on Windows and `logs/agent-YYYY-MM-DD.log` on
+  Linux. An explicit `LOG_FILE` must be single-writer; rotation is not coordinated across processes.
+
 ## Commands
 
+Windows PowerShell, from the repository root:
+
+```powershell
+$env:LITELLM_LOCAL_MODEL_COST_MAP = 'True'
+& .\.venv\Scripts\python.exe -m compileall -q main.py agents cli client core demo tools tests
+& .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+& .\.venv\Scripts\python.exe main.py
+& .\.venv\Scripts\python.exe main.py --llm-demo-stream true
+& .\.venv\Scripts\python.exe main.py --llm-demo-tools true
+& .\.venv\Scripts\python.exe main.py --llm-demo-image ./photo.jpg
+& .\.venv\Scripts\python.exe cli/run_agent.py --goal "goal"
+& .\.venv\Scripts\python.exe cli/run_agent.py --goal-file brief.md
+& .\.venv\Scripts\python.exe cli/run_agent.py --goal "goal" --plan-mode only
+& .\.venv\Scripts\python.exe cli/run_agent.py --resume
+& .\.venv\Scripts\python.exe cli/run_agent.py --review-only --task-id "<id>" --llm-agent-task-reviewer-mode review
+& .\.venv\Scripts\python.exe cli/smoke_agent.py --offline
+& .\.venv\Scripts\python.exe cli/smoke_agent.py  # optional real endpoint
+```
+
+Linux Bash:
+
 ```bash
+export LITELLM_LOCAL_MODEL_COST_MAP=True
 .venv/bin/python -m unittest discover -s tests -v    # all tests, no network
 .venv/bin/python main.py                             # demo (chat)
 LLM_DEMO_STREAM=true .venv/bin/python main.py        # streaming demo
@@ -52,7 +103,9 @@ LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
 VS Code tasks: `Run unit tests`, `Run agent (goal)`, `Run agent smoke test`, `Run demo (chat)`,
 `Run demo (stream)`, `Run demo (thinking visible)`, `Run demo (image)`.
 
-Always use the venv interpreter; never `python3` from PATH. A categorized copy-paste cheatsheet of the
+Always use the venv interpreter directly (`.venv\Scripts\python.exe` on Windows,
+`.venv/bin/python` on Linux), without activation; never use Python from PATH for project commands.
+A categorized copy-paste cheatsheet of the
 run/resume/review commands lives in `commands.md`.
 
 ## Architecture map
@@ -83,14 +136,16 @@ run/resume/review commands lives in `commands.md`.
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
-| `tools/mcp.py` | Minimal synchronous stdio MCP client: `initialize`, `tools/list`, `tools/call`, process-group `close` |
+| `tools/mcp.py` | Synchronous managed stdio MCP client: `initialize`, `tools/list`, `tools/call`, bounded output and deadlines, owned-tree `close` |
 | `tools/browser.py` | Playwright MCP browser toolset (dynamic `browser_*`), the `wrap_screenshot` auto-describe wrapper, and the `browser_explore` delegation tool |
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`, `FullSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
-| `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
+| `tools/execution/` | Authorized shell execution: `tool.py` (schemas + handlers), `shell.py` (platform shell), `processes.py` / `windows.py` (owned process trees), `executor.py` (bounded capture), `jobs.py` (bounded background logs), `authorization.py` (timed approval) |
+| `cli/bootstrap.py` | CLI-only bundled LiteLLM metadata default before provider imports, respecting process overrides |
+| `cli/stdio.py` | CLI-only UTF-8 standard-stream configuration |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
@@ -146,16 +201,19 @@ workspace (`LLM_AGENT_WORKSPACE`, default `.agent-dir/shared-workspace`, relativ
 for ordinary paths, and `LLM_AGENT_DIR/tasks/<id>/storage` for the reserved `.task/` prefix.
 `RoutedSandbox` (`router.py`) implements the same API as `PathSandbox` and dispatches per path;
 `.task/runtime`, journal and checkpoints are unreachable because they live in a sibling directory.
+Windows `.task\...` and supported case/dot aliases route to the same storage; normalize logical
+paths without erasing traversal checks. Confined paths reject unsafe Windows names and anchors.
 Absolute paths and `..` are rejected; symlinks are allowed only when they resolve inside the selected
 root. Neither root can be deleted or moved, recursive directory deletion is explicit, reads are
 capped at 512 KiB, writes at 1 MiB, and listings at 500 entries. `read_file` opens any file type:
 text is decoded as UTF-8, and invalid bytes or NUL content are returned with replacement characters
 together with `binary=true`. `write_file` never replaces an existing file unless `overwrite=true`
-(in that case it writes atomically through `atomic_write_bytes` and keeps the mode); a missing file
+(in that case it writes atomically through `atomic_write_bytes` and keeps the POSIX mode or Windows
+read-only attribute, not arbitrary ACLs); a missing file
 is created exclusively. `search_names` matches case-insensitively by substring or, with
 `match="glob"`, by shell-style name pattern; `search_content` keeps substring content matching and
 accepts an `include` path glob that filters files before they are read (reported as
-`files_filtered`). Recursive search skips symlinked entries,
+`files_filtered`). Recursive search skips symlinked entries and Windows junctions,
 content search skips binary/oversized files, and searches cap at 200 results, 500 files and 8 MiB per
 call. Listing and searching default to the shared workspace, so task evidence never pollutes an
 ordinary search. `edit_file` uses inclusive 1-based line ranges, writes atomically via a
@@ -194,12 +252,17 @@ still keeps host permissions, so this is authorization, not isolation. The comma
 command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
 box also carries the assistant's message for that turn (`narration`), so the user sees the model's
 own words next to the command. Approval is synchronous on
-stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s); a non-TTY stdin fails
+stdin through the shared timed prompt (Windows console input or POSIX `select`) for
+`llm_agent_exec_approval_timeout` (default 300 s); a non-TTY stdin fails
 closed as `approval_unavailable` in `manual`/`review`, while `permissive` treats a timeout or a
 missing TTY as consent (`approval_timeout_approved` / `approval_unavailable_approved`, logged at
 WARNING) and rejects only an explicit denial. `permissive` also puts a command the reviewer could
-not classify to the user instead of approving it blind. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
-with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
+not classify to the user instead of approving it blind. Execution uses the resolved
+`llm_agent_exec_shell` through the shared managed process layer, with `stdin=DEVNULL`,
+`llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`. Readers continue
+draining excess output while retaining bounded capture. Jobs use the same shell and owned process
+trees, with bounded logs independent of model polling. MCP also uses managed process ownership
+and bounded synchronous transport; Windows uses Job Objects, Linux uses process groups.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
 The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
 `LLMClient` request/response lines under the `agent.command_reviewer` logger. A review has exactly two
@@ -272,12 +335,14 @@ without payloads. Full request/response/tool payloads and thinking text are logg
 `LOG_PAYLOADS=true`, always truncated and with `api_key` / `data:` URLs redacted.
 
 **Run logs** — the CLI entry points configure logging and write to
-`<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD.log` (default `logs/agent-<date>.log`) through a
+`<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD-PID.log` on Windows (default `logs/agent-<date>-<pid>.log`),
+or `<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD.log` on Linux (default `logs/agent-<date>.log`), through a
 `RotatingFileHandler` (`LOG_ROTATE_MAX_BYTES` 5 MiB, `LOG_ROTATE_BACKUPS` 5); empty `LOG_DIR`
-disables file output and `LOG_FILE` overrides the exact path. `LOG_LEVEL` sets the **console**
+disables file output and `LOG_FILE` overrides the exact path with no PID suffix. Keep an explicit
+`LOG_FILE` single-writer: concurrent rotation is not coordinated. `LOG_LEVEL` sets the **console**
 level and `LOG_FILE_LEVEL` (default `INFO`) the **file** level; both are independent, so a quiet
-console still records the whole run. The file name carries the **date only**, so runs of one day
-share a file; `core/run_log.py` brackets every turn with a
+console still records the whole run. Linux runs of one day share the dated file; Windows processes
+have separate default files. `core/run_log.py` brackets every turn with a
 `RUN <timestamp> run_id=… label=…` header (including the initial prompt, model and guard limits)
 and a matching `RUN <run_id> END status=… elapsed=…` footer with iterations, tool calls and tokens.
 The library must stay silent when embedded — never call `configure_logging` from `client/` or `agents/`.
@@ -522,6 +587,13 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 ## Testing conventions
 
 - Framework: stdlib `unittest`. Do not introduce pytest.
+- CI runs the full suite on Ubuntu and Windows x64 with Python 3.10, 3.11, 3.12, 3.13 and 3.14.
+  Create the venv from setup-python's interpreter and invoke its platform-specific executable
+  directly; do not activate it or rely on Bash syntax. Compile only source packages, `main.py` and
+  `tests`, never the whole tree including `.venv`. Keep bundled LiteLLM metadata enabled before
+  imports. Dependency installation uses the network; the test suite needs no live model/browser.
+- Keep subprocess fixtures portable and bounded. Skip only for a demonstrated missing capability
+  (such as symlink privileges), never an entire Windows process, shell or MCP suite.
 - Patch the module-level symbol, which is what `_completion()` resolves at call time:
   `mock.patch.object(llm_client_module, "completion", return_value=...)`.
 - Build fake responses with the local `_Response` / `_Message` / `_ToolCall` / `_StreamChunk` helpers;
@@ -561,7 +633,7 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `LLMClient.complete()` accepts `system=` only with a string prompt; with a message list, prepend a
   `{"role": "system", "content": ...}` message instead, or it raises before the request is sent.
 - `cli_parse_args=True` uses a strict parser: any unknown CLI flag terminates the process.
-- File tools reject absolute paths, `..`, and symlinks that resolve outside the selected root
+- Confined file tools reject absolute paths, `..`, and symlinks that resolve outside the selected root
   (shared workspace or `.task/` storage); they also refuse to delete/move either root, and
   `move_path` refuses to cross the shared-workspace / `.task` boundary. Use `os.rename` rather than
   `shutil.move` for sandboxed moves.
@@ -572,7 +644,7 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - llama.cpp returns exact reasoning tokens only when streaming with `stream_options={"include_usage": True}`.
 - Pylance synthesizes `Settings.__init__` from the fields, so optional-looking env values still need a
   field default to avoid `reportCallIssue`.
-- Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
+- Pillow is pinned to 12.x because 13 requires Python 3.11; the target minimum remains Python 3.10.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
 - `BROWSER_MCP_COMMAND` defaults to a real `npx` spawn, so `build_agent` starts the MCP server at
   process startup; unit tests pass `browser_mcp_command=""` (the shared `_settings()` helper does).
@@ -581,6 +653,13 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   @playwright/mcp@0.0.86 install-browser chrome-for-testing`; the repo's `npx playwright install
   chromium` installs an older revision and the server still fails). `--browser chromium` is
   required because `@playwright/mcp` defaults to the system Chrome channel.
+- On native Windows, npm's `npx.cmd` is supported with the normal MCP default; use
+  `npx.cmd --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing` for its browser.
+  Install Python Playwright's separate browser with
+  `& .\.venv\Scripts\python.exe -m playwright install chromium`. No WSL is required.
+- `LITELLM_LOCAL_MODEL_COST_MAP` belongs to the launching process environment, not the harness
+  `.env`. CLI bootstrap defaults it to `True` but honors explicit overrides; library/test imports
+  need the variable set before import for bundled metadata. This does not bypass TLS verification.
 - A tool's name lives only in its schema. Export each tool as a `ToolSpec` inside a `ToolSet`; never
   re-list names as a filter. A policy name that does not exist shows up as `unbuilt=` in the resolve
   line, and the planner/sub-agent snapshot tests fail when a declared name drifts from the schema.
@@ -604,7 +683,8 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   optimistic.
 - `LOG_LEVEL` defaults to `INFO`; only the CLI entry points call the shared `configure_logging`,
   so importing the library does not change the host application's logging. Default file output is
-  `logs/agent-<date>.log`; `logs/` and `*.log` are gitignored. A pre-rename `agent.log` at the repo
+  `logs/agent-<date>-<pid>.log` on Windows and `logs/agent-<date>.log` on Linux; `logs/` and `*.log`
+  are gitignored. An explicit `LOG_FILE` requires a single writer. A pre-rename `agent.log` at the repo
   root is stale and can be deleted.
 - `RotatingFileHandler` renames the active file to `<name>.1`, `.2`, … — the dated name only changes
   at the next process start on a new day, so a process running past midnight keeps its day file.

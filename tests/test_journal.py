@@ -119,6 +119,32 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(read_journal(self.sandbox, "missing"), [])
         self.assertEqual(read_journal(self.sandbox, ""), [])
 
+    def test_torn_utf8_and_json_tail_keeps_valid_messages_and_markers(self) -> None:
+        journal = Journal(self.sandbox, "journal", stamp="x", run_id="r1")
+        journal.append({"role": "user", "content": "valid"})
+        journal.finish("completed")
+        target = Path(self._tmp.name) / journal.path
+        with target.open("ab") as handle:
+            handle.write(b'{"role":"assistant","content":"\xe2\x82\n{"role":')
+        messages = read_journal(self.sandbox, "journal")
+        self.assertEqual([message["content"] for message in messages], ["valid"])
+        self.assertEqual(journal_runs(self.sandbox, "journal")[0]["status"], "completed")
+
+    def test_unsafe_stamp_is_rejected(self) -> None:
+        for stamp in ("../escape", r"..\escape", "NUL", "stamp:stream"):
+            with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                Journal(self.sandbox, "journal", stamp=stamp)
+
+    def test_invalid_utf8_is_not_replaced_into_a_message(self) -> None:
+        journal = Journal(self.sandbox, "journal", stamp="x", run_id="r1")
+        journal.append({"role": "user", "content": "caf\u00e9 \U0001f600"})
+        with (Path(self._tmp.name) / journal.path).open("ab") as handle:
+            handle.write(b'{"role":"assistant","content":"\xff"}\n')
+            handle.write(b'[]\nnull\n{"role":')
+        messages = read_journal(self.sandbox, "journal")
+        self.assertEqual([message["content"] for message in messages], ["caf\u00e9 \U0001f600"])
+        self.assertEqual(journal_runs(self.sandbox, "journal")[0]["run_id"], "r1")
+
 
 if __name__ == "__main__":
     unittest.main()

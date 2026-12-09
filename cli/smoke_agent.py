@@ -22,6 +22,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli.bootstrap import bootstrap_cli  # noqa: E402
+from cli.stdio import configure_stdio  # noqa: E402
+
+bootstrap_cli()
+configure_stdio()
+
 from agents import Agent, ChatSession, RunStatus  # noqa: E402
 from cli.console import print_compaction_event  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402

@@ -4,70 +4,66 @@ on:
   pull_request:
     branches: [master, dev]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   ci:
-    name: CI
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
+    env:
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      PYTHONUTF8: '1'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Filter changed paths (skip non-code PRs)
-        id: filter
-        uses: dorny/paths-filter@v3
-        with:
-          token: ${{ github.token }}
-          base: ${{ github.event.pull_request.base.ref }}
-          filters: |
-            code:
-              - '*.py'
-              - 'requirements*.txt'
-              - '.python-version'
-              - 'tests/**/*.py'
-              - 'pyproject.toml'
-
-      - name: Show filter result
-        if: steps.filter.outputs.code != 'true'
-        run: |
-          echo "::notice::Only non-code files changed — tests/build will be skipped."
-          echo "Changed path groups:"
-          for f in ${{ join(steps.filter.outputs.changes, ' ') }}; do
-            echo "  $f = true"
-          done
-
-      - name: Skip workflow (no Python changes)
-        if: steps.filter.outputs.code != 'true'
-        run: |
-          echo "Skipping CI — only documentation/readme/gitignore/pr-comment files changed."
-          exit 0
-
-      - name: Set up Python 3.10
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.python }}
+          architecture: x64
           cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
+        shell: python
         run: |
-          python -m venv .venv
-          . .venv/bin/activate
-          pip install --upgrade pip setuptools wheel
-          pip install -r requirements.txt
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          subprocess.run([sys.executable, '-m', 'venv', '.venv'], check=True)
+          executable = Path('.venv') / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+          subprocess.run([str(executable), '-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel'], check=True)
+          subprocess.run([str(executable), '-m', 'pip', 'install', '-r', 'requirements.txt'], check=True)
+          subprocess.run([str(executable), '-m', 'pip', 'check'], check=True)
 
-      - name: Verify every Python file compiles (build check)
+      - name: Compile source and tests
+        shell: python
         run: |
-          . .venv/bin/activate
-          echo "=== compileall — all .py files in the tree ==="
-          python -m compileall -q . 2>&1 || { echo "Compilation failed"; exit 1; }
+          import os
+          from pathlib import Path
+          import subprocess
+          executable = Path('.venv') / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+          subprocess.run([str(executable), '-m', 'compileall', '-q', 'main.py', 'agents', 'cli', 'client', 'core', 'demo', 'tools', 'tests'], check=True)
 
       - name: Run unit tests
+        shell: python
         run: |
-          . .venv/bin/activate
-          echo "=== unittest discover ==="
-          python -m unittest discover -s tests -v 2>&1
+          import os
+          from pathlib import Path
+          import subprocess
+          executable = Path('.venv') / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+          subprocess.run([str(executable), '-m', 'unittest', 'discover', '-s', 'tests', '-v'], check=True)

@@ -657,9 +657,18 @@ class ExecSettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.llm_agent_exec_mode, "review")
         self.assertEqual(resolve_exec_mode(settings), "review")
+        self.assertEqual(settings.llm_agent_exec_shell, "auto")
         self.assertEqual(settings.llm_agent_exec_timeout, 60)
         self.assertEqual(settings.llm_agent_exec_approval_timeout, 300)
         self.assertEqual(settings.llm_agent_exec_max_output_chars, 8_000)
+
+    def test_exec_shell_parses_from_cli_and_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"LLM_AGENT_EXEC_SHELL": "powershell"}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+            self.assertEqual(settings.llm_agent_exec_shell, "powershell")
+            settings = Settings(_cli_parse_args=["--llm-agent-exec-shell", "pwsh"],
+                                _env_file=None, api_key="none")
+            self.assertEqual(settings.llm_agent_exec_shell, "pwsh")
 
     def test_limited_mode_also_defaults_exec_to_review(self) -> None:
         settings = self._settings(llm_agent_access_mode="limited")

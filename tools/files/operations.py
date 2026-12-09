@@ -15,6 +15,10 @@ from tools.files.paths import (
     MAX_READ_BYTES,
     MAX_WRITE_BYTES,
     PathSandbox,
+    cleanup_temp,
+    is_link,
+    path_is_within,
+    unlink_link,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -35,7 +39,7 @@ def atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> No
             os.chmod(temp_path, S_IMODE(mode))
         os.replace(temp_path, target)
     except BaseException:
-        temp_path.unlink(missing_ok=True)
+        cleanup_temp(temp_path)
         raise
 
 
@@ -66,7 +70,7 @@ def list_files(sandbox: PathSandbox, path: str = ".", recursive: bool = False) -
                 truncated = True
                 return
             entries.append(sandbox.entry(child))
-            if recursive and child.is_dir() and not child.is_symlink():
+            if recursive and not is_link(child) and child.is_dir():
                 walk(child)
 
     walk(lexical)
@@ -285,25 +289,7 @@ def edit_file(
 
     changed = new_text != text
     if changed:
-        mode = resolved.stat().st_mode
-        fd, temp_name = tempfile.mkstemp(
-            dir=str(resolved.parent),
-            prefix=".edit-",
-            suffix=".tmp",
-        )
-        temp_path = Path(temp_name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(new_data)
-            os.chmod(temp_path, S_IMODE(mode))
-            os.replace(temp_path, resolved)
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            temp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_bytes(resolved, new_data, mode=resolved.stat().st_mode)
 
     return {
         "path": sandbox.relative(lexical),
@@ -336,8 +322,8 @@ def delete_path(sandbox: PathSandbox, path: str, recursive: bool = False) -> dic
     sandbox.require_not_root(lexical, "delete")
     relative = sandbox.relative(lexical)
 
-    if lexical.is_symlink():
-        lexical.unlink()
+    if is_link(lexical):
+        unlink_link(lexical)
         return {"path": relative, "deleted": True, "type": "symlink"}
     if lexical.is_dir():
         if recursive:
@@ -372,25 +358,30 @@ def move_path(sandbox: PathSandbox, source: str, destination: str) -> dict[str, 
     source_label = sandbox.relative(lexical_source)
     destination_label = sandbox.relative(lexical_destination)
 
-    if not lexical_source.exists() and not lexical_source.is_symlink():
+    if not lexical_source.exists() and not is_link(lexical_source):
         raise FileNotFoundError(f"source not found: {source_label}")
-    if lexical_destination.exists() or lexical_destination.is_symlink():
+    if lexical_destination.exists() or is_link(lexical_destination):
         raise FileExistsError(f"destination already exists: {destination_label}")
 
-    if lexical_source.is_dir() and not lexical_source.is_symlink():
-        try:
-            resolved_destination.relative_to(resolved_source)
-        except ValueError:
-            pass
-        else:
+    if not is_link(lexical_source) and lexical_source.is_dir():
+        if path_is_within(resolved_destination, resolved_source):
             raise ValueError("cannot move a directory into itself")
 
     lexical_destination.parent.mkdir(parents=True, exist_ok=True)
     if lexical_source.is_symlink():
         # Recreate the link with an absolute in-root target so moving it does
         # not change what a relative link resolves to.
-        os.symlink(str(resolved_source), lexical_destination)
-        lexical_source.unlink()
+        info = lexical_source.lstat()
+        directory_link = lexical_source.is_dir() or bool(getattr(info, "st_file_attributes", 0) & 0x10)
+        os.symlink(str(resolved_source), lexical_destination, target_is_directory=directory_link)
+        try:
+            unlink_link(lexical_source)
+        except BaseException:
+            try:
+                unlink_link(lexical_destination)
+            except OSError:
+                pass
+            raise
     else:
         try:
             os.rename(lexical_source, lexical_destination)

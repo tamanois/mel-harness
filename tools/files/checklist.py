@@ -9,16 +9,13 @@ file, so there is no path for it to retype or mistype.
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 from collections.abc import Iterable, Sequence
 from functools import partial
-from pathlib import Path
-from stat import S_IMODE
 from typing import TYPE_CHECKING, Any
 
 from tools.files.paths import MAX_READ_BYTES, MAX_WRITE_BYTES, PathSandbox
+from tools.files.operations import atomic_write_bytes
 from tools.spec import ToolSet, ToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -158,7 +155,7 @@ def tick_checklist_item(
     if len(new_data) > MAX_WRITE_BYTES:
         raise ValueError(f"edited checklist is too large ({len(new_data)} bytes; limit {MAX_WRITE_BYTES})")
 
-    _atomic_write(resolved, new_data, resolved.stat().st_mode)
+    atomic_write_bytes(resolved, new_data, resolved.stat().st_mode)
     return result
 
 
@@ -256,15 +253,3 @@ def checklist_status(sandbox: PathSandbox | RoutedSandbox, path: str) -> tuple[i
     return sum(1 for done, _ in items if done), len(items)
 
 
-def _atomic_write(target: Path, data: bytes, mode: int) -> None:
-    """Replace ``target`` via a same-directory temp file, preserving its mode."""
-    fd, temp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tick-", suffix=".tmp")
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.chmod(temp_path, S_IMODE(mode))
-        os.replace(temp_path, target)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise

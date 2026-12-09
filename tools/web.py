@@ -247,13 +247,14 @@ def browser_fetch(
     """
     timeout = int((_timeout if _timeout else 60) * 1000)  # ms for playwright
 
-    from playwright.sync_api import sync_playwright
-
     try:
+        from playwright.sync_api import sync_playwright
+
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
+            browser = p.chromium.launch(headless=True, timeout=timeout)
             try:
+                page = browser.new_page()
+                page.set_default_timeout(timeout)
                 resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout)
                 if resp is None or resp.status != 200:
                     return {

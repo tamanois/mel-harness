@@ -2,7 +2,7 @@ litellm~=1.108.17
 pydantic~=2.13
 pydantic-settings~=2.14.0
 # Image decoding/resizing for vision inputs. Pillow 13 requires Python 3.11;
-# this project's venv is Python 3.10, so the compatible 12.x line is pinned.
+# the target minimum is Python 3.10, so the compatible 12.x line is pinned.
 pillow~=12.3
 # litellm's completion_with_retries() imports tenacity lazily; litellm no longer
 # declares it, so it must be listed here whenever num_retries > 0.
@@ -12,5 +12,7 @@ tenacity~=9.2
 requests~=2.34.2
 # Real Chromium for browser-based page fetch (TLS fingerprint bypass).
 # The wheel does not bundle the browser; run `python -m playwright install chromium`
-# once after installing (see README: Browser tools).
+# once after installing, or use `cli/setup.py --browsers` for both browser paths.
 playwright~=1.65.3
+# Windows Job Objects own command/MCP descendants and kill them on owner exit.
+pywin32~=311.0; sys_platform == "win32"

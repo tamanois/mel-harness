@@ -181,6 +181,8 @@ def build_command_review_prompt(
         f"Stated purpose:\n{request.get('purpose', '')}\n\n"
         f"Working directory:\n{request.get('cwd', '.')}\n\n"
         f"Operating system:\n{platform.system()}\n\n"
+        f"Execution shell:\n{request.get('shell', '(not provided)')} "
+        f"(dialect: {request.get('shell_dialect', '(not provided)')})\n\n"
         f"{files}"
         f"{COMMAND_REVIEWER_OUTPUT_CONTRACT}"
     )

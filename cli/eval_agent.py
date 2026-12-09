@@ -19,6 +19,10 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli.bootstrap import bootstrap_cli  # noqa: E402
+
+bootstrap_cli()
+
 from agents import RunStatus  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402

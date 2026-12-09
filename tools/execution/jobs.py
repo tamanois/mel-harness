@@ -2,25 +2,34 @@
 
 The model sees one ``job`` tool with three actions: ``start`` launches a command
 detached from the tool turn, ``read`` waits for new output at a byte offset, and
-``stop`` kills the job's process group. Output is written to a file rather than a
-pipe, so the child never blocks when the parent stops reading. Jobs live under the
+``stop`` kills the job's owned tree. A managed writer drains the output pipe
+into a bounded log even when the caller stops reading. Jobs live under the
 task runtime directory, outside the file tools' reach.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from tools.execution.authorization import CommandReviewer, Prompter, authorize
-from tools.execution.executor import SHELL
+from tools.execution.processes import (
+    OwnedProcess,
+    close_process,
+    process_identity,
+    spawn_process,
+    terminate_process_tree,
+)
+from tools.execution.shell import ShellSpec, resolve_shell
 from tools.execution.tool import rejected, validate_request
 from tools.files.paths import PathSandbox
 
@@ -110,8 +119,6 @@ JOB_TOOL: dict[str, Any] = {
 JOBS_DIR = "jobs"
 #: How often a ``read`` checks for new bytes or process exit.
 _POLL_SECONDS = 0.1
-#: Grace period between SIGTERM and SIGKILL for a graceful stop.
-_STOP_GRACE_SECONDS = 2.0
 
 
 @dataclass(slots=True)
@@ -124,7 +131,7 @@ class _Job:
     cwd: str
     directory: Path
     log_path: Path
-    process: subprocess.Popen[bytes]
+    process: OwnedProcess
     started_at: float
     #: Total bytes the child has written, including bytes dropped by the log cap.
     written: int = 0
@@ -132,6 +139,10 @@ class _Job:
     window_start: int = 0
     #: Bytes currently stored in ``log_path``.
     stored: int = 0
+    condition: threading.Condition = field(default_factory=threading.Condition)
+    writer: threading.Thread | None = None
+    drained: bool = False
+    error: OSError | None = None
 
 
 class JobRegistry:
@@ -142,8 +153,12 @@ class JobRegistry:
     monotonic so a model holding the previous ``next_offset`` can still continue.
     """
 
-    def __init__(self, runtime_root: str | Path, *, max_log_bytes: int = 0) -> None:
+    def __init__(
+        self, runtime_root: str | Path, *, max_log_bytes: int = 0,
+        shell: str | ShellSpec = "auto",
+    ) -> None:
         self._root = Path(runtime_root) / JOBS_DIR
+        self.shell = resolve_shell(shell)
         self._max_log_bytes = max(0, max_log_bytes)
         self._jobs: dict[str, _Job] = {}
         self._root.mkdir(parents=True, exist_ok=True)
@@ -156,32 +171,40 @@ class JobRegistry:
         directory = self._root / job_id
         directory.mkdir(parents=True, exist_ok=True)
         log_path = directory / "stdout.log"
+        process = None
+        job = None
+        metadata = {"owner_pid": os.getpid(), "owner_birth": process_identity(os.getpid())}
         try:
-            with open(log_path, "wb") as output:
-                process = subprocess.Popen(
-                    [SHELL, "-c", command],
-                    cwd=str(cwd_path),
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except OSError as exc:
-            _remove_tree(directory)
-            raise ValueError(f"could not start command: {exc}") from exc
-
-        (directory / "pid").write_text(str(process.pid), encoding="utf-8")
-        (directory / "command").write_text(command, encoding="utf-8")
-        self._jobs[job_id] = _Job(
-            job_id=job_id,
-            command=command,
-            purpose=purpose,
-            cwd=cwd,
-            directory=directory,
-            log_path=log_path,
-            process=process,
-            started_at=time.monotonic(),
-        )
+            (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+            log_path.touch()
+            process = spawn_process(
+                self.shell.argv(command), cwd=str(cwd_path),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, bufsize=0,
+            )
+            job = _Job(
+                job_id=job_id, command=command, purpose=purpose, cwd=cwd,
+                directory=directory, log_path=log_path, process=process,
+                started_at=time.monotonic(),
+            )
+            job.writer = threading.Thread(target=self._write_output, args=(job,), daemon=True)
+            job.writer.start()
+            metadata.update(child_pid=process.pid, child_birth=process_identity(process.pid))
+            (directory / "pid").write_text(str(process.pid), encoding="utf-8")
+            (directory / "command").write_text(command, encoding="utf-8")
+            (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+        except BaseException as exc:
+            try:
+                if job is not None:
+                    self._close(job, force=True)
+                elif process is not None:
+                    close_process(process)
+            finally:
+                _remove_tree(directory)
+            if isinstance(exc, (OSError, ValueError)):
+                raise ValueError(f"could not start command: {exc}") from exc
+            raise
+        self._jobs[job_id] = job
         return {"action": "start", "job_id": job_id, "running": True, "elapsed_s": 0.0}
 
     # --- read ----------------------------------------------------------
@@ -204,38 +227,36 @@ class JobRegistry:
 
         wait = min(wait_seconds, default_timeout)
         deadline = time.monotonic() + wait
-        while True:
-            self._refresh(job)
-            if job.written > offset or job.process.poll() is not None:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(_POLL_SECONDS, remaining))
-
-        # A process can exit between the check above and the loop exit; take one
-        # final size reading so output written at exit is never lost.
-        self._refresh(job)
-        start = max(offset, job.window_start)
-        dropped = start - offset
-        available = max(0, job.written - start)
-        limit = max_output_chars if max_output_chars > 0 else available
-        take = min(available, limit)
-        output = b""
-        if take:
-            with open(job.log_path, "rb") as handle:
-                handle.seek(start - job.window_start)
-                output = handle.read(take)
+        with job.condition:
+            while job.written <= offset and not job.drained:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                job.condition.wait(min(_POLL_SECONDS, remaining))
+            if job.error is not None:
+                raise ValueError(f"could not capture job output: {job.error}") from job.error
+            start = max(offset, job.window_start)
+            dropped = start - offset
+            available = max(0, job.written - start)
+            limit = max_output_chars if max_output_chars > 0 else available
+            take = min(available, limit)
+            output = b""
+            if take:
+                with open(job.log_path, "rb") as handle:
+                    handle.seek(start - job.window_start)
+                    output = handle.read(take)
+            written = job.written
+            running = job.process.poll() is None or not job.drained
 
         next_offset = start + len(output)
         return {
             "action": "read",
             "job_id": job_id,
-            "running": job.process.poll() is None,
+            "running": running,
             "exit_code": job.process.returncode,
             "output": output.decode("utf-8", errors="replace"),
             "next_offset": next_offset,
-            "has_more": next_offset < job.written,
+            "has_more": next_offset < written,
             "dropped": dropped,
             "truncated": take < available,
             "elapsed_s": round(time.monotonic() - job.started_at, 1),
@@ -246,8 +267,7 @@ class JobRegistry:
     def stop(self, job_id: str, *, force: bool = False) -> dict[str, Any]:
         """Terminate the job's process group; ``force`` skips the grace period."""
         job = self._job(job_id)
-        if job.process.poll() is None:
-            _terminate(job.process, force=force)
+        self._close(job, force=force)
         return {
             "action": "stop",
             "job_id": job_id,
@@ -261,16 +281,23 @@ class JobRegistry:
 
     def stop_all(self) -> None:
         """Kill every job this run started; safe to call more than once."""
+        error = None
         for job in list(self._jobs.values()):
-            if job.process.poll() is None:
-                _terminate(job.process, force=True)
-        self._jobs.clear()
+            try:
+                self._close(job, force=True)
+            except (OSError, ValueError) as exc:
+                error = exc
+            else:
+                del self._jobs[job.job_id]
+        if error is not None:
+            raise error
 
     def cleanup_stale(self) -> None:
         """Kill jobs left behind by a crashed previous run.
 
-        A pid file alone is not enough (pids are reused), so the recorded command
-        must still appear in ``/proc/<pid>/cmdline`` before anything is killed.
+        Live owners and unverifiable legacy records are left untouched. Windows
+        Job Objects kill children on owner death; Linux recovery also verifies
+        the child's birth identity and session leadership before signaling.
         """
         if not self._root.is_dir():
             return
@@ -278,14 +305,31 @@ class JobRegistry:
             if not directory.is_dir():
                 continue
             try:
-                pid = int((directory / "pid").read_text(encoding="utf-8").strip())
-                command = (directory / "command").read_text(encoding="utf-8").strip()
-            except (OSError, ValueError):
-                _remove_tree(directory)
+                metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+                owner_pid = int(metadata["owner_pid"])
+                owner_birth = metadata["owner_birth"]
+                if owner_pid <= 0:
+                    continue
+            except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if _pid_matches(pid, command):
+            current_birth = process_identity(owner_pid)
+            if current_birth is not None:
+                if owner_birth is None or current_birth == owner_birth:
+                    continue
+            elif _pid_alive(owner_pid):
+                continue
+            try:
+                pid = int(metadata["child_pid"])
+                birth = metadata["child_birth"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pid, birth = 0, None
+            if (
+                os.name != "nt" and pid > 0 and birth is not None
+                and process_identity(pid) == birth
+            ):
                 try:
-                    os.killpg(pid, signal.SIGKILL)
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
             _remove_tree(directory)
@@ -303,27 +347,51 @@ class JobRegistry:
     def _new_id(self) -> str:
         while True:
             job_id = secrets.token_hex(4)
-            if job_id not in self._jobs:
+            if job_id not in self._jobs and not (self._root / job_id).exists():
                 return job_id
 
-    def _refresh(self, job: _Job) -> None:
-        """Track bytes the child wrote and keep the retained log under the cap."""
+    def _write_output(self, job: _Job) -> None:
+        """Sole log writer; reads and window updates share one lock."""
         try:
-            size = job.log_path.stat().st_size
-        except OSError:
-            return
-        if size > job.stored:
-            job.written += size - job.stored
-            job.stored = size
-        if self._max_log_bytes and job.stored > self._max_log_bytes:
-            keep = self._max_log_bytes
-            with open(job.log_path, "rb") as handle:
-                handle.seek(job.stored - keep)
-                tail = handle.read(keep)
-            with open(job.log_path, "wb") as handle:
-                handle.write(tail)
-            job.window_start = job.written - keep
-            job.stored = keep
+            with open(job.log_path, "r+b", buffering=0) as handle:
+                while True:
+                    chunk = job.process.stdout.read(64 * 1024)
+                    if not chunk:
+                        break
+                    with job.condition:
+                        size = job.stored + len(chunk)
+                        if self._max_log_bytes and size > self._max_log_bytes:
+                            keep_old = max(0, self._max_log_bytes - len(chunk))
+                            handle.seek(job.stored - keep_old)
+                            tail = handle.read(keep_old) + chunk[-self._max_log_bytes:]
+                            handle.seek(0)
+                            handle.truncate(0)
+                            handle.write(tail)
+                            job.stored = len(tail)
+                        else:
+                            handle.seek(job.stored)
+                            handle.write(chunk)
+                            job.stored = size
+                        job.written += len(chunk)
+                        job.window_start = job.written - job.stored
+                        job.condition.notify_all()
+        except OSError as exc:
+            with job.condition:
+                job.error = exc
+        finally:
+            with job.condition:
+                job.drained = True
+                job.condition.notify_all()
+
+    def _close(self, job: _Job, *, force: bool) -> None:
+        try:
+            terminate_process_tree(job.process, force=force)
+            if job.writer is not None and job.writer.ident is not None:
+                job.writer.join(timeout=5)
+        finally:
+            close_process(job.process)
+        if job.writer is not None and job.writer.is_alive():
+            raise ValueError("job output writer did not stop")
 
 
 def job_tool(
@@ -382,39 +450,33 @@ def job_tool(
     raise ValueError("action must be one of: start, read, stop")
 
 
-def _terminate(process: subprocess.Popen[bytes], *, force: bool) -> None:
-    """Signal the process group, escalating to SIGKILL after a short grace period."""
-    try:
-        pgid = os.getpgid(process.pid)
-    except (ProcessLookupError, OSError):
-        return
-    try:
-        os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
 
-    if not force:
-        deadline = time.monotonic() + _STOP_GRACE_SECONDS
-        while process.poll() is None and time.monotonic() < deadline:
-            time.sleep(_POLL_SECONDS)
-        if process.poll() is None:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                return
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87
+        try:
+            code = wintypes.DWORD()
+            return not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
     try:
-        process.wait(timeout=_STOP_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
-
-
-def _pid_matches(pid: int, command: str) -> bool:
-    """Whether ``pid`` is the shell this run started, guarding against pid reuse."""
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    return command.encode("utf-8") in raw
+    except OSError:
+        return True
+    return True
 
 
 def _remove_tree(directory: Path) -> None:

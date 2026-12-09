@@ -268,6 +268,14 @@ class CommandReviewerAgentTests(unittest.TestCase):
 
 
 class CommandReviewPromptTests(unittest.TestCase):
+    def test_prompt_names_shell_and_preserves_exact_command(self) -> None:
+        command = "  Write-Output 'caf\u00e9 \" $ ; |'\n  "
+        prompt = build_command_review_prompt("goal", {
+            "command": command, "shell": "powershell.exe", "shell_dialect": "powershell",
+        })
+        self.assertIn(f"Proposed command:\n{command}\n\n", prompt)
+        self.assertIn("Execution shell:\npowershell.exe (dialect: powershell)", prompt)
+
     def test_the_prompt_explains_workspace_relative_paths_when_files_are_readable(self) -> None:
         text = build_command_review_prompt(
             "goal", {"command": "python3 solver.py", "cwd": "."}, read_files=True

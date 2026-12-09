@@ -7,6 +7,7 @@ import logging
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from core import run_log
 
@@ -114,6 +115,19 @@ class RunRecordTests(unittest.TestCase):
     def test_latest_record_is_none_without_a_directory(self) -> None:
         self.assertIsNone(run_log.latest_record(self.directory / "missing"))
         self.assertIsNone(run_log.read_record(self.directory / "missing.json"))
+
+    def test_failed_replace_keeps_record_and_cleans_temporary(self) -> None:
+        record = run_log.start_record(self.directory, run_id="abc")
+        original = record.path.read_bytes()
+        with mock.patch("tools.files.operations.os.replace", side_effect=OSError("sharing violation")):
+            run_log.finish_record(record, status="completed")
+        self.assertEqual(record.path.read_bytes(), original)
+        self.assertEqual(list(self.directory.glob("*.tmp")), [])
+
+    def test_record_rejects_unsafe_run_ids(self) -> None:
+        for run_id in ("../escape", r"..\escape", "NUL", "name.", "name ", "C:relative"):
+            with self.subTest(run_id=run_id), self.assertRaises(ValueError):
+                run_log.start_record(self.directory, run_id=run_id)
 
 
 if __name__ == "__main__":
