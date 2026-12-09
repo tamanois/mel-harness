@@ -111,7 +111,7 @@ Remove-Item Env:LOG_LEVEL
 ```
 
 PowerShell environment assignments persist in the current session; remove an override when done.
-Windows logs default to `logs/agent-YYYY-MM-DD-PID.log`; Linux keeps `logs/agent-YYYY-MM-DD.log`.
+Windows and Linux logs default to `logs/agent-YYYY-MM-DD.log`; runs of the same day share it.
 An explicit `LOG_FILE` must have a single writer for safe rotation. Task paths accept slash or
 backslash aliases without widening confined storage. Windows atomic edits preserve read-only
 attributes, not arbitrary ACLs.

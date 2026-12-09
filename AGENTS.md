@@ -60,8 +60,8 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
 - Windows atomic writes preserve read-only attributes, not arbitrary ACLs or POSIX mode/owner
   semantics. Sharing violations can prevent replacement. File tools and command review do not
   provide OS isolation or a comprehensive elevation detector.
-- Default logs are `logs/agent-YYYY-MM-DD-PID.log` on Windows and `logs/agent-YYYY-MM-DD.log` on
-  Linux. An explicit `LOG_FILE` must be single-writer; rotation is not coordinated across processes.
+- Default logs are `logs/agent-YYYY-MM-DD.log` on Windows and Linux. Runs of the same day share
+  the file; rotation is not coordinated across processes. Avoid concurrent writers to one file.
 
 ## Commands
 
@@ -335,14 +335,13 @@ without payloads. Full request/response/tool payloads and thinking text are logg
 `LOG_PAYLOADS=true`, always truncated and with `api_key` / `data:` URLs redacted.
 
 **Run logs** — the CLI entry points configure logging and write to
-`<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD-PID.log` on Windows (default `logs/agent-<date>-<pid>.log`),
-or `<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD.log` on Linux (default `logs/agent-<date>.log`), through a
+`<LOG_DIR>/<LOG_FILE_PREFIX>-YYYY-MM-DD.log` on Windows and Linux (default `logs/agent-<date>.log`), through a
 `RotatingFileHandler` (`LOG_ROTATE_MAX_BYTES` 5 MiB, `LOG_ROTATE_BACKUPS` 5); empty `LOG_DIR`
-disables file output and `LOG_FILE` overrides the exact path with no PID suffix. Keep an explicit
+disables file output and `LOG_FILE` overrides the exact path. Keep an explicit
 `LOG_FILE` single-writer: concurrent rotation is not coordinated. `LOG_LEVEL` sets the **console**
 level and `LOG_FILE_LEVEL` (default `INFO`) the **file** level; both are independent, so a quiet
-console still records the whole run. Linux runs of one day share the dated file; Windows processes
-have separate default files. `core/run_log.py` brackets every turn with a
+console still records the whole run. Runs of one day share the dated file on both platforms.
+`core/run_log.py` brackets every turn with a
 `RUN <timestamp> run_id=… label=…` header (including the initial prompt, model and guard limits)
 and a matching `RUN <run_id> END status=… elapsed=…` footer with iterations, tool calls and tokens.
 The library must stay silent when embedded — never call `configure_logging` from `client/` or `agents/`.
@@ -683,7 +682,7 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   optimistic.
 - `LOG_LEVEL` defaults to `INFO`; only the CLI entry points call the shared `configure_logging`,
   so importing the library does not change the host application's logging. Default file output is
-  `logs/agent-<date>-<pid>.log` on Windows and `logs/agent-<date>.log` on Linux; `logs/` and `*.log`
+  `logs/agent-<date>.log` on Windows and Linux; `logs/` and `*.log`
   are gitignored. An explicit `LOG_FILE` requires a single writer. A pre-rename `agent.log` at the repo
   root is stale and can be deleted.
 - `RotatingFileHandler` renames the active file to `<name>.1`, `.2`, … — the dated name only changes

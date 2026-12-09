@@ -316,10 +316,10 @@ attempt.
 ## Logging
 
 The CLI entry points configure logging; the library never calls `basicConfig`. Output goes to the
-terminal and to `logs/agent-YYYY-MM-DD-PID.log` on Windows, or `logs/agent-YYYY-MM-DD.log` on Linux,
-rotated at 5 MiB with 5 backups. The Windows PID suffix separates simultaneous processes.
-An explicit `LOG_FILE` uses exactly that path on either platform: keep it single-writer because
-rotation is not coordinated across processes.
+terminal and to `logs/agent-YYYY-MM-DD.log` on both Windows and Linux,
+rotated at 5 MiB with 5 backups. Runs started on the same day share the dated file.
+An explicit `LOG_FILE` uses exactly that path on either platform. Rotation is not coordinated
+across processes, so avoid concurrent writers to the same log file.
 
 `LOG_LEVEL` sets the console, `LOG_FILE_LEVEL` the file, so `--log-level warning` quiets the
 terminal without losing the run record. Set `LOG_DIR=` empty to disable the file. Every turn is

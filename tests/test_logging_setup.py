@@ -22,11 +22,6 @@ def _settings(**overrides: object) -> Settings:
 
 
 class LogPathTests(unittest.TestCase):
-    def setUp(self) -> None:
-        patcher = mock.patch.object(logging_setup, "_WINDOWS", False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def test_default_path_uses_the_date_and_not_the_time(self) -> None:
         path = logging_setup.log_path(
             _settings(log_dir="/tmp/logs"),
@@ -48,15 +43,14 @@ class LogPathTests(unittest.TestCase):
     def test_empty_log_dir_disables_file_logging(self) -> None:
         self.assertIsNone(logging_setup.log_path(_settings(log_dir="")))
 
-    def test_windows_default_uses_process_discriminator(self) -> None:
-        with mock.patch.object(logging_setup, "_WINDOWS", True), \
-                mock.patch.object(logging_setup.os, "getpid", return_value=123):
-            path = logging_setup.log_path(_settings(log_dir="logs"), today=datetime(2026, 1, 2))
-        self.assertEqual(path, Path("logs/agent-2026-01-02-123.log"))
+    def test_default_path_is_independent_of_process_id(self) -> None:
+        for process_id in (123, 456):
+            with mock.patch.object(os, "getpid", return_value=process_id):
+                path = logging_setup.log_path(_settings(log_dir="logs"), today=datetime(2026, 1, 2))
+            self.assertEqual(path, Path("logs/agent-2026-01-02.log"))
 
-    def test_windows_exact_file_is_not_changed(self) -> None:
-        with mock.patch.object(logging_setup, "_WINDOWS", True):
-            self.assertEqual(logging_setup.log_path(_settings(log_file="exact.log")), Path("exact.log"))
+    def test_exact_file_is_not_changed(self) -> None:
+        self.assertEqual(logging_setup.log_path(_settings(log_file="exact.log")), Path("exact.log"))
 
 
 class LoggingSetupTests(unittest.TestCase):
@@ -84,21 +78,21 @@ class LoggingSetupTests(unittest.TestCase):
             for candidate in handlers:
                 candidate.close()
 
-    def test_windows_process_logs_rotate_independently(self) -> None:
+    def test_repeated_runs_share_the_dated_rotating_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = _settings(log_dir=tmp, log_rotate_max_bytes=1024, log_rotate_backups=1)
             handlers = []
             try:
-                with mock.patch.object(logging_setup, "_WINDOWS", True):
-                    for process_id in (123, 456):
-                        with mock.patch.object(logging_setup.os, "getpid", return_value=process_id):
-                            handlers.append(logging_setup._file_handler(settings, logging.INFO))
-                for handler in handlers:
+                for process_id in (123, 456):
+                    with mock.patch.object(os, "getpid", return_value=process_id):
+                        handler = logging_setup._file_handler(settings, logging.INFO)
+                    handlers.append(handler)
                     assert handler is not None
                     for index in range(3):
                         handler.emit(logging.LogRecord("test", logging.INFO, "", 0, "message %s " + "x" * 600, (index,), None))
                     self.assertTrue(Path(handler.baseFilename + ".1").is_file())
-                self.assertNotEqual(handlers[0].baseFilename, handlers[1].baseFilename)
+                    handler.close()
+                self.assertEqual(handlers[0].baseFilename, handlers[1].baseFilename)
             finally:
                 for handler in handlers:
                     if handler is not None:
