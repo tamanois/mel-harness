@@ -9,8 +9,9 @@ from client.images import DEFAULT_USER_AGENT
 # Planning-phase modes accepted by ``llm_agent_plan_mode``.
 PlanMode = Literal["off", "only", "auto", "existing"]
 
-# Command-execution authorization modes accepted by ``llm_agent_exec_mode``.
-ExecMode = Literal["disabled", "manual", "review", "dangerous"]
+# Command-execution authorization modes accepted by ``llm_agent_exec_mode``,
+# ordered by increasing autonomy.
+ExecMode = Literal["disabled", "manual", "review", "permissive", "dangerous"]
 
 # Filesystem access modes accepted by ``llm_agent_access_mode``.
 AccessMode = Literal["limited", "full"]
@@ -435,11 +436,14 @@ class Settings(BaseSettings):
 
     # --- Command execution (tools/execution) ------------------------------
     llm_agent_exec_mode: ExecMode | None = Field(
-        default=None,
-        description="Authorization policy for exec_command: 'disabled' hides the tool, "
-        "'manual' asks the user for every command, 'review' lets a command reviewer "
-        "auto-approve SAFE commands and asks for MEDIUM ones, 'dangerous' runs everything. "
-        "Empty selects the mode default: 'manual' in limited mode, 'review' in full mode.",
+        default="review",
+        description="Authorization policy for exec_command, by increasing autonomy: "
+        "'disabled' hides the tool; 'manual' asks the user for every command; 'review' "
+        "lets a command reviewer auto-approve SAFE commands, asks for MEDIUM ones and "
+        "rejects RISKY ones; 'permissive' auto-approves SAFE and MEDIUM, asks for RISKY "
+        "and runs it when the answer times out or no TTY is available; 'dangerous' runs "
+        "everything. Empty selects the mode default: 'review', in both limited and full "
+        "mode.",
     )
     llm_agent_exec_timeout: int = Field(
         default=60,
@@ -449,7 +453,9 @@ class Settings(BaseSettings):
     llm_agent_exec_approval_timeout: int = Field(
         default=300,
         ge=1,
-        description="Seconds to wait for the user's approval before rejecting a command.",
+        description="Seconds to wait for the user's approval. What an expired prompt does "
+        "depends on the exec mode: 'manual' and 'review' reject the command, 'permissive' "
+        "runs it.",
     )
     llm_agent_exec_max_output_chars: int = Field(
         default=8_000,
@@ -586,9 +592,9 @@ class Settings(BaseSettings):
         description="Ask the model for a short summary of the elided turns before compacting.",
     )
     llm_context_summary_max_words: int = Field(
-        default=1000,
-        ge=50,
-        le=2_000,
+        default=4000,
+        ge=500,
+        le=10000,
         description="Word budget for the compaction summary.",
     )
     llm_context_summary_model: str = Field(
@@ -700,13 +706,14 @@ class Settings(BaseSettings):
 def resolve_exec_mode(settings: Settings) -> str:
     """The effective exec authorization mode for this run.
 
-    An explicit ``llm_agent_exec_mode`` always wins. When it is unset, limited mode keeps
-    the historical ``manual`` default, while full mode defaults to ``review`` so commands
-    still pass through the command reviewer unless the operator opts out.
+    An explicit ``llm_agent_exec_mode`` always wins. When it is unset every access mode
+    uses ``review``: the command reviewer classifies each command, auto-approves SAFE,
+    asks for MEDIUM and rejects RISKY, so no command runs unexamined and nothing runs
+    without a decision. ``permissive`` and ``dangerous`` stay opt-in.
     """
     if settings.llm_agent_exec_mode is not None:
         return settings.llm_agent_exec_mode
-    return "review" if settings.llm_agent_access_mode == "full" else "manual"
+    return "review"
 
 
 def _layer_model_overrides(

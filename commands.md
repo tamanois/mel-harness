@@ -116,11 +116,12 @@ LLM_AGENT_TASK_REVIEWER_MODE=fix .venv/bin/python cli/run_agent.py --review-only
 LLM_AGENT_EXEC_MODE=disabled .venv/bin/python cli/run_agent.py --goal "<goal>"   # tools hidden
 LLM_AGENT_EXEC_MODE=manual   .venv/bin/python cli/run_agent.py --goal "<goal>"   # approve each command
 LLM_AGENT_EXEC_MODE=review   .venv/bin/python cli/run_agent.py --goal "<goal>"   # a reviewer auto-approves SAFE
+LLM_AGENT_EXEC_MODE=permissive .venv/bin/python cli/run_agent.py --goal "<goal>" # SAFE+MEDIUM auto, RISKY asks then runs
 LLM_AGENT_EXEC_MODE=dangerous .venv/bin/python cli/run_agent.py --goal "<goal>"  # no approval (warns)
 ```
 
 `manual` and `review` approval need a TTY. VS Code tasks, CI and piped runs reject with
-`approval_unavailable`; use `review` or `dangerous` there. In full-access mode (`--full`) the
+`approval_unavailable`; use `permissive` or `dangerous` there. In every access mode the exec
 default is `review` unless `LLM_AGENT_EXEC_MODE` is set explicitly. Privilege escalation (`sudo`,
 `doas`, `pkexec`, `su`) is refused in every mode.
 

@@ -183,16 +183,22 @@ the sandboxed behavior exactly.
 runs the `agents/command_reviewer.py` Agent (no history; by default read-only `read_file` over the shared
 workspace, bounded by `llm_agent_command_reviewer_max_loop`/`_max_calls`, and
 no tools at all when `llm_agent_command_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
-and rejects RISKY; `dangerous` skips approval and logs a startup warning. Privilege escalation (`sudo`/`doas`/`pkexec`/`su`)
-is refused by `authorize()` in every mode; an unset `llm_agent_exec_mode` means `manual` in limited
-mode and `review` in full mode. The handler validates
+and rejects RISKY; `permissive` runs the same reviewer but auto-approves SAFE and MEDIUM, asks for
+RISKY and runs it when the prompt times out or no TTY is available, so only an explicit denial
+rejects; `dangerous` skips approval. `permissive` and `dangerous` both log a startup warning.
+Privilege escalation (`sudo`/`doas`/`pkexec`/`su`)
+is refused by `authorize()` in every mode; an unset `llm_agent_exec_mode` means `review` in limited
+and full mode. The handler validates
 `command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
 still keeps host permissions, so this is authorization, not isolation. The command reviewer judges the
 command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
 box also carries the assistant's message for that turn (`narration`), so the user sees the model's
 own words next to the command. Approval is synchronous on
-stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s), and a non-TTY stdin
-fails closed as `approval_unavailable`. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
+stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s); a non-TTY stdin fails
+closed as `approval_unavailable` in `manual`/`review`, while `permissive` treats a timeout or a
+missing TTY as consent (`approval_timeout_approved` / `approval_unavailable_approved`, logged at
+WARNING) and rejects only an explicit denial. `permissive` also puts a command the reviewer could
+not classify to the user instead of approving it blind. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
 The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
@@ -547,7 +553,8 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `MAX_TOOL_ITERATIONS` was renamed to `MAX_AGENT_LOOP`; update existing `.env` files. The old name
   is not a Settings field.
 - `manual`/`review` exec approval needs a TTY (`sys.stdin.isatty()`); VS Code tasks, CI and piped
-  runs reject with `approval_unavailable` by design. Use `review` or `dangerous` for unattended runs.
+  runs reject with `approval_unavailable` by design. Use `permissive` or `dangerous` for unattended
+  runs: `permissive` runs the command instead and logs the decision at WARNING.
 - `exec_command` runs with the host user's permissions; confining `cwd` to the workspace is not a
   sandbox. Treat the command reviewer as advisory and biased to MEDIUM when effects are unclear, even
   with the referenced script in front of it.

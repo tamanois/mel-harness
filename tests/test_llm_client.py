@@ -1211,7 +1211,7 @@ class CompactionWiringTests(unittest.TestCase):
     def test_the_summary_is_added_to_the_notice(self) -> None:
         client = self._client(
             llm_context_summary=True,
-            llm_context_summary_max_words=120,
+            llm_context_summary_max_words=500,
         )
         responses = [_response("RECAP OF WORK"), _response("done")]
 
@@ -1288,12 +1288,12 @@ class CompactionWiringTests(unittest.TestCase):
         self.assertEqual(result.compactions, 1)
 
     def test_parse_checkpoint_strips_fences_and_caps_words(self) -> None:
-        client = self._client(llm_context_summary_max_words=50)
+        client = self._client(llm_context_summary_max_words=500)
 
-        text = client._parse_checkpoint("```\n" + "w " * 60 + "\n```")
+        text = client._parse_checkpoint("```\n" + "w " * 560 + "\n```")
 
         self.assertFalse(text.startswith("```"))
-        self.assertLessEqual(len(text.split()), 51)  # capped words plus the ellipsis
+        self.assertLessEqual(len(text.split()), 501)  # capped words plus the ellipsis
 
 
 class ElisionGatingTests(unittest.TestCase):

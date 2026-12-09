@@ -235,6 +235,195 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "review_unavailable")
 
+    # --- permissive mode -----------------------------------------------
+
+    def test_permissive_safe_is_auto_approved(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("SAFE commands must not ask the user")
+
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ):
+            result = self._call(
+                mode="permissive",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "SAFE", "justification": "read only"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_permissive_medium_is_auto_approved(self) -> None:
+        # The defining difference from `review`, where MEDIUM asks the user.
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("MEDIUM commands must not ask in permissive mode")
+
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ):
+            result = self._call(
+                mode="permissive",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "MEDIUM", "justification": "installs code"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_permissive_asks_for_a_risk_it_does_not_know(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            seen.append(dict(request))
+            return "denied"
+
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                mode="permissive",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "WHATEVER"},
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "user_denied")
+        self.assertEqual(seen[0]["risk"], "WHATEVER")
+
+    def test_permissive_risky_asks_and_runs_when_approved(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            seen.append(dict(request))
+            return "approved"
+
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ):
+            result = self._call(
+                mode="permissive",
+                prompt=prompt,
+                reviewer=lambda request: {
+                    "risk": "RISKY",
+                    "justification": "drops a table",
+                },
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(seen[0]["risk"], "RISKY")
+        self.assertEqual(seen[0]["justification"], "drops a table")
+        self.assertEqual(seen[0]["on_timeout"], "approve")
+
+    def test_permissive_risky_denied_is_rejected(self) -> None:
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                mode="permissive",
+                prompt=lambda request, timeout: "denied",
+                reviewer=lambda request: {"risk": "RISKY", "justification": "drops a table"},
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "user_denied")
+        self.assertEqual(result["risk"], "RISKY")
+
+    def test_permissive_risky_timeout_runs_the_command(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ), self.assertLogs("tools.execution.authorization", level="WARNING") as logs:
+            result = self._call(
+                mode="permissive",
+                prompt=lambda request, timeout: "timeout",
+                reviewer=lambda request: {"risk": "RISKY", "justification": "drops a table"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(any("permissive auto-approved" in line for line in logs.output))
+        self.assertTrue(any("approval_timeout_approved" in line for line in logs.output))
+
+    def test_permissive_risky_without_a_tty_runs_the_command(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ), self.assertLogs("tools.execution.authorization", level="WARNING") as logs:
+            result = self._call(
+                mode="permissive",
+                prompt=lambda request, timeout: "unavailable",
+                reviewer=lambda request: {"risk": "RISKY", "justification": "drops a table"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(
+            any("approval_unavailable_approved" in line for line in logs.output)
+        )
+
+    def test_permissive_reviewer_failure_still_asks(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            seen.append(dict(request))
+            return "denied"
+
+        result = self._call(
+            mode="permissive",
+            reviewer=lambda request: None,
+            prompt=prompt,
+        )
+
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "user_denied")
+        self.assertIsNone(seen[0]["risk"])
+        self.assertEqual(seen[0]["on_timeout"], "approve")
+
+    def test_permissive_reviewer_failure_runs_when_nobody_answers(self) -> None:
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ), self.assertLogs("tools.execution.authorization", level="WARNING"):
+            result = self._call(
+                mode="permissive",
+                reviewer=lambda request: None,
+                prompt=lambda request, timeout: "timeout",
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_permissive_still_blocks_sudo(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("a blocked command must not ask the user")
+
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                command="sudo whoami",
+                mode="permissive",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "SAFE"},
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "privilege_escalation_blocked")
+
+    def test_the_permissive_approval_box_says_silence_approves(self) -> None:
+        out = io.StringIO()
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        stdin.readline.return_value = "n\n"
+        with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
+            prompt_io.select, "select", return_value=([stdin], [], [])
+        ), redirect_stdout(out):
+            outcome = authorization.prompt_approval(
+                {
+                    "command": "rm -rf build",
+                    "cwd": ".",
+                    "purpose": "clean the build output",
+                    "risk": "RISKY",
+                    "on_timeout": "approve",
+                },
+                90,
+            )
+
+        self.assertEqual(outcome, "denied")
+        self.assertIn(
+            "Approve execution? [y/N] (expires in 90s; no answer APPROVES)",
+            out.getvalue(),
+        )
+
     # --- dangerous / disabled ------------------------------------------
 
     def test_dangerous_mode_skips_approval(self) -> None:
@@ -416,6 +605,32 @@ class ToolsetTests(unittest.TestCase):
             toolset.handlers["job"](action="read", job_id="nope")
         with self.assertRaises(ValueError):
             toolset.handlers["job"](action="stop", job_id="nope")
+
+    def test_job_start_uses_the_permissive_policy(self) -> None:
+        registry = JobRegistry(Path(self._tmp.name))
+        seen: list[dict[str, Any]] = []
+
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            seen.append(dict(request))
+            return "denied"
+
+        toolset = exec_tools(
+            "permissive",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            jobs=registry,
+            command_reviewer=lambda request: {"risk": "RISKY", "justification": "long job"},
+            prompt=prompt,
+        )
+
+        start = toolset.handlers["job"](action="start", command="echo hi", purpose="test")
+
+        self.assertEqual(start["status"], "rejected")
+        self.assertEqual(start["reason"], "user_denied")
+        self.assertEqual(seen[0]["risk"], "RISKY")
+        self.assertEqual(seen[0]["on_timeout"], "approve")
 
     def test_job_schema_requires_only_action(self) -> None:
         parameters = JOB_TOOL["function"]["parameters"]

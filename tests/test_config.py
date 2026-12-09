@@ -655,16 +655,16 @@ class ExecSettingsTests(unittest.TestCase):
     def test_exec_defaults_to_the_mode_default(self) -> None:
         settings = self._settings()
 
-        self.assertIsNone(settings.llm_agent_exec_mode)
+        self.assertEqual(settings.llm_agent_exec_mode, "review")
         self.assertEqual(resolve_exec_mode(settings), "review")
         self.assertEqual(settings.llm_agent_exec_timeout, 60)
         self.assertEqual(settings.llm_agent_exec_approval_timeout, 300)
         self.assertEqual(settings.llm_agent_exec_max_output_chars, 8_000)
 
-    def test_limited_mode_defaults_exec_to_manual(self) -> None:
+    def test_limited_mode_also_defaults_exec_to_review(self) -> None:
         settings = self._settings(llm_agent_access_mode="limited")
 
-        self.assertEqual(resolve_exec_mode(settings), "manual")
+        self.assertEqual(resolve_exec_mode(settings), "review")
 
     def test_exec_mode_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -675,6 +675,16 @@ class ExecSettingsTests(unittest.TestCase):
             )
 
         self.assertEqual(settings.llm_agent_exec_mode, "review")
+
+    def test_permissive_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-exec-mode", "permissive"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertEqual(settings.llm_agent_exec_mode, "permissive")
 
     def test_full_mode_defaults_exec_to_review(self) -> None:
         settings = self._settings(llm_agent_access_mode="full")
@@ -740,7 +750,7 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_context_compact_ratio, 0.75)
         self.assertEqual(settings.llm_context_elide_ratio, 0.9)
         self.assertEqual(settings.llm_context_keep_last, 10)
-        self.assertEqual(settings.llm_context_summary_max_words, 1000)
+        self.assertEqual(settings.llm_context_summary_max_words, 4000)
         self.assertEqual(settings.llm_context_summary_model, "")
 
     def test_the_summary_is_on_by_default(self) -> None:

@@ -710,7 +710,25 @@ class CommandReviewerWiringTests(unittest.TestCase):
         )
 
     def test_the_exec_tool_is_wired_with_that_reviewer(self) -> None:
-        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="review")
+        for mode in ("review", "permissive"):
+            with self.subTest(mode=mode):
+                settings = _settings(
+                    llm_agent_dir=self.agent_dir, llm_agent_exec_mode=mode
+                )
+                file_tools = FileTools(settings.llm_agent_dir)
+                evidence = EvidenceSink(
+                    file_tools.sandbox, settings.llm_agent_evidence_dir
+                )
+
+                with mock.patch.object(
+                    run_agent, "_command_reviewer", return_value=lambda request: None
+                ) as reviewer:
+                    run_agent.build_toolset(settings, file_tools, evidence, goal="goal")
+
+                reviewer.assert_called_once_with(settings, "goal", file_tools)
+
+    def test_the_full_mode_default_wires_the_reviewer(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full")
         file_tools = FileTools(settings.llm_agent_dir)
         evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
 
@@ -720,6 +738,58 @@ class CommandReviewerWiringTests(unittest.TestCase):
             run_agent.build_toolset(settings, file_tools, evidence, goal="goal")
 
         reviewer.assert_called_once_with(settings, "goal", file_tools)
+
+
+class WarnExecModeTests(unittest.TestCase):
+    """Startup banner: the operator hears when approval is not the gate."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def _warn(self, **overrides: Any) -> str:
+        settings = _settings(llm_agent_dir=self.agent_dir, **overrides)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertLogs(run_agent.LOGGER, level="INFO"):
+                run_agent._warn_exec_mode(settings)
+        return err.getvalue()
+
+    def test_permissive_warns_like_dangerous(self) -> None:
+        stderr = self._warn(llm_agent_exec_mode="permissive")
+
+        self.assertIn("warning: exec mode='permissive'", stderr)
+        self.assertIn("no TTY is available", stderr)
+
+    def test_the_default_mode_is_review_and_does_not_warn(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full")
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertLogs(
+            run_agent.LOGGER, level="INFO"
+        ) as logs:
+            run_agent._warn_exec_mode(settings)
+
+        self.assertEqual(err.getvalue(), "")
+        self.assertTrue(any("exec mode=review" in line for line in logs.output))
+
+    def test_dangerous_warns(self) -> None:
+        stderr = self._warn(llm_agent_exec_mode="dangerous")
+
+        self.assertIn("exec mode='dangerous'", stderr)
+
+    def test_manual_does_not_warn(self) -> None:
+        stderr = self._warn(llm_agent_exec_mode="manual")
+
+        self.assertEqual(stderr, "")
+
+    def test_a_disabled_toolset_prints_nothing(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_tools=False)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            run_agent._warn_exec_mode(settings)
+
+        self.assertEqual(err.getvalue(), "")
 
 
 class BuildSessionTests(unittest.TestCase):

@@ -151,6 +151,15 @@ def _warn_exec_mode(settings: Settings) -> None:
         LOGGER.warning(message)
         print(f"warning: {message}", file=sys.stderr)
         return
+    if mode == "permissive":
+        message = (
+            "exec mode='permissive': the command reviewer auto-approves SAFE and MEDIUM "
+            "commands; RISKY commands ask for approval and run when the prompt times out "
+            "or no TTY is available"
+        )
+        LOGGER.warning(message)
+        print(f"warning: {message}", file=sys.stderr)
+        return
     LOGGER.info(
         "exec mode=%s timeout=%ss approval=%ss",
         mode,
@@ -314,7 +323,7 @@ def build_toolset(
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
                 command_reviewer=(
                     _command_reviewer(settings, goal, file_tools)
-                    if exec_mode == "review"
+                    if exec_mode in {"review", "permissive"}
                     else None
                 ),
                 narration=narration,

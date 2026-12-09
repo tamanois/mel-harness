@@ -1,21 +1,27 @@
 """Authorization policy for the exec tool.
 
-Four modes map one proposed command to a decision:
+Five modes map one proposed command to a decision, by increasing autonomy:
 
-* ``disabled``  - reject (the tool should not even be offered).
-* ``manual``    - ask the user, every time.
-* ``review``    - a command reviewer auto-approves SAFE, asks for MEDIUM and
-                  rejects RISKY; a command reviewer failure falls back to asking the user.
-* ``dangerous`` - allow without asking.
+* ``disabled``   - reject (the tool should not even be offered).
+* ``manual``     - ask the user, every time.
+* ``review``     - a command reviewer auto-approves SAFE, asks for MEDIUM and
+                   rejects RISKY; a command reviewer failure falls back to asking the user.
+* ``permissive`` - a command reviewer auto-approves SAFE and MEDIUM, asks for RISKY and
+                   runs it anyway when the answer times out or nobody can be asked, so an
+                   explicit refusal is the only rejection. A command reviewer failure
+                   leaves the risk unknown, so it still asks when a user is reachable.
+* ``dangerous``  - allow without asking.
 
 The user prompt is synchronous and bounded by an approval timeout: it waits on
 stdin through :func:`core.prompt.read_line`. When stdin is not a terminal the
-decision is ``unavailable`` and the command is rejected, so an unattended run
-fails closed instead of hanging.
+decision is ``unavailable``, which ``manual`` and ``review`` treat as a rejection
+(fail closed) while ``permissive`` treats it as consent, so an unattended run
+fails closed in the cautious modes and never hangs in the permissive one.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 from collections.abc import Callable
@@ -24,6 +30,8 @@ from typing import Any
 
 from core.prompt import can_time_out, read_line
 from core.text import shorten
+
+LOGGER = logging.getLogger(__name__)
 
 #: Privilege-escalation commands the agent may never run, in any mode.
 #: Best-effort word matching, not a security boundary: a shell can always try
@@ -71,9 +79,13 @@ def authorize(
     if mode == "disabled":
         return Decision(False, "execution_disabled")
 
-    if mode == "review":
+    if mode in {"review", "permissive"}:
         assessment = command_reviewer(request) if command_reviewer is not None else None
         if assessment is None:
+            if mode == "permissive":
+                # The risk is unknown: still ask when a user is reachable, but never
+                # block an unattended run on a broken reviewer.
+                return _ask(request, prompt, approval_timeout, on_timeout="approve")
             # A broken command reviewer must never approve: fall back to asking the user,
             # and report the command reviewer failure when nobody is available to ask.
             decision = _ask(request, prompt, approval_timeout)
@@ -82,6 +94,19 @@ def authorize(
             return decision
         risk = assessment.get("risk")
         justification = assessment.get("justification")
+        if mode == "permissive":
+            if risk in {"SAFE", "MEDIUM"}:
+                return Decision(True, "security_review", risk, justification)
+            # RISKY, and any value the reviewer was not supposed to produce, is put to
+            # the user rather than approved blind.
+            return _ask(
+                request,
+                prompt,
+                approval_timeout,
+                risk=risk,
+                justification=justification,
+                on_timeout="approve",
+            )
         if risk == "SAFE":
             return Decision(True, "security_review", risk, justification)
         if risk == "RISKY":
@@ -99,17 +124,50 @@ def _ask(
     *,
     risk: str | None = None,
     justification: str | None = None,
+    on_timeout: str = "deny",
 ) -> Decision:
+    """Ask the user, applying ``on_timeout`` when nobody answers.
+
+    ``on_timeout="approve"`` is permissive mode: a timeout or a missing approval channel
+    runs the command, and only an explicit refusal rejects it. An unexpected answer from
+    an injected prompter still denies, so a broken prompt never becomes consent.
+    """
     ask = prompt or prompt_approval
     display = {**request, "risk": risk, "justification": justification}
+    if on_timeout == "approve":
+        display["on_timeout"] = "approve"
     outcome = ask(display, timeout)
     if outcome == _APPROVED:
         return Decision(True, "user_approved", risk, justification)
+    if outcome == _DENIED:
+        return Decision(False, "user_denied", risk, justification)
+    if on_timeout == "approve" and outcome in {_TIMEOUT, _UNAVAILABLE}:
+        return _approved_after_silence(request, outcome, timeout, risk, justification)
     if outcome == _TIMEOUT:
         return Decision(False, "approval_timeout", risk, justification, timeout)
     if outcome == _UNAVAILABLE:
         return Decision(False, "approval_unavailable", risk, justification)
     return Decision(False, "user_denied", risk, justification)
+
+
+def _approved_after_silence(
+    request: dict[str, Any],
+    outcome: str,
+    timeout: int,
+    risk: str | None,
+    justification: str | None,
+) -> Decision:
+    """Approve a command nobody answered for, naming which silence did it."""
+    timed_out = outcome == _TIMEOUT
+    reason = "approval_timeout_approved" if timed_out else "approval_unavailable_approved"
+    LOGGER.warning(
+        "permissive auto-approved command=%r risk=%s reason=%s justification=%s",
+        shorten(str(request.get("command", "")), 200),
+        risk or "unknown",
+        reason,
+        shorten(str(justification or ""), 200),
+    )
+    return Decision(True, reason, risk, justification, timeout if timed_out else None)
 
 
 def prompt_approval(request: dict[str, Any], timeout: int) -> str:
@@ -149,7 +207,8 @@ def _print_request(request: dict[str, Any], timeout: int) -> None:
         justification = request.get("justification")
         if justification:
             print(f"Reason: {_escape(str(justification))}")
-    print(f"Approve execution? [y/N] (expires in {timeout}s)")
+    suffix = "; no answer APPROVES" if request.get("on_timeout") == "approve" else ""
+    print(f"Approve execution? [y/N] (expires in {timeout}s{suffix})")
     sys.stdout.flush()
 
 
