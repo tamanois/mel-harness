@@ -609,7 +609,9 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `RotatingFileHandler` renames the active file to `<name>.1`, `.2`, … — the dated name only changes
   at the next process start on a new day, so a process running past midnight keeps its day file.
 - Never log the same line twice: the run banners and the console report carry the same numbers, and
-  the file handler already mirrors the console.
+  the file handler already mirrors the console. Never `print()` a message that is also logged — the
+  console handler already shows the record, so the pair reads as two unrelated warnings. Choose one
+  channel per message: log diagnostics and lifecycle events, print the CLI's own report lines.
 - litellm logs through the `LiteLLM` logger; `configure_logging` silences it below `DEBUG` to avoid
   duplicate INFO lines, so provider internals are only visible with `LOG_LEVEL=DEBUG`.
 

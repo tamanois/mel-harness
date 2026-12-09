@@ -748,40 +748,39 @@ class WarnExecModeTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
 
-    def _warn(self, **overrides: Any) -> str:
+    def _warn(self, **overrides: Any) -> tuple[str, str]:
         settings = _settings(llm_agent_dir=self.agent_dir, **overrides)
         err = io.StringIO()
         with redirect_stderr(err):
-            with self.assertLogs(run_agent.LOGGER, level="INFO"):
+            with self.assertLogs(run_agent.LOGGER, level="INFO") as logs:
                 run_agent._warn_exec_mode(settings)
-        return err.getvalue()
+        return err.getvalue(), "\n".join(logs.output)
 
-    def test_permissive_warns_like_dangerous(self) -> None:
-        stderr = self._warn(llm_agent_exec_mode="permissive")
+    def test_permissive_warns_once_on_the_log(self) -> None:
+        stderr, logged = self._warn(llm_agent_exec_mode="permissive")
 
-        self.assertIn("warning: exec mode='permissive'", stderr)
-        self.assertIn("no TTY is available", stderr)
+        # Logged, never printed as well: one line on the console, one record in the file.
+        self.assertEqual(stderr, "")
+        self.assertIn("exec mode='permissive'", logged)
+        self.assertIn("no TTY is available", logged)
 
-    def test_the_default_mode_is_review_and_does_not_warn(self) -> None:
-        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full")
-        err = io.StringIO()
-        with redirect_stderr(err), self.assertLogs(
-            run_agent.LOGGER, level="INFO"
-        ) as logs:
-            run_agent._warn_exec_mode(settings)
-
-        self.assertEqual(err.getvalue(), "")
-        self.assertTrue(any("exec mode=review" in line for line in logs.output))
-
-    def test_dangerous_warns(self) -> None:
-        stderr = self._warn(llm_agent_exec_mode="dangerous")
-
-        self.assertIn("exec mode='dangerous'", stderr)
-
-    def test_manual_does_not_warn(self) -> None:
-        stderr = self._warn(llm_agent_exec_mode="manual")
+    def test_dangerous_warns_once_on_the_log(self) -> None:
+        stderr, logged = self._warn(llm_agent_exec_mode="dangerous")
 
         self.assertEqual(stderr, "")
+        self.assertIn("exec mode='dangerous'", logged)
+
+    def test_the_default_mode_is_review_and_does_not_warn(self) -> None:
+        stderr, logged = self._warn(llm_agent_access_mode="full")
+
+        self.assertEqual(stderr, "")
+        self.assertIn("exec mode=review", logged)
+
+    def test_manual_only_reports_the_limits(self) -> None:
+        stderr, logged = self._warn(llm_agent_exec_mode="manual")
+
+        self.assertEqual(stderr, "")
+        self.assertIn("exec mode=manual timeout=", logged)
 
     def test_a_disabled_toolset_prints_nothing(self) -> None:
         settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_tools=False)
@@ -891,6 +890,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("elapsed=42.7s", text)
         self.assertIn("prompt=812 completion=96 total=908", text)
 
+    def test_the_answer_is_separated_from_the_metrics(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_agent._report(self._run())
+
+        lines = out.getvalue().splitlines()
+        self.assertIn("iterations=3", lines[0])
+        self.assertEqual(lines[1], "")
+        self.assertEqual(lines[2], "done")
+
     def test_report_marks_missing_timing_as_unknown(self) -> None:
         out = io.StringIO()
         with redirect_stdout(out):
@@ -948,14 +957,13 @@ class LoopPrinterTests(unittest.TestCase):
             run_agent._print_loop(self._progress())
 
         lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "── loop 3/200 ── 1.8s (total 5.4s)")
         self.assertEqual(
-            lines[0],
-            "── loop 3/200 ── 1.8s (total 5.4s) ── 908 tokens (812 in / 96 out) "
-            "── tools: write_file",
+            lines[1], "   908 tokens (812 in / 96 out) ── tools: write_file"
         )
         # The message is printed earlier, before its tools run.
         self.assertNotIn("Creating the report now.", out.getvalue())
-        self.assertEqual(lines[1], "")
+        self.assertEqual(lines[2], "")
 
     def test_a_silent_tool_turn_says_so(self) -> None:
         out = io.StringIO()
@@ -963,7 +971,7 @@ class LoopPrinterTests(unittest.TestCase):
             run_agent._print_loop(self._progress(text=None))
 
         lines = out.getvalue().splitlines()
-        self.assertEqual(lines[1], "   (no message — the model only called a tool)")
+        self.assertEqual(lines[2], "   (no message — the model only called a tool)")
 
     def test_a_compaction_start_event_is_printed(self) -> None:
         event = Compaction(
@@ -1076,7 +1084,7 @@ class LoopPrinterTests(unittest.TestCase):
             )
 
         lines = out.getvalue().splitlines()
-        self.assertIn("tools: none", lines[0])
+        self.assertIn("tools: none", lines[1])
         # The report prints the answer once; the loop block must not duplicate it.
         self.assertNotIn("Quebec City", out.getvalue())
 
@@ -1161,11 +1169,16 @@ class PlanPhaseTests(unittest.TestCase):
     def test_plan_phase_reports_failure_without_a_plan(self) -> None:
         session = self._session(file_text="# Plan\n", status=RunStatus.FAILED)
         with self._patched(session), redirect_stdout(io.StringIO()) as out:
-            run, plan = run_agent._plan_phase(self._settings(), "goal", report_text=False)
+            with self.assertLogs(run_agent.LOGGER, level="WARNING") as logs:
+                run, plan = run_agent._plan_phase(self._settings(), "goal", report_text=False)
 
         self.assertEqual(run.status, RunStatus.FAILED)
         self.assertIsNone(plan)
-        self.assertIn("continuing without a plan", out.getvalue())
+        # One warning on the log; nothing repeated on stdout for the same event.
+        self.assertTrue(
+            any("continuing without a plan" in line for line in logs.output)
+        )
+        self.assertNotIn("continuing without a plan", out.getvalue())
         self.assertFalse((self.agent_dir / "plans").exists())
 
     def test_plan_phase_can_print_the_plan_text(self) -> None:

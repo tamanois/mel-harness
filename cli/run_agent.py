@@ -145,20 +145,20 @@ def _warn_exec_mode(settings: Settings) -> None:
     if mode == "disabled" or not settings.llm_agent_tools:
         return
     if mode == "dangerous":
-        message = (
-            "exec mode='dangerous': commands run without approval, with this process's permissions"
+        # Logged, never printed as well: the console handler already shows this line,
+        # and a second copy reads as two different warnings.
+        LOGGER.warning(
+            "exec mode='dangerous': commands run without approval, "
+            "with this process's permissions"
         )
-        LOGGER.warning(message)
-        print(f"warning: {message}", file=sys.stderr)
         return
     if mode == "permissive":
-        message = (
+        LOGGER.warning(
             "exec mode='permissive': the command reviewer auto-approves SAFE and MEDIUM "
-            "commands; RISKY commands ask for approval and run when the prompt times out "
-            "or no TTY is available"
+            "commands.\n"
+            "  RISKY commands ask for approval, and run when the prompt times out or no "
+            "TTY is available."
         )
-        LOGGER.warning(message)
-        print(f"warning: {message}", file=sys.stderr)
         return
     LOGGER.info(
         "exec mode=%s timeout=%ss approval=%ss",
@@ -627,14 +627,18 @@ def build_planner_session(
 
 
 def _loop_header(progress: LoopProgress) -> str:
-    """One aligned line: loop position, duration, tokens and the tools it used."""
+    """Two console lines: loop position and duration, then tokens and the tools used.
+
+    One long line wrapped unpredictably at the terminal width, so the token and tool
+    facts live on their own indented line.
+    """
     usage = progress.usage
     tools = ", ".join(progress.tool_names) if progress.tool_names else "none"
     return (
         f"── loop {progress.iteration}/{progress.limit}"
         f" ── {format_duration(progress.elapsed_ms / 1000)}"
-        f" (total {format_duration(progress.total_elapsed_ms / 1000)})"
-        f" ── {usage.get('total_tokens', '?')} tokens"
+        f" (total {format_duration(progress.total_elapsed_ms / 1000)})\n"
+        f"   {usage.get('total_tokens', '?')} tokens"
         f" ({usage.get('prompt_tokens', '?')} in / {usage.get('completion_tokens', '?')} out)"
         f" ── tools: {tools}"
     )
@@ -673,11 +677,16 @@ def _report(run: RunResult, *, show_text: bool = True) -> None:
         parts.append(f"compactions={run.compactions}")
     print(" ".join(parts))
     if show_text and run.text:
+        # A blank line keeps the answer from reading as part of the metrics.
+        print()
         print(run.text)
     if run.stop_reason:
         print(f"stop_reason={run.stop_reason}")
     if run.error:
         print(f"error={run.error}")
+    # Close the block so the next phase (plan saved, task review, a new turn) never
+    # starts on the line just after the answer.
+    print()
 
 
 def _result_fields(run: RunResult) -> dict[str, Any]:
@@ -947,8 +956,9 @@ def _plan_phase(
     _report(run, show_text=report_text)
 
     if run.status is not RunStatus.COMPLETED:
-        LOGGER.warning("plan phase ended status=%s; continuing without a plan", run.status.value)
-        print("warning: planning failed, continuing without a plan")
+        LOGGER.warning(
+            "plan phase ended status=%s; continuing without a plan", run.status.value
+        )
         return run, None
 
     try:
@@ -956,8 +966,7 @@ def _plan_phase(
             sandbox, target, run.text, stale_text=base.text if base is not None else None
         )
     except (OSError, ValueError) as exc:
-        LOGGER.warning("plan phase produced no usable plan: %s", exc)
-        print(f"warning: no usable plan ({exc}); continuing without one")
+        LOGGER.warning("plan phase produced no usable plan (%s); continuing without one", exc)
         return run, None
 
     print(f"plan saved to {plan.path}")
@@ -1142,9 +1151,7 @@ def _interactive_plan_refinement(
     recommendation can differ from what the draft already chose.
     """
     if not sys.stdin.isatty():
-        message = "interactive plan skipped: stdin is not a TTY"
-        LOGGER.warning(message)
-        print(f"warning: {message}", file=sys.stderr)
+        LOGGER.warning("interactive plan skipped: stdin is not a TTY")
         return None
 
     LOGGER.info(
@@ -1154,8 +1161,9 @@ def _interactive_plan_refinement(
     try:
         questions = _generate_plan_questions(settings, goal, plan)
     except (LLMError, ValueError) as exc:
-        LOGGER.warning("interactive plan: question generation failed: %s", exc)
-        print(f"warning: no questions generated ({exc}); keeping the draft", file=sys.stderr)
+        LOGGER.warning(
+            "interactive plan: no questions generated (%s); keeping the draft", exc
+        )
         return None
 
     if not questions:
@@ -1184,8 +1192,7 @@ def _interactive_plan_refinement(
         answers=answers,
     )
     if refined is None:
-        LOGGER.warning("interactive plan refinement failed; keeping the draft")
-        print("warning: plan refinement failed; keeping the draft plan", file=sys.stderr)
+        LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
         return None
     return refined
 
@@ -1217,7 +1224,6 @@ def _load_existing_plan(
         return None
 
     LOGGER.info("using existing plan %s", selected)
-    print(f"using existing plan {selected}")
     return planner.Plan(path=selected, text=text)
 
 
@@ -1232,7 +1238,6 @@ def _report_plan_status(
         return
     line = f"plan status: {done}/{total} steps ticked ({plan.state})"
     print(line)
-    LOGGER.info("%s", line)
 
 
 def _reconcile(
@@ -1415,14 +1420,6 @@ def _task_review(
             f"({changed:+d}), {run.status.value}"
         )
         complete = bool(total_after) and after >= total_after
-        LOGGER.info(
-            "task review %s complete=%s after=%d/%d status=%s",
-            label,
-            complete,
-            after,
-            total_after,
-            run.status.value,
-        )
         return complete, run
 
     complete, review_run = review("review")
@@ -1481,7 +1478,6 @@ def _report_total(phases: list[tuple[str, RunResult]]) -> None:
 
     line = f"total elapsed={format_duration(elapsed / 1000)} ({' '.join(parts)})"
     print(line)
-    LOGGER.info("%s", line)
 
 
 def _checkpoint_observer(
