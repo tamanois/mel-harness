@@ -108,18 +108,18 @@ def _schema(tool: dict[str, Any]) -> dict[str, Any]:
 
 def _forward(
     client: McpClient,
-    name: str,
+    tool_name: str,
     sink: Callable[[bytes], str] | None,
     **arguments: Any,
 ) -> dict[str, Any]:
     """Run one MCP tool and render its result for the model."""
-    if name in BLOCKED_TOOLS:
-        return {"error": f"{name} is disabled", "status": "failed"}
+    if tool_name in BLOCKED_TOOLS:
+        return {"error": f"{tool_name} is disabled", "status": "failed"}
     arguments.pop("filename", None)
     try:
-        result = client.call(name, arguments)
+        result = client.call(tool_name, arguments)
     except Exception as exc:  # noqa: BLE001 - returned as a tool error, not raised
-        return {"error": f"{name} failed: {exc}", "status": "failed"}
+        return {"error": f"{tool_name} failed: {exc}", "status": "failed"}
     if result.get("isError"):
         return {"error": _text(result), "status": "failed"}
     output: dict[str, Any] = {"status": "ok"}

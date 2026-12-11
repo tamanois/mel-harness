@@ -97,6 +97,16 @@ class ComputerToolsTests(unittest.TestCase):
         self.assertEqual(result, {"status": "ok", "text": "ok"})
         self.assertIn(("launch_app", {"app": "Calculator"}), _captured["client"].calls)
 
+    def test_a_driver_argument_named_name_forwards_without_collision(self):
+        toolset, captured = _build([LAUNCH_TOOL])
+
+        result = toolset.handlers["launch_app"](name="gnome-calculator")
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(
+            ("launch_app", {"name": "gnome-calculator"}), captured["client"].calls
+        )
+
     def test_handler_marks_is_error(self):
         results = {
             "launch_app": {
