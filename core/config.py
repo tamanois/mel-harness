@@ -129,6 +129,26 @@ class Settings(BaseSettings):
         "Set false to keep the separate describe_image step.",
     )
 
+    # --- Computer tools (tools/computer.py) --------------------------------
+    computer_mcp_command: str = Field(
+        default="",
+        description="Command that launches the Cua Driver MCP server behind computer_use. "
+        "Empty disables the tool. Set to 'cua-driver mcp' once the driver is installed "
+        "(see README: Computer use).",
+    )
+    computer_timeout: float = Field(
+        default=120.0,
+        gt=0,
+        description="Seconds one computer tool call may take before it is aborted.",
+    )
+    llm_agent_computer_auto_describe: bool = Field(
+        default=True,
+        description="After every screen read, run the vision reviewer automatically and "
+        "return the description with the screenshot path. The computer sub-agent then "
+        "calls only get_window_state/get_desktop_state (with a required purpose) and no "
+        "longer calls describe_image. Set false to keep the separate describe_image step.",
+    )
+
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
         default=500,
@@ -434,6 +454,30 @@ class Settings(BaseSettings):
         "feedback to the executor and re-reviews the result.",
     )
 
+    # --- Computer sub-agent model (agents/computer_subagent.py) ------------
+    llm_agent_computer_model: str = Field(
+        default="",
+        description="Model for the computer sub-agent; empty reuses model_name.",
+    )
+    llm_agent_computer_api_base: str = Field(
+        default="",
+        description="Base URL for the computer sub-agent; empty reuses api_base/llm_host.",
+    )
+    llm_agent_computer_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the computer sub-agent; empty reuses api_key.",
+    )
+    llm_agent_computer_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the computer sub-agent; 0 reuses "
+        "llm_context_tokens.",
+    )
+    llm_agent_computer_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the computer sub-agent; None reuses enable_thinking.",
+    )
+
     # --- Command execution (tools/execution) ------------------------------
     llm_agent_exec_mode: ExecMode | None = Field(
         default="review",
@@ -687,6 +731,18 @@ class Settings(BaseSettings):
         description="Tool executions the browser sub-agent may make per assistant turn (the cap "
         "resets each turn); kept separate from the generic sub-agent budget.",
     )
+    llm_agent_computer_max_loop: int = Field(
+        default=20,
+        ge=1,
+        description="Assistant turns the computer sub-agent may take; kept separate from "
+        "the generic delegated-investigation budget.",
+    )
+    llm_agent_computer_max_calls: int = Field(
+        default=15,
+        ge=1,
+        description="Tool executions the computer sub-agent may make per assistant turn "
+        "(the cap resets each turn); kept separate from the generic sub-agent budget.",
+    )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------
     llm_prompt: str | None = Field(
@@ -794,6 +850,18 @@ def vision_settings(settings: Settings) -> Settings:
         api_key=settings.llm_agent_vision_api_key,
         context_tokens=settings.llm_agent_vision_context_tokens,
         thinking=settings.llm_agent_vision_thinking,
+    )
+
+
+def computer_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the computer sub-agent overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_agent_computer_model,
+        api_base=settings.llm_agent_computer_api_base,
+        api_key=settings.llm_agent_computer_api_key,
+        context_tokens=settings.llm_agent_computer_context_tokens,
+        thinking=settings.llm_agent_computer_thinking,
     )
 
 
