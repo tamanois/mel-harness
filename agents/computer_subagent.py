@@ -72,13 +72,12 @@ COMPUTER_FINAL_TURN_MESSAGE = (
 COMPUTER_SUBAGENT_POLICY = ToolPolicy(
     allow=frozenset(
         {
-            "start_session", "end_session", "get_session",
+            "start_session", "end_session",
             "list_apps", "list_windows", "launch_app",
             "get_window_state", "get_desktop_state",
             "click", "double_click", "right_click",
             "move_cursor", "drag", "scroll",
             "type_text", "press_key", "hotkey",
-            "invoke_menu",
             "describe_image",
             "get_time",
         }
