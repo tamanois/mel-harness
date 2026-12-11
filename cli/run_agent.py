@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
 from agents import browser_subagent as browser_subagent_agent  # noqa: E402
+from agents import computer_subagent as computer_subagent_agent  # noqa: E402
 from agents import command_reviewer as command_reviewer_agent  # noqa: E402
 from agents import investigator  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
@@ -54,6 +55,7 @@ from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
 from core.config import (  # noqa: E402
     Settings,
+    computer_settings,
     planner_settings,
     command_reviewer_settings,
     resolve_exec_mode,
@@ -69,6 +71,12 @@ from tools.browser import (  # noqa: E402
     BrowserStats,
     browser_explore_tool,
     browser_tools,
+)
+from tools.computer import (  # noqa: E402
+    COMPUTER_USE_TOOL,
+    ComputerStats,
+    computer_use_tool,
+    computer_tools,
 )
 from tools.execution import JobRegistry, exec_tools  # noqa: E402
 from tools.files import FileTools  # noqa: E402
@@ -130,6 +138,17 @@ BROWSER_DELEGATION_INSTRUCTIONS = (
     "is); do not dump the conversation. It drives a real browser in a sub-agent and returns "
     "a report with screenshot paths and evidence ids; do not claim visual verification from "
     "a fetch or an accessibility snapshot alone."
+)
+
+#: Added to the executor when the computer_use tool is offered. Delegation keeps raw
+#: screen state out of the executor's transcript.
+COMPUTER_DELEGATION_INSTRUCTIONS = (
+    "For controlling a desktop application or the machine's UI, call computer_use with "
+    "the objective and the app to use. Keep each objective focused: one app or one check "
+    "per call, and split a large task into several computer_use calls. Pass context only "
+    "with facts the sub-agent cannot discover for itself; do not dump the conversation. "
+    "It drives the desktop in a sub-agent and returns a report with screenshot paths and "
+    "evidence ids; do not claim you saw the screen unless computer_use returned it."
 )
 
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
@@ -474,6 +493,87 @@ def _browser_explore_toolset(
     return browser_explore_tool(runner, stats=stats, on_event=_browser_event)
 
 
+def _computer_agent(
+    settings: Settings,
+    file_tools: FileTools,
+    evidence: EvidenceSink,
+    computer: ToolSet,
+    stats: ComputerStats | None = None,
+) -> Agent:
+    """The computer sub-agent: the MCP computer tools plus vision, no file or shell access."""
+    candidates = build_toolset(settings, file_tools, evidence, with_exec=False).merge(computer)
+    return computer_subagent_agent.build_computer_subagent(
+        settings, candidates=candidates, stats=stats
+    )
+
+
+def _computer_runner(
+    settings: Settings,
+    file_tools: FileTools,
+    evidence: EvidenceSink,
+    computer: ToolSet,
+    stats: ComputerStats | None = None,
+) -> Callable[[str], RunResult]:
+    """A runner that explores with a fresh computer sub-agent on its own model config."""
+    agent = _computer_agent(settings, file_tools, evidence, computer, stats=stats)
+
+    def run(prompt: str) -> RunResult:
+        return ChatSession(
+            LLMClient(computer_settings(settings)),
+            agent,
+            on_compaction_event=_print_compaction_event,
+        ).send(prompt)
+
+    return run
+
+
+def _computer_event(event: Mapping[str, Any]) -> None:
+    """One concise console line per computer delegation, beside the agent's message."""
+    if event.get("phase") == "start":
+        print(f"   computer_use → {shorten(str(event.get('objective', '')), 100)}")
+        return
+    print(
+        f"   computer_use ← {format_duration(event.get('elapsed_s'))}"
+        f" · {int(event.get('tool_calls', 0))} calls"
+        f" · {int(event.get('screenshots', 0))} shots"
+        f" · {event.get('stop', '?')}"
+    )
+
+
+def _computer_explore_toolset(
+    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+) -> ToolSet:
+    """computer_use bound to its sub-agent, or empty when it cannot work.
+
+    Spawning the MCP server is expensive, so the run skips it when the command is
+    blank or the executor's policy would drop the tool anyway, and an unreachable
+    server yields an empty set instead of a tool with no computer behind it.
+    """
+    name = COMPUTER_USE_TOOL["function"]["name"]
+    if not settings.computer_mcp_command.strip():
+        return ToolSet()
+    only = parse_tool_names(settings.llm_agent_tool_only)
+    if name in parse_tool_names(settings.llm_agent_tool_deny) or (only and name not in only):
+        return ToolSet()
+    stats = ComputerStats()
+
+    def record_screenshot(data: bytes) -> str:
+        path = evidence.persist_bytes("screenshot", data, "png")
+        stats.screenshots.append(path)
+        return path
+
+    computer = computer_tools(
+        settings.computer_mcp_command,
+        timeout=settings.computer_timeout,
+        sink=record_screenshot,
+        cwd=str(file_tools.root),
+    )
+    if not computer.names:
+        return ToolSet()
+    runner = _computer_runner(settings, file_tools, evidence, computer, stats=stats)
+    return computer_use_tool(runner, stats=stats, on_event=_computer_event)
+
+
 def build_agent(
     settings: Settings,
     *,
@@ -517,10 +617,13 @@ def build_agent(
             goal=goal,
             runtime_root=runtime_root,
         )
-        # Only browser_explore reaches the executor; the raw MCP tools stay in the
-        # sub-agent, so their output never grows the executor's context.
+        # Only the delegation tools (browser_explore, computer_use) reach the executor;
+        # the raw MCP tools stay in their sub-agents, so their output never grows the
+        # executor's context.
         candidates = candidates.merge(
             _browser_explore_toolset(settings, file_tools, evidence)
+        ).merge(
+            _computer_explore_toolset(settings, file_tools, evidence)
         )
         policy = apply_overrides(
             EXECUTOR_POLICY,
@@ -541,6 +644,8 @@ def build_agent(
         )
     if toolset is not None and BROWSER_EXPLORE_TOOL["function"]["name"] in toolset.names:
         instructions = f"{instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
+    if toolset is not None and COMPUTER_USE_TOOL["function"]["name"] in toolset.names:
+        instructions = f"{instructions}\n\n{COMPUTER_DELEGATION_INSTRUCTIONS}"
     if extra_instructions:
         instructions = f"{instructions}\n\n{extra_instructions}"
 

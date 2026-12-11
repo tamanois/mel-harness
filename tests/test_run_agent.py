@@ -62,6 +62,26 @@ def _browser_toolset(*names: str) -> ToolSet:
     )
 
 
+def _computer_toolset(*names: str) -> ToolSet:
+    """A fake Cua MCP toolset: enough names to prove the computer driver is alive."""
+    return ToolSet.of(
+        *[
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+            for name in names
+        ]
+    )
+
+
 class BuildAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -226,6 +246,61 @@ class BuildAgentTests(unittest.TestCase):
                     llm_agent_dir=self.agent_dir,
                     browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
                     llm_agent_tool_only="read_file",
+                )
+            )
+
+        spawn.assert_not_called()
+
+    def test_computer_use_is_offered_when_the_command_is_set(self) -> None:
+        with mock.patch.object(
+            run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
+        ):
+            agent = build_agent(
+                _settings(llm_agent_dir=self.agent_dir, computer_mcp_command="cua-driver mcp")
+            )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertIn("computer_use", names)
+        # Raw MCP tools stay in the sub-agent; only computer_use reaches the executor.
+        self.assertNotIn("get_window_state", names)
+        self.assertIn(run_agent.COMPUTER_DELEGATION_INSTRUCTIONS, agent.instructions)
+
+    def test_the_executor_delegates_computer_use(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, computer_mcp_command="cua-driver mcp")
+        with mock.patch.object(
+            run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
+        ):
+            agent = build_agent(settings)
+            file_tools = FileTools(settings.llm_agent_dir)
+            evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+            subagent = run_agent._computer_agent(
+                settings, file_tools, evidence, _computer_toolset("get_window_state")
+            )
+
+        # The executor delegates; the raw Cua tools never enter its instructions.
+        self.assertIn("computer_use", agent.instructions)
+        self.assertNotIn("get_window_state", agent.instructions)
+        # The sub-agent owns the screen-read -> describe workflow.
+        self.assertIn("get_window_state", subagent.instructions)
+
+    def test_computer_use_is_absent_when_disabled(self) -> None:
+        with mock.patch.object(run_agent, "computer_tools") as spawn:
+            agent = build_agent(_settings(llm_agent_dir=self.agent_dir))
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("computer_use", names)
+        self.assertNotIn(run_agent.COMPUTER_DELEGATION_INSTRUCTIONS, agent.instructions)
+
+    def test_computer_is_not_spawned_when_the_tool_is_denied(self) -> None:
+        with mock.patch.object(
+            run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
+        ) as spawn:
+            build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    computer_mcp_command="cua-driver mcp",
+                    llm_agent_tool_deny="computer_use",
                 )
             )
 

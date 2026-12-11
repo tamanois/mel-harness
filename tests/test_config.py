@@ -19,6 +19,7 @@ from core.config import (
     Settings,
     command_reviewer_settings,
     compaction_settings,
+    computer_settings,
     planner_settings,
     resolve_exec_mode,
     task_reviewer_settings,
@@ -825,6 +826,86 @@ class BrowserSettingsTests(unittest.TestCase):
     def test_browser_timeout_must_be_positive(self) -> None:
         with self.assertRaises(ValidationError):
             self._settings(browser_timeout=0)
+
+
+class ComputerSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_computer_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.computer_mcp_command, "")
+        self.assertEqual(settings.computer_timeout, 120.0)
+        self.assertTrue(settings.llm_agent_computer_auto_describe)
+        self.assertEqual(settings.llm_agent_computer_max_loop, 20)
+        self.assertEqual(settings.llm_agent_computer_max_calls, 15)
+        self.assertEqual(settings.llm_agent_computer_model, "")
+        self.assertEqual(settings.llm_agent_computer_api_base, "")
+        self.assertEqual(settings.llm_agent_computer_api_key.get_secret_value(), "")
+        self.assertEqual(settings.llm_agent_computer_context_tokens, 0)
+        self.assertIsNone(settings.llm_agent_computer_thinking)
+
+    def test_computer_settings_parse_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "API_KEY=none\nCOMPUTER_MCP_COMMAND=cua-driver mcp\n"
+                "COMPUTER_TIMEOUT=30\nLLM_AGENT_COMPUTER_AUTO_DESCRIBE=false\n"
+                "LLM_AGENT_COMPUTER_MAX_LOOP=9\nLLM_AGENT_COMPUTER_MAX_CALLS=4\n"
+                "LLM_AGENT_COMPUTER_MODEL=openai/cua-model\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.computer_mcp_command, "cua-driver mcp")
+        self.assertEqual(settings.computer_timeout, 30.0)
+        self.assertFalse(settings.llm_agent_computer_auto_describe)
+        self.assertEqual(settings.llm_agent_computer_max_loop, 9)
+        self.assertEqual(settings.llm_agent_computer_max_calls, 4)
+        self.assertEqual(settings.llm_agent_computer_model, "openai/cua-model")
+
+    def test_computer_timeout_must_be_positive(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(computer_timeout=0)
+
+    def test_computer_settings_fall_back_to_the_base_config(self) -> None:
+        settings = self._settings(
+            api_base="http://base/v1",
+            api_key=SecretStr("base-key"),
+            llm_context_tokens=65_536,
+            enable_thinking=True,
+        )
+
+        config = computer_settings(settings)
+
+        self.assertEqual(config.model_name, "test-model")
+        self.assertEqual(config.api_base, "http://base/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+        self.assertEqual(config.llm_context_tokens, 65_536)
+        self.assertTrue(config.enable_thinking)
+
+    def test_computer_settings_apply_every_override(self) -> None:
+        settings = self._settings(
+            llm_agent_computer_model="openai/cua",
+            llm_agent_computer_api_base="http://computer/v1",
+            llm_agent_computer_api_key="computer-key",
+            llm_agent_computer_context_tokens=16_000,
+            llm_agent_computer_thinking=False,
+        )
+
+        config = computer_settings(settings)
+
+        self.assertEqual(config.model_name, "openai/cua")
+        self.assertEqual(config.api_base, "http://computer/v1")
+        self.assertIsInstance(config.api_key, SecretStr)
+        self.assertEqual(config.api_key.get_secret_value(), "computer-key")
+        self.assertEqual(config.llm_context_tokens, 16_000)
+        self.assertFalse(config.enable_thinking)
 
 
 class CompactionSettingsTests(unittest.TestCase):
