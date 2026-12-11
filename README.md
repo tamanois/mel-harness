@@ -25,6 +25,8 @@ python -m venv .venv
 cp .env.example .env        # set MODEL_NAME, plus API_BASE / API_KEY for a local server
 ```
 
+`make setup` is the one-command install path for everything above, plus the browser engines and the Cua Driver.
+
 The test suite is mocked end to end, so you can check the wiring before trusting an endpoint:
 
 ```bash
@@ -295,6 +297,24 @@ LLM_AGENT_VISION_API_KEY=<key>
 
 Without one, `describe_image` falls back to the base model and fails on images. Budgets, log lines
 and the deny policy are in `AGENTS.md`.
+
+## Computer tools
+
+**`computer_use`** drives the desktop through the [Cua Driver](https://cua.ai/docs/cua-driver)
+MCP server and is opt-in: set `COMPUTER_MCP_COMMAND=cua-driver mcp` (empty disables it).
+It needs a real desktop session (macOS 14+, Windows 10/11, or a 64-bit Linux desktop with
+X11/XWayland + AT-SPI 2). Install with:
+
+```bash
+make cua            # or: /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)" && cua-driver permissions grant
+make doctor         # confirm the driver sees your apps (cua-driver doctor)
+```
+
+The executor sees a single `computer_use(objective, context)`. The raw Cua tools stay in a
+sub-agent behind a deny-by-default allow-list, and its screenshots are described by the same
+decoupled vision model as `browser_explore` (`LLM_AGENT_VISION_*`); point the sub-agent at its
+own model with `LLM_AGENT_COMPUTER_*`. A missing `cua-driver` logs one warning and no tool, not
+a failed run.
 
 ## Project layout
 
