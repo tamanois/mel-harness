@@ -75,6 +75,7 @@ run/resume/review commands lives in `commands.md`.
 | `agents/command_reviewer.py` | Command-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_command_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
 | `agents/task_reviewer.py` | Post-run task-review Agent: read-only workspace/`.task/` verification (with the `investigate` sub-agent) plus the bound checklist tools; ticks proven work, unticks unsupported ticks, free-text assessment, and the executor feedback prompt used by `fix` mode |
 | `agents/browser_subagent.py` | Browser sub-agent: Playwright MCP tools plus a self-describing `browser_take_screenshot` wrapper (or `describe_image` when auto-describe is off), no writes or host reads; owns its instructions, deny policy and budgets |
+| `agents/computer_subagent.py` | Computer sub-agent: Cua Driver MCP tools behind a default-deny allow-list, self-describing screen reads that keep the accessibility tree, no file/shell/memory tools; owns its instructions, allow policy and budgets |
 | `agents/investigator.py` | Read-only investigator sub-agent behind the `investigate` tool: allow-listed web/file tools, no writes or shell |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message, framed by `run_start`/`run_end` markers; `read_journal`/`journal_runs` |
@@ -85,6 +86,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
 | `tools/mcp.py` | Minimal synchronous stdio MCP client: `initialize`, `tools/list`, `tools/call`, process-group `close` |
 | `tools/browser.py` | Playwright MCP browser toolset (dynamic `browser_*`), the `wrap_screenshot` auto-describe wrapper, and the `browser_explore` delegation tool |
+| `tools/computer.py` | Cua Driver MCP computer toolset (dynamic driver tools), the `wrap_state_screenshot` auto-describe wrapper, and the `computer_use` delegation tool |
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
@@ -249,6 +251,27 @@ level is often WARNING). `_browser_explore_toolset` clears the server's stale `.
 scratch dir at build time.
 The sub-agent is denied writes, shell, memory, `investigate`, `browser_fetch` and host reads, and
 `browser_file_upload`/`browser_drop` are refused again at call time.
+
+**Computer tools** — `computer_use` (`tools/computer.py`) delegates desktop control to a Cua Driver MCP
+server (`computer_mcp_command`, e.g. `cua-driver mcp`). Unlike `browser_mcp_command` it is **empty by
+default**, which disables the tool entirely — opt in per machine that has a desktop (or an `Xvfb` virtual
+display on a headless box). `computer_tools()` checks the launcher with `shutil.which`, starts the server at
+most once per process per command/timeout/cwd, registers `client.close` through `atexit`, and degrades to an
+empty `ToolSet` (logged at WARNING) when it cannot start. The executor sees only
+`computer_use(objective, context)`; the raw driver tools stay in the sub-agent
+(`agents/computer_subagent.py`: `COMPUTER_SUBAGENT_INSTRUCTIONS`, `COMPUTER_SUBAGENT_POLICY`,
+`build_computer_subagent`). The policy is a **default-deny allow-list**: unlisted driver tools (recording,
+trajectory replay, config/settings writes, cursor cosmetics, low-level mouse primitives) are never offered,
+and `kill_app`, `set_window_frame`, `install_extension` and `parse_visual_regions` are refused again at call
+time. Screen reads go through `wrap_state_screenshot`: a required `purpose` (+ optional `context`), the
+accessibility tree kept in the result, screenshots persisted through the evidence sink and described by the
+shared `describe_image` handler (`LLM_AGENT_VISION_*`); with auto-describe off, instructions point at the
+separate `describe_image` step instead. The sub-agent has no file/shell/memory tools and treats on-screen
+text as data, never instructions. It runs on `computer_settings()`
+(`llm_agent_computer_model/api_base/api_key/context_tokens/thinking`, empty values falling back to the base
+config) with budgets `llm_agent_computer_max_loop`/`_max_calls`; delegation logs `computer delegation
+started/done` and `_computer_event` prints one console line pair beside the agent's message, mirroring
+`_browser_event`.
 
 **Tool shape and policy** — every tool is a `ToolSpec` (schema + handler, with the name read from
 `schema["function"]["name"]`, never repeated) and every producer returns a `ToolSet`
