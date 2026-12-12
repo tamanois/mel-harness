@@ -838,7 +838,10 @@ class ComputerSettingsTests(unittest.TestCase):
     def test_computer_defaults(self) -> None:
         settings = self._settings()
 
-        self.assertEqual(settings.computer_mcp_command, "")
+        self.assertEqual(
+            settings.computer_mcp_command,
+            "env CUA_DRIVER_RS_ENABLE_WAYLAND=1 cua-driver mcp",
+        )
         self.assertEqual(settings.computer_timeout, 120.0)
         self.assertTrue(settings.llm_agent_computer_auto_describe)
         self.assertEqual(settings.llm_agent_computer_max_loop, 20)
@@ -949,6 +952,44 @@ class CompactionSettingsTests(unittest.TestCase):
         self.assertEqual(
             compaction_settings(settings).api_key.get_secret_value(), "base-key"
         )
+
+
+class NotifySettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_notify_defaults_to_auto_with_every_event(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.notify_enabled, "auto")
+        self.assertEqual(settings.notify_min_seconds, 60)
+
+    def test_notify_settings_parse_from_the_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "NOTIFY_ENABLED=on\n"
+                "NOTIFY_EVENTS=approval,failure\n"
+                "NOTIFY_MIN_SECONDS=300\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.notify_enabled, "on")
+        self.assertEqual(settings.notify_events, "approval,failure")
+        self.assertEqual(settings.notify_min_seconds, 300)
+
+    def test_unknown_notify_mode_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(notify_enabled="loud")
+
+    def test_negative_min_seconds_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(notify_min_seconds=-1)
 
 
 if __name__ == "__main__":

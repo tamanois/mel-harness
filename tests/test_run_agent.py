@@ -30,12 +30,13 @@ from tools.vision import DESCRIBE_IMAGE_TOOL
 
 
 def _settings(**overrides: Any) -> Settings:
-    # BROWSER_MCP_COMMAND defaults to a real npx spawn; unit tests blank it and opt
-    # in explicitly where they exercise the browser.
+    # BROWSER_MCP_COMMAND and COMPUTER_MCP_COMMAND default to real spawns; unit
+    # tests blank them and opt in explicitly where they exercise the tool.
     values: dict[str, Any] = {
         "api_key": "none",
         "model_name": "test-model",
         "browser_mcp_command": "",
+        "computer_mcp_command": "",
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
@@ -2863,6 +2864,101 @@ class BrowserConsoleTests(unittest.TestCase):
             )
 
         self.assertNotIn("x" * 400, out.getvalue())
+
+
+class NotifyingPrompterTests(unittest.TestCase):
+    """The exec ``prompt=`` wrapper: a desktop pop-up around the approval ask."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = str(Path(self._tmp.name) / ".agent")
+        self.recorder = RecordingNotifyChannel()
+        self.notifier = run_agent.notify.Notifier([self.recorder])
+
+    def _ask(self, prompter, request: dict[str, Any], outcome: str = "approved"):
+        with (
+            mock.patch.object(run_agent, "prompt_approval", return_value=outcome) as approval,
+            mock.patch.object(run_agent.prompt_io, "can_ask", return_value=True),
+        ):
+            result = prompter(request, 30)
+        return result, approval
+
+    def test_can_ask_true_notifies_then_approves(self) -> None:
+        prompter = run_agent._notifying_prompter(self.notifier)
+        request = {"risk": "high", "purpose": f"p {id(self)}"}
+        result, approval = self._ask(prompter, request)
+        self.assertEqual(result, "approved")
+        approval.assert_called_once_with(request, 30)
+        events = [n.event for n in self.recorder.sent]
+        self.assertEqual(events, ["approval"])
+
+    def test_permissive_timeout_adds_the_silent_notice(self) -> None:
+        prompter = run_agent._notifying_prompter(self.notifier)
+        request = {"risk": "low", "purpose": f"q {id(self)}", "on_timeout": "approve"}
+        result, _ = self._ask(prompter, request, outcome="timeout")
+        self.assertEqual(result, "timeout")
+        events = [n.event for n in self.recorder.sent]
+        self.assertEqual(events, ["approval", "approval_silent"])
+
+    def test_plain_timeout_without_on_timeout_gets_no_rear_view(self) -> None:
+        prompter = run_agent._notifying_prompter(self.notifier)
+        request = {"risk": "low", "purpose": f"r {id(self)}"}
+        result, _ = self._ask(prompter, request, outcome="timeout")
+        self.assertEqual(result, "timeout")
+        events = [n.event for n in self.recorder.sent]
+        self.assertEqual(events, ["approval"])
+
+    def test_denied_outcome_has_no_silent_notice(self) -> None:
+        prompter = run_agent._notifying_prompter(self.notifier)
+        request = {"risk": "low", "purpose": f"s {id(self)}", "on_timeout": "approve"}
+        result, _ = self._ask(prompter, request, outcome="denied")
+        self.assertEqual(result, "denied")
+        events = [n.event for n in self.recorder.sent]
+        self.assertEqual(events, ["approval"])
+
+    def test_non_tty_skips_the_notice_and_lets_the_mode_decide(self) -> None:
+        prompter = run_agent._notifying_prompter(self.notifier)
+        with (
+            mock.patch.object(run_agent, "prompt_approval", return_value="unavailable") as approval,
+            mock.patch.object(run_agent.prompt_io, "can_ask", return_value=False),
+        ):
+            result = prompter({"risk": "low", "purpose": "p"}, 30)
+        self.assertEqual(result, "unavailable")
+        approval.assert_called_once()
+        self.assertEqual(self.recorder.sent, [])
+
+    def test_build_toolset_passes_the_prompt_when_a_notifier_exists(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="manual")
+        file_tools = FileTools(settings.llm_agent_dir, access_mode=settings.llm_agent_access_mode)
+        evidence = EvidenceSink(file_tools.sandbox, ".task/evidence", logical_prefix=".task/")
+        captured: dict[str, Any] = {}
+
+        def fake_exec_tools(mode: str, **kwargs: Any) -> ToolSet:
+            captured["prompt"] = kwargs.get("prompt")
+            return ToolSet()
+
+        with mock.patch.object(run_agent, "exec_tools", side_effect=fake_exec_tools):
+            run_agent.build_toolset(settings, file_tools, evidence, notifier=self.notifier)
+        self.assertIsNotNone(captured["prompt"])
+
+        captured.clear()
+        with mock.patch.object(run_agent, "exec_tools", side_effect=fake_exec_tools):
+            run_agent.build_toolset(settings, file_tools, evidence)
+        self.assertIsNone(captured["prompt"])
+
+
+class RecordingNotifyChannel:
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    def send(self, notification: Any) -> None:
+        self.sent.append(notification)
+
+    def close(self, timeout: float = 2.0) -> None:
+        pass
 
 
 if __name__ == "__main__":

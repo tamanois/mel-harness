@@ -19,6 +19,10 @@ AccessMode = Literal["limited", "full"]
 # Post-run review modes accepted by ``llm_agent_task_reviewer_mode``.
 TaskReviewerMode = Literal["off", "review", "fix"]
 
+# Notification enablement accepted by ``llm_agent_notify_enabled``: "auto" detects
+# a desktop environment, "on" forces the desktop channel, "off" disables everything.
+NotifyMode = Literal["auto", "on", "off"]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -131,7 +135,7 @@ class Settings(BaseSettings):
 
     # --- Computer tools (tools/computer.py) --------------------------------
     computer_mcp_command: str = Field(
-        default="",
+        default="env CUA_DRIVER_RS_ENABLE_WAYLAND=1 cua-driver mcp",
         description="Command that launches the Cua Driver MCP server behind computer_use. "
         "Empty disables the tool. Set to 'cua-driver mcp' once the driver is installed "
         "(see README: Computer use).",
@@ -211,6 +215,24 @@ class Settings(BaseSettings):
     log_payloads: bool = Field(
         default=False,
         description="Log full request/response payloads at DEBUG level (secrets are redacted).",
+    )
+
+    # --- Notifications -----------------------------------------------------
+    notify_enabled: NotifyMode = Field(
+        default="auto",
+        description="Desktop notifications: 'auto' notifies when a desktop environment is detected "
+        "(not under CI, not headless), 'on' forces the desktop channel, 'off' disables everything.",
+    )
+    notify_events: str = Field(
+        default="approval,approval_silent,failure,completion",
+        description="Comma-separated events to deliver: approval, approval_silent, failure, completion. "
+        "Empty means every event; unknown names are ignored.",
+    )
+    notify_min_seconds: int = Field(
+        default=60,
+        ge=0,
+        description="Skip the run-completion notification when the whole run finished in under this "
+        "many seconds (failures always notify); 0 notifies every completion.",
     )
 
     # --- Demo (main.py) ----------------------------------------------------

@@ -13,7 +13,9 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
 
 ## Golden rules
 
-1. **Sync only.** Do not introduce `asyncio` or `litellm.acompletion`. The whole API is synchronous by design.
+1. **Sync public API.** The whole public surface stays synchronous; do not put `asyncio` or
+   `litellm.acompletion` in it. Async is acceptable behind a sync facade only when a boundary
+   demands it (e.g. `core/notify.py` keeps its worker on a thread for the same reason).
 2. **Callers never import litellm.** litellm types and exceptions stop at `client/llm_client.py`.
 3. **Smallest coherent diff.** No opportunistic refactors, reformatting, or renames while fixing something else.
 4. **Reuse before adding.** Extend `_build_kwargs`, `_translate`, `_to_result`, `_run_handler` rather than
@@ -64,6 +66,7 @@ run/resume/review commands lives in `commands.md`.
 | `core/logging_setup.py` | Console + rotating dated file logging for CLI entry points |
 | `core/run_log.py` | Per-run header/footer banners (run_id, initial prompt, status, elapsed) plus the per-invocation JSON record under the task runtime |
 | `core/metrics.py` | `format_duration`, `format_usage`, `token_totals` |
+| `core/notify.py` | `Notifier` + `Channel` protocol, `DesktopChannel` (bounded queue worker), event constants, approval/outcome message builders, `build_notifier(settings)` |
 | `core/text.py` | `stringify`, `shorten`, `canonical_json` (log previews, repeat detection) |
 | `client/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
 | `client/tool_loop.py` | Guarded tool loop: limits, guard notices, stagnation detection, per-loop progress + accounting |
@@ -305,6 +308,22 @@ share a file; `core/run_log.py` brackets every turn with a
 and a matching `RUN <run_id> END status=… elapsed=…` footer with iterations, tool calls and tokens.
 The library must stay silent when embedded — never call `configure_logging` from `client/` or `agents/`.
 
+**Notifications** (`core/notify.py`, wired only by `cli/run_agent.py`) — four events: `approval`,
+`approval_silent`, `completion`, `failure`. The public `Notifier.notify()` never raises: an inert
+no-channel notifier is free to call, delivery errors disable one channel with a single warning and
+a raised channel is removed after the fan-out. `Channel` is a Protocol (`name`, `send`, `close`) so
+new transports (Telegram, email) are new classes, not edits in `Notifier`; today only
+`DesktopChannel` exists — a bounded queue drained by one daemon worker with the notifier created
+lazily on first delivery. Approval notices carry **risk and purpose only**, never command text,
+narration or goal; `_notifying_prompter` in `cli/run_agent.py` pops the notice around the exec
+approval ask and sends the `approval_silent` rear-view when a `permissive` timeout meant "yes". One
+end-of-run outcome notice is emitted per run from the `finally` of `_run_goal`/`_review_only`;
+`NOTIFY_MIN_SECONDS` gates completions only (failures always notify), dedupe is by
+`(event, title, message)` and delivery past an approval cap of 5 suppresses further approvals.
+`build_notifier(settings)` reads `llm_agent_notify_enabled/events/min_seconds`; `auto` skips a
+headless desktop or `CI`, and the library stays silent when embedded — like logging, notifications
+are configured by CLI entry points only.
+
 **Tool loop contract** (`complete(..., tools=..., handlers=...)`, implemented in
 `client/tool_loop.py`):
 - `_validate_tools` runs first and raises `ValueError` for malformed schemas or declared tools without handlers.
@@ -377,7 +396,10 @@ existing plan as `base` (its text and progress frame `planner.replan_prompt`) an
 accept a file the planner did not rewrite; a failed replan falls back to the existing plan. `--replan`
 is ignored on a fresh task and in review-only mode. The planner is a plain `Agent` with
 purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `web_fetch`,
-`list_files`, `search_names`, `search_content`, `read_file`, `update_plan`. The user message is
+`browser_fetch`, `describe_image`, `update_plan`, plus `browser_explore` when the caller injects
+it — `build_planner(delegation=…)` merges caller-built delegation tools (built by
+`cli/run_agent.py::build_planner_session`, which also appends `BROWSER_DELEGATION_INSTRUCTIONS`)
+and the allow-list policy still decides what survives, so an unset browser is reported unbuilt. The user message is
 `planner_prompt(goal)`: a fixed preamble stating that the request is *input to plan*, so an
 instruction inside it ("Produce these files", "Execute your solver") cannot read as an order to the
 planner; the plan file name still slugs the raw goal, never the frame. It has **no** generic

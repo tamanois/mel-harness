@@ -14,8 +14,29 @@ from agents import planner
 from core.config import Settings
 from tools.files.checklist import checklist_status, tick_checklist_item
 from tools.files.paths import PathSandbox
+from tools.spec import ToolSet, ToolSpec
 
 FIXED_NOW = datetime(2026, 11, 30, 18, 45, 12)
+
+
+def _delegation_set(*names: str) -> ToolSet:
+    """A fake delegation toolset: enough names to exercise the planner injection."""
+    return ToolSet.of(
+        *[
+            ToolSpec.from_schema(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                lambda **kwargs: {},
+            )
+            for name in names
+        ]
+    )
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -379,6 +400,7 @@ class PlannerAgentTests(unittest.TestCase):
                 web_fetch_url="http://f/fetch",
             ),
             plan_target="plans/p.md",
+            delegation=_delegation_set("browser_explore"),
         )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
@@ -394,6 +416,36 @@ class PlannerAgentTests(unittest.TestCase):
             "exec_command",
         ):
             self.assertNotIn(forbidden, agent.handlers or {})
+
+    def test_browser_delegation_is_only_offered_when_injected(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("browser_explore", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+
+        injected = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir),
+            plan_target="plans/p.md",
+            delegation=_delegation_set("browser_explore"),
+        )
+        injected_names = [tool["function"]["name"] for tool in injected.tools or []]
+
+        self.assertIn("browser_explore", injected_names)
+        self.assertEqual(injected_names[-1], "browser_explore")
+        self.assertIn("browser_explore", injected.handlers or {})
+
+    def test_deny_reaches_the_delegated_tool(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_deny="browser_explore"),
+            plan_target="plans/p.md",
+            delegation=_delegation_set("browser_explore"),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("browser_explore", names)
 
     def test_vision_tool_is_offered_with_a_handler(self) -> None:
         agent = planner.build_planner(

@@ -28,6 +28,7 @@ from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
 from tools.files.plan import plan_tool
 from tools.files.router import TASK_PREFIX, RoutedSandbox
 from tools.policy import ToolPolicy, apply_overrides, resolve
+from tools.spec import ToolSet
 from tools.vision import vision_tool
 from tools.web import clock_tool, web_tools
 
@@ -51,6 +52,7 @@ PLANNER_TOOL_NAMES: tuple[str, ...] = (
     "read_file",
     "describe_image",
     "update_plan",
+    "browser_explore",
 )
 
 #: Read-only: no edit, delete, move, shell, memory or investigation tools.
@@ -598,9 +600,17 @@ def reconcile_prompt(
 
 
 def build_planner(
-    settings: Settings, *, plan_target: str, task_root: str | Path | None = None
+    settings: Settings,
+    *,
+    plan_target: str,
+    task_root: str | Path | None = None,
+    delegation: ToolSet | None = None,
 ) -> Agent:
-    """Read-only planning agent whose single write, ``update_plan``, is the plan file."""
+    """Read-only planning agent whose single write, ``update_plan``, is the plan file.
+
+    ``delegation`` carries caller-built delegation tools (e.g. ``browser_explore``);
+    the allow-list policy still decides what survives, so an unset browser simply is
+    never offered (reported as unbuilt)."""
     file_tools = FileTools(
         settings.llm_agent_dir,
         task_root=task_root,
@@ -623,6 +633,9 @@ def build_planner(
         # The planner's only write: it takes no path and can only reach the plan file.
         plan_tool(file_tools.sandbox, plan_target),
     )
+    if delegation is not None and delegation.names:
+        # Merged last so the offered order matches PLANNER_TOOL_NAMES (browser_explore).
+        candidates = candidates.merge(delegation)
     policy = apply_overrides(
         PLANNER_POLICY,
         only=settings.llm_agent_tool_only,

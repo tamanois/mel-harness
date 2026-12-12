@@ -26,6 +26,19 @@ def can_time_out() -> bool:
     return True
 
 
+def can_ask() -> bool:
+    """Whether this process is able to pose a timed approval question at all.
+
+    That needs an interactive stdin (a TTY) **and** a pollable one; either is
+    missing and the honest answer is "unavailable", not "wait forever".
+    """
+    try:
+        interactive = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+    return interactive and can_time_out()
+
+
 def read_line(timeout: int) -> str | None:
     """Read one line from stdin, waiting at most ``timeout`` seconds.
 

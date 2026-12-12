@@ -316,6 +316,30 @@ decoupled vision model as `browser_explore` (`LLM_AGENT_VISION_*`); point the su
 own model with `LLM_AGENT_COMPUTER_*`. A missing `cua-driver` logs one warning and no tool, not
 a failed run.
 
+## Desktop notifications
+
+The agent can pop a desktop notification (`desktop-notifier`, via D-Bus/notification center on
+Linux, `NSUserNotification` on macOS) at four moments:
+
+- **Command approval needed** — a `manual`/`review`/`permissive` exec prompt that needs you; the
+  notice carries only the risk level and purpose, never the command text.
+- **Approved without review** — rear-view for `permissive` mode when a timeout meant "yes".
+- **Run completed / failed** — one outcome notice per run: task id and elapsed time. Approval,
+  rear-view and failure notices are marked critical so they survive quiet modes.
+
+Settings:
+
+```dotenv
+NOTIFY_ENABLED=auto        # auto | on | off (auto skips headless/CI)
+NOTIFY_EVENTS=approval,approval_silent,failure,completion   # subset to deliver
+NOTIFY_MIN_SECONDS=60      # skip the completion notice for runs under this long; failures always notify
+```
+
+`auto` is the default: it notices only when a desktop environment is detected (not under `CI`, and
+on Linux one of `DBUS_SESSION_BUS_ADDRESS`/`DISPLAY`/`WAYLAND_DISPLAY` must be set), so headless
+runs stay silent. A broken desktop notifier disables the channel with one warning — never a failed
+run. On macOS an unsigned checkout may need "Allow notifications" for its Python interpreter once.
+
 ## Project layout
 
 ```text

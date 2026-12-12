@@ -23,6 +23,7 @@ import logging
 import posixpath
 import shutil
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ from agents.tasks import (  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
 from cli.console import print_compaction_event as _print_compaction_event  # noqa: E402
 from client.tool_loop import LoopProgress  # noqa: E402
+from core import notify  # noqa: E402
 from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
 from core.config import (  # noqa: E402
@@ -79,6 +81,7 @@ from tools.computer import (  # noqa: E402
     computer_tools,
 )
 from tools.execution import JobRegistry, exec_tools  # noqa: E402
+from tools.execution.authorization import prompt_approval  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
@@ -209,6 +212,28 @@ def _command_reviewer(
     return run
 
 
+def _notifying_prompter(n: notify.Notifier) -> Callable[[dict[str, Any], int], str]:
+    """The exec ``prompt=`` wrapper: a desktop pop-up around the approval ask.
+
+    The notice goes out only when a human could actually be asked (a TTY with a
+    pollable stdin); otherwise the mode's existing fail-closed/fail-open answer
+    stands in and nothing is notified. In permissive mode, a question nobody
+    answered that still ran the command gets one rear-view ``approval_silent``
+    notice — risk and purpose only, never the command text.
+    """
+
+    def prompt(request: dict[str, Any], timeout: int) -> str:
+        if not prompt_io.can_ask():
+            return prompt_approval(request, timeout)
+        n.notify(notify.approval_message(request))
+        outcome = prompt_approval(request, timeout)
+        if outcome in ("timeout", "unavailable") and request.get("on_timeout") == "approve":
+            n.notify(notify.approval_silent_message(request))
+        return outcome
+
+    return prompt
+
+
 def _vision_toolset(
     settings: Settings, sandbox: PathSandbox | RoutedSandbox
 ) -> ToolSet:
@@ -295,6 +320,7 @@ def build_toolset(
     goal: str = "",
     with_exec: bool = True,
     runtime_root: str | Path | None = None,
+    notifier: notify.Notifier | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -347,6 +373,9 @@ def build_toolset(
                 ),
                 narration=narration,
                 jobs=registry,
+                prompt=(
+                    _notifying_prompter(notifier) if notifier is not None else None
+                ),
             )
         )
     if memory_store is not None:
@@ -586,6 +615,7 @@ def build_agent(
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
     goal: str = "",
+    notifier: notify.Notifier | None = None,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
 
@@ -616,6 +646,7 @@ def build_agent(
             narration=narration,
             goal=goal,
             runtime_root=runtime_root,
+            notifier=notifier,
         )
         # Only the delegation tools (browser_explore, computer_use) reach the executor;
         # the raw MCP tools stay in their sub-agents, so their output never grows the
@@ -683,6 +714,7 @@ def build_session(
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
     goal: str = "",
+    notifier: notify.Notifier | None = None,
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -701,6 +733,7 @@ def build_session(
             task_root=task_root,
             runtime_root=runtime_root,
             goal=goal,
+            notifier=notifier,
         ),
         on_loop=_print_loop if show_loop else None,
         on_message=_message_observer(show_loop, narration),
@@ -719,9 +752,29 @@ def build_planner_session(
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
+    # Delegation tools reach the planner only when their wiring can work: browser_explore
+    # needs the MCP command, and its evidence sink lives under the task storage.
+    delegation = ToolSet()
+    if settings.browser_mcp_command.strip():
+        file_tools = FileTools(
+            settings.llm_agent_dir,
+            task_root=task_root,
+            access_mode=settings.llm_agent_access_mode,
+        )
+        evidence = EvidenceSink(
+            file_tools.task_sandbox or file_tools.sandbox,
+            settings.llm_agent_evidence_dir,
+            logical_prefix=".task/" if file_tools.task_sandbox else "",
+        )
+        delegation = _browser_explore_toolset(settings, file_tools, evidence)
+    agent = planner.build_planner(
+        settings, plan_target=plan_target, task_root=task_root, delegation=delegation
+    )
+    if any(tool["function"]["name"] == "browser_explore" for tool in agent.tools or []):
+        agent.instructions = f"{agent.instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
     return ChatSession(
         LLMClient(planner_settings(settings)),
-        planner.build_planner(settings, plan_target=plan_target, task_root=task_root),
+        agent,
         on_loop=_print_loop if show_loop else None,
         on_message=_message_observer(show_loop),
         on_compaction_event=_print_compaction_event,
@@ -1664,7 +1717,9 @@ def _goal_source(settings: Settings) -> str:
     return "resume" if _resume_requested(settings) else "unknown"
 
 
-def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
+def _run_goal(
+    settings: Settings, fields: dict[str, Any], *, notifier: notify.Notifier | None = None
+) -> int:
     """Run the configured goal, honouring the planning mode."""
     try:
         goal = _resolve_goal(settings) or ""
@@ -1685,6 +1740,10 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
         return 2
     LOGGER.info("task %s workspace=%s", layout.task_id, layout.workspace)
     fields = {**fields, "task_id": layout.task_id}
+    if notifier is not None:
+        # Name the task in every notice from this run onward.
+        notifier.thread = layout.task_id
+    started = time.monotonic()
     workspace_settings = bind_workspace(settings, layout)
     container_sandbox = PathSandbox(settings.llm_agent_dir)
     journal_directory = (
@@ -1836,6 +1895,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
                         task_root=layout.storage,
                         runtime_root=layout.runtime,
                         goal=goal,
+                        notifier=notifier,
                     ),
                     _first_turn(
                         goal,
@@ -1917,6 +1977,7 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
             task_root=layout.storage,
             runtime_root=layout.runtime,
             goal=goal,
+            notifier=notifier,
         )
         run = _turn(
             session,
@@ -1972,9 +2033,16 @@ def _run_goal(settings: Settings, fields: dict[str, Any]) -> int:
             journal.finish(status)
         run_log.finish_record(record, status=status, fields=record_fields)
         update_task_manifest(layout, latest_run=record.run_id)
+        if notifier is not None:
+            # One desktop outcome notice per run, whatever ended it.
+            notifier.notify(
+                notify.outcome_message(layout.task_id, status, time.monotonic() - started)
+            )
 
 
-def _review_only(settings: Settings, fields: dict[str, Any]) -> int:
+def _review_only(
+    settings: Settings, fields: dict[str, Any], *, notifier: notify.Notifier | None = None
+) -> int:
     """Verify an already-executed task with the task reviewer alone.
 
     No goal turn runs and no new task is created: the task is ``--task-id`` or the
@@ -1993,6 +2061,9 @@ def _review_only(settings: Settings, fields: dict[str, Any]) -> int:
         return 2
     LOGGER.info("task %s workspace=%s (review only)", layout.task_id, layout.workspace)
     fields = {**fields, "task_id": layout.task_id}
+    if notifier is not None:
+        notifier.thread = layout.task_id
+    started = time.monotonic()
     workspace_settings = bind_workspace(settings, layout)
     manifest = read_task_manifest(layout)
     goal = manifest.goal if manifest is not None else ""
@@ -2064,6 +2135,7 @@ def _review_only(settings: Settings, fields: dict[str, Any]) -> int:
                 task_root=layout.storage,
                 runtime_root=layout.runtime,
                 goal=goal,
+                notifier=notifier,
             )
 
         phases = _task_review(
@@ -2086,6 +2158,10 @@ def _review_only(settings: Settings, fields: dict[str, Any]) -> int:
     finally:
         run_log.finish_record(record, status=status)
         update_task_manifest(layout, latest_run=record.run_id)
+        if notifier is not None:
+            notifier.notify(
+                notify.outcome_message(layout.task_id, status, time.monotonic() - started)
+            )
 
 
 def _interactive(
@@ -2168,6 +2244,9 @@ def main() -> int:
     fields = _run_fields(settings)
     _warn_web_tools(settings)
     _warn_exec_mode(settings)
+    # Built once per process: an approval pop-up or one end-of-run notice at most.
+    notifier = notify.build_notifier(settings)
+    atexit.register(notifier.close)
     if settings.llm_agent_goal_file.strip():
         LOGGER.info("goal file %s", settings.llm_agent_goal_file.strip())
 
@@ -2195,6 +2274,7 @@ def main() -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         LOGGER.info("task %s workspace=%s", layout.task_id, layout.workspace)
+        notifier.thread = layout.task_id
         workspace_settings = bind_workspace(settings, layout)
         container_sandbox = PathSandbox(settings.llm_agent_dir)
         journal_directory = (
@@ -2230,6 +2310,7 @@ def main() -> int:
                     task_root=layout.storage,
                     runtime_root=layout.runtime,
                     goal=goal,
+                    notifier=notifier,
                 ),
                 fields=fields,
                 initial=goal_text,
@@ -2243,7 +2324,7 @@ def main() -> int:
             update_task_manifest(layout, latest_run=record.run_id)
 
     if settings.llm_agent_task_review_only:
-        return _review_only(settings, fields)
+        return _review_only(settings, fields, notifier=notifier)
 
     if not (
         settings.llm_agent_goal
@@ -2257,7 +2338,7 @@ def main() -> int:
         )
         return 2
 
-    return _run_goal(settings, fields)
+    return _run_goal(settings, fields, notifier=notifier)
 
 
 if __name__ == "__main__":

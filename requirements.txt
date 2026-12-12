@@ -1,6 +1,9 @@
 litellm~=1.108.17
 pydantic~=2.13
 pydantic-settings~=2.14.0
+# Desktop approval and run-status notifications through the native OS notification center.
+# Pinned to 6.2.x because desktop-notifier 6.3 requires Python 3.11+ while this venv is 3.10.
+desktop-notifier~=6.2.0
 # Image decoding/resizing for vision inputs. Pillow 13 requires Python 3.11;
 # this project's venv is Python 3.10, so the compatible 12.x line is pinned.
 pillow~=12.3
