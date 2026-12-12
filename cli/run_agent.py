@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import atexit
+import functools
 import logging
 import posixpath
 import shutil
@@ -67,6 +68,7 @@ from core.config import (  # noqa: E402
 from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from core.metrics import format_duration, format_usage  # noqa: E402
+from core.telegram import build_telegram_bot, telegram_chat_for  # noqa: E402
 from core.text import shorten  # noqa: E402
 from tools.browser import (  # noqa: E402
     BROWSER_EXPLORE_TOOL,
@@ -90,6 +92,7 @@ from tools.investigate import investigate_tool  # noqa: E402
 from tools.memory import memory_tool  # noqa: E402
 from tools.policy import ToolPolicy, apply_overrides, parse_tool_names, resolve  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
+from tools.telegram import TELEGRAM_SEND_TOOL, telegram_send_tool  # noqa: E402
 from tools.vision import vision_tool  # noqa: E402
 from tools.web import clock_tool, web_tools  # noqa: E402
 
@@ -152,6 +155,16 @@ COMPUTER_DELEGATION_INSTRUCTIONS = (
     "with facts the sub-agent cannot discover for itself; do not dump the conversation. "
     "It drives the desktop in a sub-agent and returns a report with screenshot paths and "
     "evidence ids; do not claim you saw the screen unless computer_use returned it."
+)
+
+#: Added to the executor when send_file_to_user is offered (a Telegram bot token plus a
+#: destination chat are configured). Delivery on explicit request only.
+TELEGRAM_DELIVERY_INSTRUCTIONS = (
+    "When and only when the user explicitly asks for a file, report or artifact to be sent, "
+    "call send_file_to_user with its workspace path (or .task/... path) and a short caption; "
+    "never upload logs, credentials or files that may contain secrets, and never send more "
+    "than what was asked for. The user is told the file arrived; do not paste its contents "
+    "into your reply as well."
 )
 
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
@@ -385,6 +398,20 @@ def build_toolset(
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
         parts.append(checklist_tool(file_tools.sandbox, state_target))
+    if with_exec and settings.telegram_bot_token.strip():
+        # Direct delivery to the user over Telegram: offered to the executor only
+        # (sub-agents build via build_toolset with with_exec=False), and only when a
+        # destination chat is configured; files go to the file chat with fallback.
+        bot = build_telegram_bot(settings)
+        file_chat = telegram_chat_for(settings)
+        if bot is not None and file_chat:
+            parts.append(
+                telegram_send_tool(
+                    functools.partial(bot.send_document, chat_id=file_chat),
+                    resolver=file_tools.sandbox,
+                    max_sends=settings.telegram_max_sends,
+                )
+            )
 
     toolset = ToolSet().merge(*parts)
     if protected_paths:
@@ -677,6 +704,8 @@ def build_agent(
         instructions = f"{instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
     if toolset is not None and COMPUTER_USE_TOOL["function"]["name"] in toolset.names:
         instructions = f"{instructions}\n\n{COMPUTER_DELEGATION_INSTRUCTIONS}"
+    if toolset is not None and TELEGRAM_SEND_TOOL["function"]["name"] in toolset.names:
+        instructions = f"{instructions}\n\n{TELEGRAM_DELIVERY_INSTRUCTIONS}"
     if extra_instructions:
         instructions = f"{instructions}\n\n{extra_instructions}"
 

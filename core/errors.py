@@ -65,6 +65,10 @@ class LLMImageError(LLMError):
     """An image source could not be read, downloaded, decoded or re-encoded."""
 
 
+class TelegramError(LLMError):
+    """A Telegram Bot API call failed. Messages never contain the bot token."""
+
+
 class LLMToolLoopError(LLMError):
     """The multi-turn tool loop was aborted by a hard safety guard.
 

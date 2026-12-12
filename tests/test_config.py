@@ -992,5 +992,43 @@ class NotifySettingsTests(unittest.TestCase):
             self._settings(notify_min_seconds=-1)
 
 
+class TelegramSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_telegram_defaults_are_off(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.telegram_bot_token, "")
+        self.assertEqual(settings.telegram_chat_id, "")
+        self.assertEqual(settings.telegram_file_chat_id, "")
+        self.assertEqual(settings.telegram_max_sends, 5)
+
+    def test_telegram_settings_parse_from_the_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=123456:abc\n"
+                "TELEGRAM_CHAT_ID=42\n"
+                "TELEGRAM_FILE_CHAT_ID=-7\n"
+                "TELEGRAM_MAX_SENDS=2\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.telegram_bot_token, "123456:abc")
+        self.assertEqual(settings.telegram_chat_id, "42")
+        self.assertEqual(settings.telegram_file_chat_id, "-7")
+        self.assertEqual(settings.telegram_max_sends, 2)
+
+    def test_zero_send_cap_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(telegram_max_sends=0)
+
+
 if __name__ == "__main__":
     unittest.main()

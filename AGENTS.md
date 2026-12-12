@@ -25,7 +25,9 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
    `tests/test_config.py` enforces parity and will fail otherwise.
 6. **Pin every dependency** with `~=` in `requirements.txt`. No new runtime dependency without a one-line justification comment.
 7. **Never log secrets.** `api_key` is redacted in `_redact`; payload logging stays behind `LOG_PAYLOADS`.
-   Image `data:` URLs are truncated in logged payloads — never add a path that prints base64.
+   Image `data:` URLs are truncated in logged payloads — never add a path that prints base64. The
+   Telegram bot token is likewise never logged or included in error text (requests embeds the full
+   URL, so `core/telegram.py::_call` scrubs it out of exception messages).
 8. **No dead code**: remove unused imports, prints, commented blocks.
 9. **Images leave as data URLs.** Local paths, HTTP(S) URLs and `data:` URLs are normalized in
    `client/images.py` (browser-like headers, EXIF fix, resize, re-encode) before reaching litellm.
@@ -67,6 +69,7 @@ run/resume/review commands lives in `commands.md`.
 | `core/run_log.py` | Per-run header/footer banners (run_id, initial prompt, status, elapsed) plus the per-invocation JSON record under the task runtime |
 | `core/metrics.py` | `format_duration`, `format_usage`, `token_totals` |
 | `core/notify.py` | `Notifier` + `Channel` protocol, `DesktopChannel` (bounded queue worker), event constants, approval/outcome message builders, `build_notifier(settings)` |
+| `core/telegram.py` | Synchronous Telegram Bot API client: `TelegramBot.send_message` / `.send_document`, `telegram_configured`, `build_telegram_bot`, `telegram_chat_for` (file chat falls back to the message chat); token is never logged or included in error text |
 | `core/text.py` | `stringify`, `shorten`, `canonical_json` (log previews, repeat detection) |
 | `client/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
 | `client/tool_loop.py` | Guarded tool loop: limits, guard notices, stagnation detection, per-loop progress + accounting |
@@ -93,6 +96,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
 | `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
+| `tools/telegram.py` | `send_file_to_user` delivery tool (`telegram_send_tool(send_fn, resolver=…, max_sends=…)`): sandbox-resolved file upload to the configured Telegram chat with a caption; per-run send cap; offered to the executor only when exec tools are on and Telegram is configured |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`, `FullSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
 | `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
@@ -279,7 +283,7 @@ started/done` and `_computer_event` prints one console line pair beside the agen
 **Tool shape and policy** — every tool is a `ToolSpec` (schema + handler, with the name read from
 `schema["function"]["name"]`, never repeated) and every producer returns a `ToolSet`
 (`clock_tool`, `web_tools`, `FileTools.toolset`, `checklist_tool`, `exec_tools`, `memory_tool`,
-`investigate_tool`). `Agent` keeps `tools`/`handlers` and also accepts `toolsets=`, which
+`investigate_tool`, `telegram_send_tool`). `Agent` keeps `tools`/`handlers` and also accepts `toolsets=`, which
 `__post_init__` folds in, refusing a name declared twice. Each agent declares a `ToolPolicy` next to
 its instructions (`PLANNER_POLICY`, `INVESTIGATOR_POLICY`, `BROWSER_SUBAGENT_POLICY`,
 `EXECUTOR_POLICY`); `resolve()` produces the
@@ -312,9 +316,12 @@ The library must stay silent when embedded — never call `configure_logging` fr
 `approval_silent`, `completion`, `failure`. The public `Notifier.notify()` never raises: an inert
 no-channel notifier is free to call, delivery errors disable one channel with a single warning and
 a raised channel is removed after the fan-out. `Channel` is a Protocol (`name`, `send`, `close`) so
-new transports (Telegram, email) are new classes, not edits in `Notifier`; today only
-`DesktopChannel` exists — a bounded queue drained by one daemon worker with the notifier created
-lazily on first delivery. Approval notices carry **risk and purpose only**, never command text,
+new transports (email, friends) are new classes, not edits in `Notifier`; today `DesktopChannel` and
+`TelegramChannel` exist — each a bounded queue drained by one daemon worker with its backend
+(desktop notifier / `core.telegram.TelegramBot`) created lazily on first delivery. The Telegram
+channel is gated only by `notify_enabled != "off"` plus token **and** chat id (it deliberately
+ignores headless-desktop detection, so servers still deliver); it posts one message per notice.
+Approval notices carry **risk and purpose only**, never command text,
 narration or goal; `_notifying_prompter` in `cli/run_agent.py` pops the notice around the exec
 approval ask and sends the `approval_silent` rear-view when a `permissive` timeout meant "yes". One
 end-of-run outcome notice is emitted per run from the `finally` of `_run_goal`/`_review_only`;
@@ -323,6 +330,17 @@ end-of-run outcome notice is emitted per run from the `finally` of `_run_goal`/`
 `build_notifier(settings)` reads `llm_agent_notify_enabled/events/min_seconds`; `auto` skips a
 headless desktop or `CI`, and the library stays silent when embedded — like logging, notifications
 are configured by CLI entry points only.
+
+**Telegram file delivery** (`tools/telegram.py`, wired by `cli/run_agent.py::build_toolset`) —
+`send_file_to_user(path, caption?)` is offered to the executor only when exec tools are on **and**
+`llm_agent_telegram_bot_token` and a destination chat are set; it resolves `path` through the
+executor's own sandbox (`RoutedSandbox`: workspace + `.task/`, or any host path in full mode),
+refuses oversize files (48 MiB) and refuses beyond `llm_agent_telegram_max_sends` sends per run.
+The caption rides in the same multipart `sendDocument` call, truncated to 1024 chars; uploads go to
+the file chat (`telegram_chat_for`: `file_chat_id` falling back to `chat_id`). Refusals are plain
+`ValueError`s — tool errors to the model, never raised past the loop. `build_agent` appends
+`TELEGRAM_DELIVERY_INSTRUCTIONS` ("only when explicitly asked") exactly when the tool is offered;
+sub-agents never get it (they build with `with_exec=False`).
 
 **Tool loop contract** (`complete(..., tools=..., handlers=...)`, implemented in
 `client/tool_loop.py`):

@@ -3,9 +3,9 @@
 The library surface is deliberately small: a :class:`Notification` value, the
 :class:`Channel` protocol every delivery target implements, and a :class:`Notifier`
 that fans one notification out to any number of channels with filtering, dedupe,
-an approval flood cap and an elapsed-time gate on completion notices. Only the
-desktop channel exists today; Telegram, email and friends are future channels
-that plug into the same protocol without touching the wiring in ``cli/``.
+an approval flood cap and an elapsed-time gate on completion notices. The desktop
+and Telegram channels exist today; email and friends are future channels that
+plug into the same protocol without touching the wiring in ``cli/``.
 
 Delivery never blocks the agent loop and never raises to the caller: channels
 run behind a bounded queue with a daemon worker thread and drop (with one
@@ -148,6 +148,71 @@ class DesktopChannel:
             )
         except Exception:
             LOGGER.warning("desktop notification failed; desktop channel disabled", exc_info=True)
+            return False
+        return True
+
+
+class TelegramChannel:
+    """Deliver notifications as Telegram messages via a bot.
+
+    Same discipline as :class:`DesktopChannel`: a bounded queue drained by one
+    daemon worker so a slow network never blocks the agent loop, and one delivery
+    failure disables the channel (one WARNING) instead of retry-spamming the API.
+    """
+
+    name = "telegram"
+
+    def __init__(self, bot: Any, *, chat_id: str, maxsize: int = QUEUE_MAXSIZE) -> None:
+        self._bot = bot
+        self._chat_id = chat_id
+        self._queue: queue.Queue[Notification | None] = queue.Queue(maxsize=maxsize)
+        self._worker = threading.Thread(target=self._run, name="notify-telegram", daemon=True)
+        self._closed = False
+        self._broken = False
+        self._drop_logged = False
+        self._worker.start()
+
+    # -- public API ---------------------------------------------------------
+
+    def send(self, notification: Notification) -> None:
+        if self._closed or self._broken:
+            return
+        try:
+            self._queue.put_nowait(notification)
+        except queue.Full:
+            if not self._drop_logged:
+                LOGGER.warning("telegram notification queue full; dropping '%s'", notification.title)
+                self._drop_logged = True
+            else:
+                LOGGER.debug("telegram notification queue still full; dropped a notice")
+
+    def close(self, timeout: float = 2.0) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+        self._worker.join(timeout)
+
+    # -- worker ---------------------------------------------------------------
+
+    def _run(self) -> None:
+        while True:
+            notification = self._queue.get()
+            if notification is None:
+                return
+            if not self._deliver(notification):
+                # One failure disables the channel; keep draining so close()'s
+                # sentinel is consumed and later sends short-circuit.
+                self._broken = True
+
+    def _deliver(self, notification: Notification) -> bool:
+        text = f"{notification.title}\n{notification.message}".strip()
+        try:
+            self._bot.send_message(text=text, chat_id=self._chat_id)
+        except Exception:
+            LOGGER.warning("telegram notification failed; telegram channel disabled", exc_info=True)
             return False
         return True
 
@@ -345,6 +410,12 @@ def build_notifier(settings: "Settings") -> Notifier:
             channels.append(DesktopChannel())
         except Exception:
             LOGGER.warning("desktop notifications unavailable; continuing without them", exc_info=True)
+    if mode != "off" and settings.telegram_bot_token.strip() and settings.telegram_chat_id.strip():
+        # Presence-enabled (like the tool): a configured bot always gets the channel,
+        # regardless of desktop detection. ``off`` stays the global kill switch.
+        from core.telegram import build_telegram_bot
+
+        channels.append(TelegramChannel(build_telegram_bot(settings), chat_id=settings.telegram_chat_id.strip()))  # type: ignore[arg-type]
     if not channels:
         LOGGER.info("notifications are off for this run (mode=%s)", mode)
     return Notifier(channels, events=events, min_seconds=min_seconds)

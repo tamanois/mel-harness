@@ -316,10 +316,10 @@ decoupled vision model as `browser_explore` (`LLM_AGENT_VISION_*`); point the su
 own model with `LLM_AGENT_COMPUTER_*`. A missing `cua-driver` logs one warning and no tool, not
 a failed run.
 
-## Desktop notifications
+## Notifications
 
 The agent can pop a desktop notification (`desktop-notifier`, via D-Bus/notification center on
-Linux, `NSUserNotification` on macOS) at four moments:
+Linux, `NSUserNotification` on macOS) and send the same events to a Telegram chat; at four moments:
 
 - **Command approval needed** — a `manual`/`review`/`permissive` exec prompt that needs you; the
   notice carries only the risk level and purpose, never the command text.
@@ -339,6 +339,27 @@ NOTIFY_MIN_SECONDS=60      # skip the completion notice for runs under this long
 on Linux one of `DBUS_SESSION_BUS_ADDRESS`/`DISPLAY`/`WAYLAND_DISPLAY` must be set), so headless
 runs stay silent. A broken desktop notifier disables the channel with one warning — never a failed
 run. On macOS an unsigned checkout may need "Allow notifications" for its Python interpreter once.
+
+### Telegram channel and file delivery
+
+Set a bot token plus a chat id to fan the same notification events out over Telegram. The channel
+ignores headless-desktop detection — a configured bot delivers even with `NOTIFY_ENABLED=auto` on
+a server — while `NOTIFY_ENABLED=off`, `NOTIFY_EVENTS` and the completion `NOTIFY_MIN_SECONDS`
+gate still apply:
+
+```dotenv
+TELEGRAM_BOT_TOKEN=         # from @BotFather; blank (default) disables the channel
+TELEGRAM_CHAT_ID=           # chat that receives notifications
+TELEGRAM_FILE_CHAT_ID=      # chat for sent files; falls back to TELEGRAM_CHAT_ID
+TELEGRAM_MAX_SENDS=5        # per-run cap on send_file_to_user calls
+```
+
+With a token and chat configured, the executor also gets a `send_file_to_user(path, caption)`
+tool: when — and only when — you explicitly ask for a file, it uploads that workspace (or `.task/`)
+file to Telegram in one call, subject to the shared sandbox rules (in `full` access mode any host
+path is allowed), a 48 MiB cap, and the per-run `TELEGRAM_MAX_SENDS` budget. Bot tokens are never
+logged or included in error messages; upload failures are returned to the model as tool errors,
+never raised.
 
 ## Project layout
 

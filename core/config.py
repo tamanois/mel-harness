@@ -235,6 +235,25 @@ class Settings(BaseSettings):
         "many seconds (failures always notify); 0 notifies every completion.",
     )
 
+    # --- Telegram ----------------------------------------------------------
+    telegram_bot_token: str = Field(
+        default="",
+        description="Telegram bot token; empty disables Telegram entirely. Never logged.",
+    )
+    telegram_chat_id: str = Field(
+        default="",
+        description="Telegram chat id that receives run notifications; required to enable the channel.",
+    )
+    telegram_file_chat_id: str = Field(
+        default="",
+        description="Telegram chat id that receives sent files; falls back to telegram_chat_id.",
+    )
+    telegram_max_sends: int = Field(
+        default=5,
+        ge=1,
+        description="Per-run cap on send_file_to_user calls; beyond it the tool refuses further sends.",
+    )
+
     # --- Demo (main.py) ----------------------------------------------------
     llm_show_thinking: bool = Field(
         default=False,
