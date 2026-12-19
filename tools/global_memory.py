@@ -16,6 +16,23 @@ from tools.spec import ToolSet, ToolSpec
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agents.global_memory import GlobalMemory
 
+#: Prompt fragment for the executor's global-memory tools. The two memory systems
+#: are distinct: task_working_notes is this task's scratchpad, global memory is
+#: cross-run. It travels as an Agent tool fragment keyed on ``global_memory_recall``,
+#: so disabling the tools removes the text as well.
+GLOBAL_MEMORY_INSTRUCTIONS = (
+    "You have two separate memories — never confuse them. "
+    "task_working_notes is scratchpad for THIS task only: findings, decisions and open "
+    "questions while you work; it survives context compaction but is not shared across tasks. "
+    "global_memory_remember and global_memory_recall are DURABLE and shared across every run "
+    "and task: user preferences and habits, stable environment facts (OS, tools, paths), "
+    "reusable lessons, and anything else likely to matter across many runs or a lifetime. "
+    "Use global_memory_remember only for what really matters and would still be useful in a "
+    "future run — do not save transient task details or routine progress, and do not save every "
+    "turn. Use global_memory_recall when past knowledge or user context could change how you "
+    "work. Fix an old record with action=update and remove wrong ones with action=forget."
+)
+
 GLOBAL_MEMORY_REMEMBER_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {

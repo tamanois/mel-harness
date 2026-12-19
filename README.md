@@ -61,6 +61,9 @@ The ones you will actually touch:
 | `LLM_AGENT_WORKSPACE` | mode default | `~/mel-workspace`, or `.agent-dir/shared-workspace` in limited mode |
 | `LLM_AGENT_EXEC_MODE` | `review` | `disabled`, `manual`, `review`, `permissive`, `dangerous` |
 | `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto`, `existing` |
+| `LLM_AGENT_TOOL_DISABLED` | empty | comma-separated tools disabled on every run (`job`, `browser_explore`, …); not built, not offered, no prompt text |
+| `LLM_AGENT_TOOL_DENY` | empty | comma-separated tools removed for this run only |
+| `LLM_AGENT_TOOL_ONLY` | empty | comma-separated allow-list for this run; can only narrow, never widen |
 | `MAX_AGENT_LOOP` | `500` | assistant turns before the run is stopped |
 
 `.env.example` annotates every other key.

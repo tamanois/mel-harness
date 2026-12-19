@@ -344,6 +344,36 @@ class AgentToolsetTests(unittest.TestCase):
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
 
+    def test_instructions_compose_base_fragments_then_extra(self) -> None:
+        agent = Agent(
+            instructions="base",
+            toolsets=(ToolSet.of(self._spec("ping"), self._spec("pong")),),
+            tool_fragments={"pong": "pong text", "ping": "ping text", "absent": "nope"},
+            extra_instructions="extra",
+        )
+
+        # Fragments follow the mapping's declaration order and skip absent tools.
+        self.assertEqual(
+            agent.instructions, "base\n\npong text\n\nping text\n\nextra"
+        )
+
+    def test_a_fragment_without_its_tool_is_left_out(self) -> None:
+        agent = Agent(
+            instructions="base",
+            toolsets=(ToolSet.of(self._spec("ping")),),
+            tool_fragments={"ping": "ping text", "absent": "nope"},
+        )
+
+        self.assertEqual(agent.instructions, "base\n\nping text")
+
+    def test_no_fragments_keeps_the_instructions_verbatim(self) -> None:
+        agent = Agent(
+            instructions="base",
+            toolsets=(ToolSet.of(self._spec("ping")),),
+        )
+
+        self.assertEqual(agent.instructions, "base")
+
 
 if __name__ == "__main__":
     unittest.main()

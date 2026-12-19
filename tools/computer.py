@@ -235,6 +235,18 @@ def wrap_state_screenshot(
     return ToolSet.of(*out)
 
 
+#: Prompt fragment for ``computer_use``. It travels as an Agent tool fragment, so
+#: a run that disables the tool never receives this text. Delegation keeps raw
+#: screen state out of the executor's transcript.
+COMPUTER_DELEGATION_INSTRUCTIONS = (
+    "For controlling a desktop application or the machine's UI, call computer_use with "
+    "the objective and the app to use. Keep each objective focused: one app or one check "
+    "per call, and split a large task into several computer_use calls. Pass context only "
+    "with facts the sub-agent cannot discover for itself; do not dump the conversation. "
+    "It drives the desktop in a sub-agent and returns a report with screenshot paths and "
+    "evidence ids; do not claim you saw the screen unless computer_use returned it."
+)
+
 COMPUTER_USE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {

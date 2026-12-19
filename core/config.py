@@ -329,6 +329,12 @@ class Settings(BaseSettings):
         description="Comma-separated tool names removed from every agent (executor, planner and "
         "sub-agent) for this run. Deny always wins over an allow-list; empty removes nothing.",
     )
+    llm_agent_tool_disabled: str = Field(
+        default="computer_use,create_directory,move_path,delete_path,search_names,search_content,investigate,browser_fetch",
+        description="Comma-separated tool names disabled for every agent on every run. A disabled "
+        "tool is not built, not offered and its prompt text is left out of the system prompt. "
+        "Always wins over an allow-list; empty disables nothing.",
+    )
     llm_agent_interactive: bool = Field(
         default=False,
         description="Run an interactive multi-turn session in scripts/run_agent.py.",

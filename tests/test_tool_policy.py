@@ -5,7 +5,14 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
-from tools.policy import ToolPolicy, apply_overrides, parse_tool_names, resolve
+from tools.policy import (
+    ToolGate,
+    ToolPolicy,
+    apply_overrides,
+    apply_settings,
+    parse_tool_names,
+    resolve,
+)
 from tools.spec import ToolSet, ToolSpec
 
 
@@ -53,6 +60,11 @@ class ToolPolicyTests(unittest.TestCase):
 
         self.assertEqual(policy.deny, frozenset({"a", "b"}))
 
+    def test_disable_records_a_persistent_removal(self) -> None:
+        policy = ToolPolicy().disable("a", "b")
+
+        self.assertEqual(policy.disabled, frozenset({"a", "b"}))
+
     def test_apply_overrides_layers_only_then_deny(self) -> None:
         policy = apply_overrides(
             ToolPolicy(allow=frozenset({"a", "b"})),
@@ -62,6 +74,35 @@ class ToolPolicyTests(unittest.TestCase):
 
         self.assertEqual(policy.allow, frozenset({"a", "b"}))
         self.assertEqual(policy.deny, frozenset({"b"}))
+
+    def test_apply_overrides_layers_disabled_last(self) -> None:
+        policy = apply_overrides(
+            ToolPolicy(allow=frozenset({"a", "b", "c"})),
+            only="a,b,c",
+            deny="b",
+            disabled="a",
+        )
+
+        self.assertEqual(policy.allow, frozenset({"a", "b", "c"}))
+        self.assertEqual(policy.deny, frozenset({"b"}))
+        self.assertEqual(policy.disabled, frozenset({"a"}))
+
+    def test_apply_settings_reads_every_exclusion_field(self) -> None:
+        settings = type(
+            "FakeSettings",
+            (),
+            {
+                "llm_agent_tool_only": "a,b",
+                "llm_agent_tool_deny": "b",
+                "llm_agent_tool_disabled": "a",
+            },
+        )()
+
+        policy = apply_settings(ToolPolicy(allow=frozenset({"a", "b"})), settings)
+
+        self.assertEqual(policy.allow, frozenset({"a", "b"}))
+        self.assertEqual(policy.deny, frozenset({"b"}))
+        self.assertEqual(policy.disabled, frozenset({"a"}))
 
     def test_apply_overrides_with_empty_settings_changes_nothing(self) -> None:
         policy = ToolPolicy(allow=frozenset({"a"}))
@@ -95,6 +136,30 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolved.names, ("a",))
         self.assertIn("b:denied", "\n".join(logs.output))
 
+    def test_disabled_wins_and_is_reported_distinctly(self) -> None:
+        policy = ToolPolicy(
+            allow=frozenset({"a", "b"}), disabled=frozenset({"a"})
+        )
+
+        with self.assertLogs("tools.policy", level="INFO") as logs:
+            resolved = resolve(_toolset("a", "b"), policy, label="t")
+
+        self.assertEqual(resolved.names, ("b",))
+        self.assertIn("a:disabled", "\n".join(logs.output))
+
+    def test_deny_and_disabled_never_undo_each_other(self) -> None:
+        policy = apply_overrides(
+            ToolPolicy(allow=frozenset({"a", "b", "c"})),
+            only="a,b,c",
+            deny="b",
+            disabled="b,c",
+        )
+
+        with self.assertLogs("tools.policy", level="INFO"):
+            resolved = resolve(_toolset("a", "b", "c"), policy, label="t")
+
+        self.assertEqual(resolved.names, ("a",))
+
     def test_an_allowed_tool_that_was_not_built_is_reported(self) -> None:
         policy = ToolPolicy(allow=frozenset({"a", "typo"}))
 
@@ -103,6 +168,52 @@ class ResolveTests(unittest.TestCase):
 
         self.assertEqual(resolved.names, ("a",))
         self.assertIn("unbuilt=typo", "\n".join(logs.output))
+
+
+class ToolGateTests(unittest.TestCase):
+    def _gate(self, **fields: Any) -> ToolGate:
+        return ToolGate(**fields)
+
+    def test_an_unset_gate_may_build_anything(self) -> None:
+        self.assertTrue(self._gate().may_build("a"))
+        self.assertTrue(self._gate().may_build("a", "b"))
+
+    def test_a_family_is_skipped_only_when_every_name_is_excluded(self) -> None:
+        gate = self._gate(disabled=frozenset({"a"}))
+
+        self.assertFalse(gate.may_build("a"))
+        self.assertTrue(gate.may_build("a", "b"))
+
+    def test_deny_also_blocks_building(self) -> None:
+        gate = self._gate(deny=frozenset({"a", "b"}))
+
+        self.assertFalse(gate.may_build("a", "b"))
+        self.assertTrue(gate.may_build("a", "c"))
+
+    def test_only_skips_families_outside_the_allow_list(self) -> None:
+        gate = self._gate(only=frozenset({"a"}))
+
+        self.assertTrue(gate.may_build("a", "b"))
+        self.assertFalse(gate.may_build("c"))
+        self.assertFalse(gate.may_build("b", "c"))
+
+    def test_from_settings_reads_all_three_lists(self) -> None:
+        settings = type(
+            "FakeSettings",
+            (),
+            {
+                "llm_agent_tool_only": "x",
+                "llm_agent_tool_deny": "a",
+                "llm_agent_tool_disabled": "b",
+            },
+        )()
+
+        gate = ToolGate.from_settings(settings)
+
+        self.assertEqual(gate.only, frozenset({"x"}))
+        self.assertEqual(gate.excluded, frozenset({"a", "b"}))
+        self.assertTrue(gate.may_build("x"))
+        self.assertFalse(gate.may_build("b"))
 
 
 if __name__ == "__main__":

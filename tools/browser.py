@@ -289,6 +289,20 @@ def wrap_screenshot(
     )
 
 
+#: Prompt fragment for ``browser_explore``. It travels as an Agent tool fragment,
+#: so a run that disables the tool never receives this text. Exploration is
+#: delegated so raw snapshots and screenshots never enter the executor's transcript.
+BROWSER_DELEGATION_INSTRUCTIONS = (
+    "For browsing, interacting with, or verifying a website or UI, call browser_explore "
+    "with the objective and the starting URL. Keep each objective small to medium and focused: one "
+    "page or one check per call, and split a large or multi-page task into several "
+    "browser_explore calls instead of one broad request. Pass context only with facts the "
+    "sub-agent cannot discover for itself (prior findings, expected values, what the app "
+    "is); do not dump the conversation. It drives a real browser in a sub-agent and returns "
+    "a report with screenshot paths and evidence ids; do not claim visual verification from "
+    "a fetch or an accessibility snapshot alone."
+)
+
 BROWSER_EXPLORE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {

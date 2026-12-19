@@ -224,7 +224,7 @@ tools withheld and `response_format={"type": "json_object"}`
 that turn, and a failed or unparseable review returns `None` and fails closed. Its toolset is
 re-rooted on the
 shared workspace, so a review can read what a command runs but never this task's `.task/` storage,
-and `llm_agent_tool_only`/`llm_agent_tool_deny` narrow it like any other agent. The command reviewer and
+and `llm_agent_tool_only`/`llm_agent_tool_deny`/`llm_agent_tool_disabled` narrow it like any other agent. The command reviewer and
 planner have their own model/api_base/api_key/context overrides
 (`llm_agent_command_reviewer_*`, `llm_agent_planner_context_tokens`, `llm_agent_*_thinking`) layered by
 `command_reviewer_settings()` / `planner_settings()`; empty values, a zero context size and an unset
@@ -291,12 +291,26 @@ started/done` and `_computer_event` prints one console line pair beside the agen
 `investigate_tool`, `telegram_send_tool`). `Agent` keeps `tools`/`handlers` and also accepts `toolsets=`, which
 `__post_init__` folds in, refusing a name declared twice. Each agent declares a `ToolPolicy` next to
 its instructions (`PLANNER_POLICY`, `INVESTIGATOR_POLICY`, `BROWSER_SUBAGENT_POLICY`,
-`EXECUTOR_POLICY`); `resolve()` produces the
-offered set and logs `tools resolved label=… kept=… dropped=name:reason,… unbuilt=…` at INFO.
-`llm_agent_tool_only` narrows (it intersects, so it can never widen), `llm_agent_tool_deny`
-subtracts and always wins, and both reach the executor, planner and sub-agent. An empty resolved set
+`EXECUTOR_POLICY`); every builder layers the settings through `apply_settings(policy, settings)`
+(reading `llm_agent_tool_only`, `llm_agent_tool_deny` and `llm_agent_tool_disabled`), and
+`resolve()` produces the offered set and logs `tools resolved label=… kept=… dropped=name:reason,… unbuilt=…`
+at INFO. `llm_agent_tool_only` narrows (it intersects, so it can never widen), `llm_agent_tool_deny`
+subtracts for this run, `llm_agent_tool_disabled` removes a tool on every run, and both removal
+lists always win over an allow-list; all reach the executor, planner and sub-agent. `ToolGate`
+(`may_build`) lets the wiring skip building a family whose tools are all excluded (no MCP spawn,
+no Chroma open, no vision client), while `resolve()` stays the authority. An empty resolved set
 leaves a plain chat agent (`tools` and `handlers` stay `None`). Allowed names that were never built
 (unset endpoint, disabled exec) are reported as `unbuilt`, not warned about.
+
+**Tool prompt fragments** — tool-specific prompt text never lives in a static instruction string.
+Each agent passes `tool_fragments={tool_name: text}`, and `Agent.__post_init__` appends a fragment
+only when its tool survives policy (in the mapping's declaration order, before `extra_instructions`
+such as the plan addendum). The four delegation/delivery blocks live next to their tools
+(`tools/browser.py`, `tools/computer.py`, `tools/telegram.py`, `tools/global_memory.py`); the long
+optional prompts and per-tool sentences are split out of `DEFAULT_INSTRUCTIONS`,
+`PLANNER_INSTRUCTIONS`, `TASK_REVIEWER_INSTRUCTIONS` and the sub-agent instructions. Adding a tool
+with prompt text means adding a fragment next to its agent's base instructions, so disabling or
+denying the tool removes both schema and prompt. Each fragment names only its own tool.
 
 **Logging contract** — levels are deliberate: `ERROR` only when the caller receives an exception;
 `WARNING` for recovered or deliberately aborted paths (tool errors fed back to the model, soft
@@ -682,6 +696,10 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - `--llm-agent-tool-only` intersects the agent's own allow-list, so it can never grant a tool the
   agent was not allowed; `--llm-agent-tool-deny` wins over both. Denying every tool leaves a plain
   chat agent, not a broken one.
+- `LLM_AGENT_TOOL_DISABLED` is the all-runs switch, `LLM_AGENT_TOOL_DENY` the per-run one; both
+  subtract and disabled wins. A disabled/denied tool's prompt text is dropped automatically because
+  `Agent` appends a `tool_fragments` entry only when its tool is in the resolved set — never
+  append tool text to a static instruction string, or the prompt will outlive the disabled tool.
 - Resume never creates a second plan: `--resume`/`--task-id` reuse the existing plan and reseed the
   same state (ticks kept), and `--replan` rewrites that same plan file from the existing base. On
   resume without a goal, `CONTINUE_PROMPT` is the first user turn, prefixed with the resume

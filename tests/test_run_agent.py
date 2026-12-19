@@ -238,6 +238,25 @@ class BuildAgentTests(unittest.TestCase):
         names = [tool["function"]["name"] for tool in agent.tools or []]
         self.assertNotIn("browser_explore", names)
 
+    def test_browser_is_not_spawned_when_the_tool_is_disabled(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                    llm_agent_tool_disabled="browser_explore",
+                )
+            )
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
+        self.assertNotIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["browser_explore"], agent.instructions
+        )
+
     def test_browser_is_not_spawned_when_only_omits_it(self) -> None:
         with mock.patch.object(
             run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
@@ -306,6 +325,42 @@ class BuildAgentTests(unittest.TestCase):
             )
 
         spawn.assert_not_called()
+
+    def test_computer_is_not_spawned_when_the_tool_is_disabled(self) -> None:
+        with mock.patch.object(
+            run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
+        ) as spawn:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    computer_mcp_command="cua-driver mcp",
+                    llm_agent_tool_disabled="computer_use",
+                )
+            )
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("computer_use", names)
+        self.assertNotIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["computer_use"], agent.instructions
+        )
+
+    def test_a_disabled_tool_removes_its_prompt_but_keeps_its_sibling(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_disabled="job",
+            ),
+            runtime_root=Path(self._tmp.name),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("job", names)
+        self.assertIn("exec_command", names)
+        self.assertNotIn(run_agent.EXECUTOR_TOOL_INSTRUCTIONS["job"], agent.instructions)
+        self.assertIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["exec_command"], agent.instructions
+        )
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
@@ -475,21 +530,25 @@ class BuildAgentTests(unittest.TestCase):
         )
 
     def test_instructions_default_and_override(self) -> None:
-        self.assertEqual(
-            build_agent(
-                _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited")
-            ).instructions,
-            DEFAULT_INSTRUCTIONS,
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited")
         )
-        self.assertEqual(
-            build_agent(
-                _settings(
-                    llm_agent_dir=self.agent_dir,
-                    llm_agent_access_mode="limited",
-                    llm_agent_instructions="Be terse",
-                ),
-            ).instructions,
-            "Be terse",
+        self.assertTrue(agent.instructions.startswith(DEFAULT_INSTRUCTIONS))
+        self.assertIn(run_agent.EXECUTOR_TOOL_INSTRUCTIONS["read_file"], agent.instructions)
+        self.assertNotIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["browser_explore"], agent.instructions
+        )
+        override = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_access_mode="limited",
+                llm_agent_instructions="Be terse",
+            ),
+        )
+        self.assertTrue(override.instructions.startswith("Be terse"))
+        self.assertNotIn(DEFAULT_INSTRUCTIONS, override.instructions)
+        self.assertIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["read_file"], override.instructions
         )
 
     def test_configured_root_is_used_by_file_handlers(self) -> None:
@@ -585,11 +644,43 @@ class BuildAgentTests(unittest.TestCase):
             "global_memory_remember,global_memory_recall"
         )
         agent = build_agent(
-            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_deny=blocked)
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_access_mode="limited",
+                llm_agent_tool_deny=blocked,
+            )
         )
 
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
+        # No tool is offered, so no tool fragment reaches the system prompt either.
+        self.assertEqual(agent.instructions, DEFAULT_INSTRUCTIONS)
+
+    def test_disabled_global_memory_removes_tools_and_prompt(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_disabled="global_memory_recall,global_memory_remember",
+            ),
+            global_memory=mock.Mock(),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("global_memory_remember", names)
+        self.assertNotIn("global_memory_recall", names)
+        self.assertNotIn(run_agent.GLOBAL_MEMORY_INSTRUCTIONS, agent.instructions)
+
+    def test_disabled_global_memory_is_not_opened(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_tool_disabled="global_memory_recall,global_memory_remember",
+        )
+
+        with mock.patch.object(run_agent.GlobalMemory, "from_settings") as open_store:
+            store = run_agent._global_memory(settings)
+
+        self.assertIsNone(store)
+        open_store.assert_not_called()
 
     def test_cli_flags_parse_through_settings(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -949,6 +1040,32 @@ class BuildSessionTests(unittest.TestCase):
             "plans/p.md",
         )
         self.assertEqual(session.client.model_name, "openai/executor")
+
+    def test_planner_session_gets_the_browser_prompt_only_while_offered(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        )
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
+            session = run_agent.build_planner_session(settings, "plans/p.md")
+        self.assertIn(run_agent.BROWSER_DELEGATION_INSTRUCTIONS, session.agent.instructions)
+
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
+            disabled = run_agent.build_planner_session(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command=settings.browser_mcp_command,
+                    llm_agent_tool_disabled="browser_explore",
+                ),
+                "plans/p.md",
+            )
+        self.assertNotIn(
+            run_agent.BROWSER_DELEGATION_INSTRUCTIONS, disabled.agent.instructions
+        )
 
     def test_plan_banner_fields_report_the_planner_model_and_budgets(self) -> None:
         fields = run_agent._plan_fields(

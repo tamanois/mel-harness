@@ -785,6 +785,13 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_global_memory_content_max_chars, 2_000)
         self.assertEqual(settings.llm_agent_global_memory_dedupe_threshold, 0.90)
 
+    def test_tool_disabled_defaults_to_empty(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_tool_only, "")
+        self.assertEqual(settings.llm_agent_tool_deny, "")
+        self.assertEqual(settings.llm_agent_tool_disabled, "")
+
     def test_compact_ratio_must_be_a_fraction(self) -> None:
         with self.assertRaises(ValidationError):
             self._settings(llm_context_compact_ratio=1.5)

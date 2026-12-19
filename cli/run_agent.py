@@ -72,12 +72,14 @@ from core.metrics import format_duration, format_usage  # noqa: E402
 from core.telegram import build_telegram_bot, telegram_chat_for  # noqa: E402
 from core.text import shorten  # noqa: E402
 from tools.browser import (  # noqa: E402
+    BROWSER_DELEGATION_INSTRUCTIONS,
     BROWSER_EXPLORE_TOOL,
     BrowserStats,
     browser_explore_tool,
     browser_tools,
 )
 from tools.computer import (  # noqa: E402
+    COMPUTER_DELEGATION_INSTRUCTIONS,
     COMPUTER_USE_TOOL,
     ComputerStats,
     computer_use_tool,
@@ -90,43 +92,96 @@ from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.files.router import RoutedSandbox  # noqa: E402
 from tools.global_memory import (  # noqa: E402
-    GLOBAL_MEMORY_RECALL_TOOL,
+    GLOBAL_MEMORY_INSTRUCTIONS,
     global_memory_recall_tool,
     global_memory_remember_tool,
 )
 from tools.investigate import investigate_tool  # noqa: E402
 from tools.memory import task_working_notes_tool  # noqa: E402
-from tools.policy import ToolPolicy, apply_overrides, parse_tool_names, resolve  # noqa: E402
+from tools.policy import ToolGate, ToolPolicy, apply_settings, resolve  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
-from tools.telegram import TELEGRAM_SEND_TOOL, telegram_send_tool  # noqa: E402
+from tools.telegram import (  # noqa: E402
+    TELEGRAM_DELIVERY_INSTRUCTIONS,
+    telegram_send_tool,
+)
 from tools.vision import vision_tool  # noqa: E402
 from tools.web import clock_tool, web_tools  # noqa: E402
 
+#: Tool-neutral executor prompt. Everything specific to one tool lives in
+#: :data:`EXECUTOR_TOOL_INSTRUCTIONS` and is appended by :class:`Agent` only while
+#: that tool is offered, so disabling/denying a tool removes its prompt text too.
 DEFAULT_INSTRUCTIONS = (
     "You are an autonomous agent. Use the available tools to accomplish the task, "
     "adapt when a tool fails, and stop only when the task is done. "
-    "When asked for actual information or that you may not know, look on the web with the web_search and web_fetch tools when they are available. "
-    "When getting result from web search, never answer directly from the search results, fetch the content of the at least top two results before summarizing. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
-    "When an image must be inspected, call describe_image with its workspace or .task/ path, or an http(s) URL, and the purpose; it uses a dedicated vision model and returns a description. "
     "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
     "Organize your work: create a dedicated folder for this task and keep its files inside it, unless the workspace already contains a folder or files clearly belonging to this task — then reuse them; a resumed task continues in the folder the earlier run used. "
-    "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are unsure, call list_files('.task/evidence') first and copy the returned name. "
-    "Use search_names/search_content to locate files or information before opening files; search_names accepts match='glob' (e.g. '*.md') and search_content accepts include='*.md' to narrow the scan. "
-    "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
-    "write_file never replaces an existing file: read it and use edit_file for a targeted change, or pass overwrite=true when replacing the whole file is intended. "
-    "Never delete a file you did not create unless you have read it and are sure it is obsolete. "
-    "When a shell command is genuinely needed, choose the right tool. exec_command is for quick "
-    "commands that finish in seconds (checks, listings, short scripts); it waits and returns the "
-    "result. The job tool is for anything long or server-like: start it, read new output with "
-    "wait_seconds, and stop it before your final answer. Never run a long or server command through "
-    "exec_command; it blocks and loses output. Always state a short purpose for every command. "
-    "A rejected command is a decision, not an error: respect it and do not retry it or try to "
-    "accomplish the same effect another way. "
-    "Record findings, decisions and open questions for this task with the task_working_notes tool "
-    "as you learn them, and read them back when you need context you may have lost. "
     "Finish with a concise report of the result."
 )
+
+#: Executor prompt fragments keyed by tool name. :class:`Agent` appends a fragment
+#: only while its tool survives policy, in this declaration order. Each fragment
+#: names only its own tool, so a disabled tool never leaves a dangling mention.
+EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
+    "web_search": (
+        "When asked for actual information or that you may not know, look on the web with "
+        "web_search when it is available."
+    ),
+    "web_fetch": (
+        "Never answer directly from search results: after a search, fetch the content of at "
+        "least the top two results with web_fetch before summarizing."
+    ),
+    "list_files": (
+        "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are "
+        "unsure, call list_files('.task/evidence') first and copy the returned name."
+    ),
+    "search_names": (
+        "Use search_names to locate files by name before opening files; it accepts "
+        "match='glob' (e.g. '*.md')."
+    ),
+    "search_content": (
+        "Use search_content to locate information inside files before opening them; it "
+        "accepts include='*.md' to narrow the scan."
+    ),
+    "read_file": "Use read_file to read a file before changing it.",
+    "edit_file": (
+        "Prefer edit_file for targeted line changes instead of rewriting the whole file."
+    ),
+    "write_file": (
+        "write_file never replaces an existing file: read it and change it in place, or pass "
+        "overwrite=true when replacing the whole file is intended."
+    ),
+    "delete_path": (
+        "Never delete a file you did not create unless you have read it and are sure it is "
+        "obsolete."
+    ),
+    "describe_image": (
+        "When an image must be inspected, call describe_image with its workspace or .task/ "
+        "path, or an http(s) URL, and the purpose; it uses a dedicated vision model and "
+        "returns a description."
+    ),
+    "exec_command": (
+        "When a shell command is genuinely needed, use exec_command for quick commands that "
+        "finish in seconds (checks, listings, short scripts); it waits and returns the result. "
+        "Never run a long or server-like command through it; that blocks and loses output. "
+        "Always state a short purpose for every command. A rejected command is a decision, "
+        "not an error: respect it and do not retry it or try to accomplish the same effect "
+        "another way."
+    ),
+    "job": (
+        "Use the job tool for anything long or server-like: start it, read new output with "
+        "wait_seconds, and stop it before your final answer."
+    ),
+    "task_working_notes": (
+        "Record findings, decisions and open questions for this task with the "
+        "task_working_notes tool as you learn them, and read them back when you need context "
+        "you may have lost."
+    ),
+    "browser_explore": BROWSER_DELEGATION_INSTRUCTIONS,
+    "computer_use": COMPUTER_DELEGATION_INSTRUCTIONS,
+    "send_file_to_user": TELEGRAM_DELIVERY_INSTRUCTIONS,
+    "global_memory_recall": GLOBAL_MEMORY_INSTRUCTIONS,
+}
 
 #: The executor may use every tool this run built.
 EXECUTOR_POLICY = ToolPolicy()
@@ -137,55 +192,6 @@ FULL_MODE_PATHS = (
     "File tools accept both workspace-relative and absolute paths anywhere on the system; "
     "use an absolute path only when the task needs that specific location, and be careful "
     "with destructive operations outside the workspace. "
-)
-
-#: Added to the executor when the browser_explore tool is offered. Exploration is
-#: delegated so raw snapshots and screenshots never enter the executor's transcript.
-BROWSER_DELEGATION_INSTRUCTIONS = (
-    "For browsing, interacting with, or verifying a website or UI, call browser_explore "
-    "with the objective and the starting URL. Keep each objective small to medium and focused: one "
-    "page or one check per call, and split a large or multi-page task into several "
-    "browser_explore calls instead of one broad request. Pass context only with facts the "
-    "sub-agent cannot discover for itself (prior findings, expected values, what the app "
-    "is); do not dump the conversation. It drives a real browser in a sub-agent and returns "
-    "a report with screenshot paths and evidence ids; do not claim visual verification from "
-    "a fetch or an accessibility snapshot alone."
-)
-
-#: Added to the executor when the computer_use tool is offered. Delegation keeps raw
-#: screen state out of the executor's transcript.
-COMPUTER_DELEGATION_INSTRUCTIONS = (
-    "For controlling a desktop application or the machine's UI, call computer_use with "
-    "the objective and the app to use. Keep each objective focused: one app or one check "
-    "per call, and split a large task into several computer_use calls. Pass context only "
-    "with facts the sub-agent cannot discover for itself; do not dump the conversation. "
-    "It drives the desktop in a sub-agent and returns a report with screenshot paths and "
-    "evidence ids; do not claim you saw the screen unless computer_use returned it."
-)
-
-#: Added to the executor when send_file_to_user is offered (a Telegram bot token plus a
-#: destination chat are configured). Delivery on explicit request only.
-TELEGRAM_DELIVERY_INSTRUCTIONS = (
-    "When and only when the user explicitly asks for a file, report or artifact to be sent, "
-    "call send_file_to_user with its workspace path (or .task/... path) and a short caption; "
-    "never upload logs, credentials or files that may contain secrets, and never send more "
-    "than what was asked for. The user is told the file arrived; do not paste its contents "
-    "into your reply as well."
-)
-
-#: Added to the executor when the global-memory tools are offered. The two memory systems
-#: are distinct: task_working_notes is this task's scratchpad, global memory is cross-run.
-GLOBAL_MEMORY_INSTRUCTIONS = (
-    "You have two separate memories — never confuse them. "
-    "task_working_notes is scratchpad for THIS task only: findings, decisions and open "
-    "questions while you work; it survives context compaction but is not shared across tasks. "
-    "global_memory_remember and global_memory_recall are DURABLE and shared across every run "
-    "and task: user preferences and habits, stable environment facts (OS, tools, paths), "
-    "reusable lessons, and anything else likely to matter across many runs or a lifetime. "
-    "Use global_memory_remember only for what really matters and would still be useful in a "
-    "future run — do not save transient task details or routine progress, and do not save every "
-    "turn. Use global_memory_recall when past knowledge or user context could change how you "
-    "work. Fix an old record with action=update and remove wrong ones with action=forget."
 )
 
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
@@ -364,24 +370,27 @@ def build_toolset(
     ``state_target`` is this run's plan state file: when it is set, the checklist
     tools are offered already bound to it, so they take no path to get wrong.
     """
-    parts = [
-        clock_tool(),
+    gate = ToolGate.from_settings(settings)
+    parts = [clock_tool()]
+    if gate.may_build("web_search", "web_fetch", "browser_fetch"):
         # Persist every fetched payload and return a bounded preview plus its path,
         # so a page survives context elision and can be re-read with read_file.
-        web_tools(
-            settings.web_search_url,
-            settings.web_fetch_url,
-            timeout=settings.web_timeout,
-            browser_timeout=settings.web_browser_timeout,
-            sink=evidence.persist,
-        ),
-        file_tools.toolset(),
-        _vision_toolset(settings, file_tools.sandbox),
-    ]
+        parts.append(
+            web_tools(
+                settings.web_search_url,
+                settings.web_fetch_url,
+                timeout=settings.web_timeout,
+                browser_timeout=settings.web_browser_timeout,
+                sink=evidence.persist,
+            )
+        )
+    parts.append(file_tools.toolset())
+    if gate.may_build("describe_image"):
+        parts.append(_vision_toolset(settings, file_tools.sandbox))
     exec_mode = resolve_exec_mode(settings)
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
-    if with_exec and exec_mode != "disabled":
+    if with_exec and exec_mode != "disabled" and gate.may_build("exec_command", "job"):
         registry = (
             JobRegistry(
                 runtime_root,
@@ -414,13 +423,15 @@ def build_toolset(
             )
         )
     if memory_store is not None:
-        runner = _investigator(settings, file_tools, evidence)
-        parts.append(
-            task_working_notes_tool(memory_store).merge(
-                investigate_tool(runner, memory_store)
-            )
-        )
-    if global_memory is not None and with_exec:
+        parts.append(task_working_notes_tool(memory_store))
+        if gate.may_build("investigate"):
+            runner = _investigator(settings, file_tools, evidence)
+            parts.append(investigate_tool(runner, memory_store))
+    if (
+        global_memory is not None
+        and with_exec
+        and gate.may_build("global_memory_remember", "global_memory_recall")
+    ):
         # Durable cross-run memory: the executor gets read and write; the planner and
         # task reviewer get their own read-only recall toolsets.
         parts.append(
@@ -428,11 +439,15 @@ def build_toolset(
                 global_memory_recall_tool(global_memory)
             )
         )
-    if state_target:
+    if state_target and gate.may_build("tick_checklist_item", "checklist_status"):
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
         parts.append(checklist_tool(file_tools.sandbox, state_target))
-    if with_exec and settings.telegram_bot_token.strip():
+    if (
+        with_exec
+        and settings.telegram_bot_token.strip()
+        and gate.may_build("send_file_to_user")
+    ):
         # Direct delivery to the user over Telegram: offered to the executor only
         # (sub-agents build via build_toolset with with_exec=False), and only when a
         # destination chat is configured; files go to the file chat with fallback.
@@ -558,8 +573,7 @@ def _browser_explore_toolset(
     name = BROWSER_EXPLORE_TOOL["function"]["name"]
     if not settings.browser_mcp_command.strip():
         return ToolSet()
-    only = parse_tool_names(settings.llm_agent_tool_only)
-    if name in parse_tool_names(settings.llm_agent_tool_deny) or (only and name not in only):
+    if not ToolGate.from_settings(settings).may_build(name):
         return ToolSet()
     stats = BrowserStats()
 
@@ -642,8 +656,7 @@ def _computer_explore_toolset(
     name = COMPUTER_USE_TOOL["function"]["name"]
     if not settings.computer_mcp_command.strip():
         return ToolSet()
-    only = parse_tool_names(settings.llm_agent_tool_only)
-    if name in parse_tool_names(settings.llm_agent_tool_deny) or (only and name not in only):
+    if not ToolGate.from_settings(settings).may_build(name):
         return ToolSet()
     stats = ComputerStats()
 
@@ -719,11 +732,7 @@ def build_agent(
         ).merge(
             _computer_explore_toolset(settings, file_tools, evidence)
         )
-        policy = apply_overrides(
-            EXECUTOR_POLICY,
-            only=settings.llm_agent_tool_only,
-            deny=settings.llm_agent_tool_deny,
-        )
+        policy = apply_settings(EXECUTOR_POLICY, settings)
         toolset = resolve(candidates, policy, label="executor")
 
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
@@ -736,16 +745,6 @@ def build_agent(
             "absolute paths or paths outside it. ",
             FULL_MODE_PATHS,
         )
-    if toolset is not None and BROWSER_EXPLORE_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
-    if toolset is not None and COMPUTER_USE_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{COMPUTER_DELEGATION_INSTRUCTIONS}"
-    if toolset is not None and TELEGRAM_SEND_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{TELEGRAM_DELIVERY_INSTRUCTIONS}"
-    if toolset is not None and GLOBAL_MEMORY_RECALL_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{GLOBAL_MEMORY_INSTRUCTIONS}"
-    if extra_instructions:
-        instructions = f"{instructions}\n\n{extra_instructions}"
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.max_agent_loop,
@@ -764,6 +763,8 @@ def build_agent(
         toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
         context_notes=context_notes,
+        tool_fragments=EXECUTOR_TOOL_INSTRUCTIONS,
+        extra_instructions=extra_instructions,
     )
 
 
@@ -840,6 +841,7 @@ def build_planner_session(
     extra_toolsets = (
         (global_memory_recall_tool(global_memory),)
         if global_memory is not None
+        and ToolGate.from_settings(settings).may_build("global_memory_recall")
         else ()
     )
     agent = planner.build_planner(
@@ -849,8 +851,6 @@ def build_planner_session(
         delegation=delegation,
         extra_toolsets=extra_toolsets,
     )
-    if any(tool["function"]["name"] == "browser_explore" for tool in agent.tools or []):
-        agent.instructions = f"{agent.instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
     return ChatSession(
         LLMClient(planner_settings(settings)),
         agent,
@@ -1151,6 +1151,10 @@ def _plan_sandbox(
 def _global_memory(settings: Settings) -> GlobalMemory | None:
     """Open the durable global memory, degrading to None when it cannot be built."""
     if not settings.llm_agent_tools:
+        return None
+    if not ToolGate.from_settings(settings).may_build(
+        "global_memory_remember", "global_memory_recall"
+    ):
         return None
     try:
         return GlobalMemory.from_settings(settings)
@@ -1594,8 +1598,11 @@ def _task_review(
     evidence_target = (
         f"{'.task/' if file_tools.task_sandbox else ''}{evidence_dir}" if evidence_dir else ""
     )
-    extras: list[ToolSet] = [_vision_toolset(settings, file_tools.sandbox)]
-    if memory_store is not None:
+    gate = ToolGate.from_settings(settings)
+    extras: list[ToolSet] = []
+    if gate.may_build("describe_image"):
+        extras.append(_vision_toolset(settings, file_tools.sandbox))
+    if memory_store is not None and gate.may_build("investigate"):
         evidence = EvidenceSink(
             file_tools.task_sandbox or file_tools.sandbox,
             settings.llm_agent_evidence_dir,
@@ -1603,7 +1610,7 @@ def _task_review(
         )
         runner = _investigator(settings, file_tools, evidence)
         extras.append(investigate_tool(runner, memory_store))
-    if global_memory is not None:
+    if global_memory is not None and gate.may_build("global_memory_recall"):
         extras.append(global_memory_recall_tool(global_memory))
     try:
         agent = task_reviewer_agent.build_task_reviewer(

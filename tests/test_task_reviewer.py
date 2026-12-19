@@ -13,6 +13,7 @@ from agents.task_reviewer import (
     TASK_REVIEWER_FINAL_TURN_MESSAGE,
     TASK_REVIEWER_INSTRUCTIONS,
     TASK_REVIEWER_POLICY,
+    TASK_REVIEWER_TOOL_INSTRUCTIONS,
     TASK_REVIEWER_TOOL_NAMES,
     build_task_reviewer,
     feedback_prompt,
@@ -218,13 +219,25 @@ class TaskReviewerBuildTests(_SettingsCase):
         self.assertEqual(names, ["read_file"])
 
     def test_the_instructions_verify_ticks_and_allow_investigation(self) -> None:
-        text = TASK_REVIEWER_INSTRUCTIONS
+        text = TASK_REVIEWER_INSTRUCTIONS + "\n" + "\n".join(
+            TASK_REVIEWER_TOOL_INSTRUCTIONS.values()
+        )
 
         self.assertIn("ticked or unticked", text)
         self.assertIn("checked=false", text)
         self.assertIn("investigate", text)
         self.assertIn("evidence directory", text)
         self.assertIn("JSON", text)  # explicitly told not to use it
+
+    def test_a_disabled_tool_loses_its_prompt_fragment(self) -> None:
+        agent = self._build(llm_agent_tool_disabled="investigate,checklist_status")
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertNotIn("investigate", names)
+        self.assertNotIn("checklist_status", names)
+        self.assertNotIn("Call investigate", agent.instructions)
+        self.assertNotIn("checklist_status", agent.instructions)
+        self.assertIn("checked=false", agent.instructions)
 
     def test_the_evidence_directory_reaches_the_context_notes(self) -> None:
         agent = build_task_reviewer(

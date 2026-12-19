@@ -466,6 +466,30 @@ class PlannerAgentTests(unittest.TestCase):
 
         self.assertNotIn("browser_explore", names)
 
+    def test_disabled_removes_the_tool_and_its_prompt(self) -> None:
+        agent = planner.build_planner(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_disabled="global_memory_recall,describe_image",
+            ),
+            plan_target="plans/p.md",
+            delegation=_delegation_set("browser_explore"),
+            extra_toolsets=(_delegation_set("global_memory_recall"),),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("global_memory_recall", names)
+        self.assertNotIn("describe_image", names)
+        self.assertNotIn(
+            planner.PLANNER_TOOL_INSTRUCTIONS["global_memory_recall"], agent.instructions
+        )
+        self.assertNotIn(
+            planner.PLANNER_TOOL_INSTRUCTIONS["describe_image"], agent.instructions
+        )
+        self.assertIn(
+            planner.PLANNER_TOOL_INSTRUCTIONS["browser_explore"], agent.instructions
+        )
+
     def test_vision_tool_is_offered_with_a_handler(self) -> None:
         agent = planner.build_planner(
             _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"

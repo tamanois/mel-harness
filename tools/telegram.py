@@ -22,6 +22,17 @@ LOGGER = logging.getLogger(__name__)
 MAX_SEND_BYTES = 48 * 1024 * 1024
 CAPTION_MAX_CHARS = 1024
 
+#: Prompt fragment for ``send_file_to_user``. It travels as an Agent tool fragment,
+#: so a run that disables the tool never receives this text. Delivery on explicit
+#: request only.
+TELEGRAM_DELIVERY_INSTRUCTIONS = (
+    "When and only when the user explicitly asks for a file, report or artifact to be sent, "
+    "call send_file_to_user with its workspace path (or .task/... path) and a short caption; "
+    "never upload logs, credentials or files that may contain secrets, and never send more "
+    "than what was asked for. The user is told the file arrived; do not paste its contents "
+    "into your reply as well."
+)
+
 TELEGRAM_SEND_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {

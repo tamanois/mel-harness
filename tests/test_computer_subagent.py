@@ -109,6 +109,24 @@ class BuildComputerSubagentTests(unittest.TestCase):
         self.assertIn("get_window_state", names)
         self.assertIn("describe_image", names)
         self.assertEqual(
+            agent.instructions,
+            computer_subagent.COMPUTER_SUBAGENT_INSTRUCTIONS_MANUAL
+            + "\n\n"
+            + computer_subagent.COMPUTER_SUBAGENT_TOOL_INSTRUCTIONS_MANUAL["describe_image"],
+        )
+
+    def test_disabling_describe_image_removes_its_manual_prompt(self) -> None:
+        agent = computer_subagent.build_computer_subagent(
+            _settings(
+                llm_agent_computer_auto_describe=False,
+                llm_agent_tool_disabled="describe_image",
+            ),
+            candidates=self._candidates(),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("describe_image", names)
+        self.assertEqual(
             agent.instructions, computer_subagent.COMPUTER_SUBAGENT_INSTRUCTIONS_MANUAL
         )
 

@@ -26,8 +26,9 @@ from tools.files import FileTools, operations
 from tools.files.checklist import checklist_items, checklist_progress, checklist_text
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox
 from tools.files.plan import plan_tool
+from tools.browser import BROWSER_DELEGATION_INSTRUCTIONS
 from tools.files.router import TASK_PREFIX, RoutedSandbox
-from tools.policy import ToolPolicy, apply_overrides, resolve
+from tools.policy import ToolGate, ToolPolicy, apply_settings, resolve
 from tools.spec import ToolSet
 from tools.vision import vision_tool
 from tools.web import clock_tool, web_tools
@@ -69,10 +70,7 @@ Understand the task before writing anything:
 - Weigh the implications and consequences of each step: what it creates, changes or breaks.
 - Prefer the simplest approach that is still correct: clarity first, then efficiency, then brevity.
 - Accuracy beats completeness. Never invent file names, APIs or facts: inspect the workspace with the
-  read-only tools, and use the web tools for facts you cannot verify locally. Use describe_image to
-  inspect an image (workspace path, .task/ path or http(s) URL) when the plan depends on its contents.
-- Use global_memory_recall when durable knowledge from earlier runs (user preferences, environment
-  facts, lessons) could change the approach; it is read-only and returns only relevant excerpts.
+  read-only tools, and use the web tools for facts you cannot verify locally.
 
 Then write a detailed, executable plan in Markdown with exactly these sections:
 ## Goal
@@ -101,6 +99,21 @@ Rules:
 - Name the output folder the steps will write into, reusing a matching existing workspace
   folder when one fits (If the content is not for a completely different subject), so the executor keeps this task's files together.
 """
+
+#: Prompt text the planner receives only while the matching tool is offered, keyed
+#: by tool name. Order here is the append order after :data:`PLANNER_INSTRUCTIONS`.
+PLANNER_TOOL_INSTRUCTIONS: dict[str, str] = {
+    "describe_image": (
+        "Use describe_image to inspect an image (workspace path, .task/ path or http(s) URL) "
+        "when the plan depends on its contents."
+    ),
+    "global_memory_recall": (
+        "Use global_memory_recall when durable knowledge from earlier runs (user preferences, "
+        "environment facts, lessons) could change the approach; it is read-only and returns only "
+        "relevant excerpts."
+    ),
+    "browser_explore": BROWSER_DELEGATION_INSTRUCTIONS,
+}
 
 
 #: Prefix for the planner's user message: the goal is input to plan, not an order to execute.
@@ -621,34 +634,37 @@ def build_planner(
         task_root=task_root,
         access_mode=settings.llm_agent_access_mode,
     )
-    candidates = clock_tool().merge(
-        web_tools(
-            settings.web_search_url,
-            settings.web_fetch_url,
-            timeout=settings.web_timeout,
-            browser_timeout=settings.web_browser_timeout,
-        ),
-        file_tools.toolset(),
-        vision_tool(
-            LLMClient(vision_settings(settings), logger=logging.getLogger("agent.vision")),
-            file_tools.sandbox,
-            max_tokens=settings.llm_agent_vision_max_tokens or None,
-            max_images=settings.llm_agent_vision_max_images,
-        ),
-        # The planner's only write: it takes no path and can only reach the plan file.
-        plan_tool(file_tools.sandbox, plan_target),
-    )
+    gate = ToolGate.from_settings(settings)
+    parts = [clock_tool()]
+    if gate.may_build("web_search", "web_fetch", "browser_fetch"):
+        parts.append(
+            web_tools(
+                settings.web_search_url,
+                settings.web_fetch_url,
+                timeout=settings.web_timeout,
+                browser_timeout=settings.web_browser_timeout,
+            )
+        )
+    parts.append(file_tools.toolset())
+    if gate.may_build("describe_image"):
+        parts.append(
+            vision_tool(
+                LLMClient(vision_settings(settings), logger=logging.getLogger("agent.vision")),
+                file_tools.sandbox,
+                max_tokens=settings.llm_agent_vision_max_tokens or None,
+                max_images=settings.llm_agent_vision_max_images,
+            )
+        )
+    # The planner's only write: it takes no path and can only reach the plan file.
+    parts.append(plan_tool(file_tools.sandbox, plan_target))
+    candidates = ToolSet().merge(*parts)
     if delegation is not None and delegation.names:
         # Merged last so the offered order matches PLANNER_TOOL_NAMES (browser_explore).
         candidates = candidates.merge(delegation)
     for extra in extra_toolsets:
         if extra.names:
             candidates = candidates.merge(extra)
-    policy = apply_overrides(
-        PLANNER_POLICY,
-        only=settings.llm_agent_tool_only,
-        deny=settings.llm_agent_tool_deny,
-    )
+    policy = apply_settings(PLANNER_POLICY, settings)
     toolset = resolve(candidates, policy, label="planner")
 
     model_kwargs: dict[str, Any] = {
@@ -665,4 +681,5 @@ def build_planner(
         instructions=planner_instructions(plan_target),
         toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
+        tool_fragments=PLANNER_TOOL_INSTRUCTIONS,
     )
