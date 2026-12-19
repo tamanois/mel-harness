@@ -72,8 +72,8 @@ and symlinks anywhere are accepted, and the workspace becomes `~/mel-workspace`.
 reviewer, investigator and command reviewer read the whole filesystem too, though their roles stay
 read-only. `limited` puts every file tool back inside the workspace and the task's `.task/`
 storage. In both modes `sudo`, `doas`, `pkexec` and `su` are refused, and the harness itself
-(`LLM_AGENT_DIR`: `tasks/`, journal, memory) stays in its own container. Switching modes never
-migrates existing tasks.
+(`LLM_AGENT_DIR`: `tasks/`, journal, task memory, global memory) stays in its own container.
+Switching modes never migrates existing tasks.
 
 ### Shell access
 
@@ -88,6 +88,22 @@ autonomous:
 
 `review` is the default in both access modes. `permissive` and `dangerous` warn at startup. The
 subprocess keeps your permissions either way, so this is authorization, not isolation.
+
+### Global memory
+
+The executor also keeps a durable, cross-run memory in a local ChromaDB collection
+(`LLM_AGENT_DIR/global-memory`). Two tools manage it: `global_memory_remember` saves, updates or
+forgets durable facts (user preferences, environment facts, reusable lessons), and
+`global_memory_recall` returns only the records semantically relevant to a query. It is separate
+from `task_working_notes`, which is scoped to the current task. The planner and task reviewer may
+recall from it; only the executor may write.
+
+Embeddings default to `local` (`LLM_AGENT_GLOBAL_MEMORY_EMBEDDING_FUNCTION=local`): Chroma's
+bundled all-MiniLM-L6-v2 ONNX model on CPU, no API call — the first use downloads the model once.
+Set `openai`, `ollama` or `huggingface` (plus `LLM_AGENT_GLOBAL_MEMORY_EMBEDDING_MODEL`) to use
+another embedding function. `LLM_AGENT_GLOBAL_MEMORY_RECALL_K`,
+`LLM_AGENT_GLOBAL_MEMORY_RECALL_MAX_CHARS`, `LLM_AGENT_GLOBAL_MEMORY_CONTENT_MAX_CHARS` and
+`LLM_AGENT_GLOBAL_MEMORY_DEDUPE_THRESHOLD` tune retrieval and storage.
 
 ## Using the library
 
@@ -216,8 +232,9 @@ fields, so anything you can put in `.env` also works as a flag.
 - **Review.** `--review-only` audits a finished task without running the goal. With
   `LLM_AGENT_TASK_REVIEWER_MODE=review|fix`, a read-only reviewer checks the ticks and, in `fix`
   mode, hands unfinished work back to the executor.
-- **Memory.** `web_fetch` saves every payload as evidence, the `memory` tool records findings, and
-  `investigate` delegates a narrow question to a read-only sub-agent.
+- **Memory.** `web_fetch` saves every payload as evidence, `task_working_notes` records findings
+  for this task, `global_memory_remember` / `global_memory_recall` keep durable cross-run facts,
+  and `investigate` delegates a narrow question to a read-only sub-agent.
 - **Vision.** `describe_image` sends a workspace path or an http(s) URL to the vision model and
   returns a description. Point `LLM_AGENT_VISION_*` at a multimodal endpoint.
 
@@ -368,7 +385,7 @@ main.py        # launcher: delegates to cli/demo.py
 core/          # settings, errors, logging, run banners, metrics, text helpers
 client/        # the only package that imports litellm (client, tool loop, images)
 agents/        # Agent, ChatSession, planner, reviewers, task stores
-tools/         # web, memory, investigate, files/ (sandbox), execution/ (shell)
+tools/         # web, task + global memory, investigate, files/ (sandbox), execution/ (shell)
 cli/           # entry points: run_agent, demo, eval_agent, smoke_agent
 demo/          # demo runners and rendering
 tests/         # unittest suite, fully mocked

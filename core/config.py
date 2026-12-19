@@ -23,6 +23,9 @@ TaskReviewerMode = Literal["off", "review", "fix"]
 # a desktop environment, "on" forces the desktop channel, "off" disables everything.
 NotifyMode = Literal["auto", "on", "off"]
 
+# Embedding functions accepted by ``llm_agent_global_memory_embedding_function``.
+GlobalMemoryEmbeddingFunction = Literal["local", "openai", "ollama", "huggingface"]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -732,10 +735,48 @@ class Settings(BaseSettings):
         description="Directory (relative to this task's .task/ storage) where fetched payloads "
         "are persisted so they survive context elision and compaction.",
     )
-    llm_agent_memory_dir: str = Field(
+    llm_agent_task_memory_dir: str = Field(
         default="memory",
         description="Directory (relative to the task runtime) holding the append-only findings "
-        "store and materialized working-memory view.",
+        "store and materialized task working-notes view.",
+    )
+    llm_agent_global_memory_dir: str = Field(
+        default="global-memory",
+        description="Directory (relative to llm_agent_dir) holding the durable cross-run "
+        "global memory (ChromaDB collection shared by the planner, executor and reviewer).",
+    )
+    llm_agent_global_memory_embedding_function: GlobalMemoryEmbeddingFunction = Field(
+        default="local",
+        description="Embedding function for the global memory: 'local' runs Chroma's bundled "
+        "all-MiniLM-L6-v2 (ONNX, CPU, no API call); 'openai', 'ollama' and 'huggingface' "
+        "need their own credentials or endpoint.",
+    )
+    llm_agent_global_memory_embedding_model: str = Field(
+        default="",
+        description="Embedding model for the global memory; empty uses the embedding "
+        "function's own default.",
+    )
+    llm_agent_global_memory_recall_k: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of global-memory records returned by one recall query.",
+    )
+    llm_agent_global_memory_recall_max_chars: int = Field(
+        default=10_000,
+        ge=0,
+        description="Character budget for one global-memory recall result; 0 disables the cap.",
+    )
+    llm_agent_global_memory_content_max_chars: int = Field(
+        default=2_000,
+        ge=1,
+        description="Maximum length of one global-memory record; longer content is truncated.",
+    )
+    llm_agent_global_memory_dedupe_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which a saved global-memory record updates the "
+        "nearest existing record instead of adding a duplicate.",
     )
     llm_agent_journal_dir: str = Field(
         default="journal",

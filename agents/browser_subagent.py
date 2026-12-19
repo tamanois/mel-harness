@@ -89,7 +89,9 @@ BROWSER_SUBAGENT_POLICY = ToolPolicy(
             "create_directory",
             "delete_path",
             "move_path",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
+            "global_memory_recall",
             "investigate",
             "browser_fetch",
             # No host/workspace reads either: a page could talk the model into

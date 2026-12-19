@@ -39,6 +39,7 @@ from agents import command_reviewer as command_reviewer_agent  # noqa: E402
 from agents import investigator  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
+from agents.global_memory import GlobalMemory  # noqa: E402
 from agents.journal import Journal, journal_runs, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.tasks import (  # noqa: E402
@@ -88,8 +89,13 @@ from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.files.router import RoutedSandbox  # noqa: E402
+from tools.global_memory import (  # noqa: E402
+    GLOBAL_MEMORY_RECALL_TOOL,
+    global_memory_recall_tool,
+    global_memory_remember_tool,
+)
 from tools.investigate import investigate_tool  # noqa: E402
-from tools.memory import memory_tool  # noqa: E402
+from tools.memory import task_working_notes_tool  # noqa: E402
 from tools.policy import ToolPolicy, apply_overrides, parse_tool_names, resolve  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
 from tools.telegram import TELEGRAM_SEND_TOOL, telegram_send_tool  # noqa: E402
@@ -117,8 +123,8 @@ DEFAULT_INSTRUCTIONS = (
     "exec_command; it blocks and loses output. Always state a short purpose for every command. "
     "A rejected command is a decision, not an error: respect it and do not retry it or try to "
     "accomplish the same effect another way. "
-    "Record durable findings, decisions and open questions with the memory tool as you learn them, "
-    "and read the working memory back when you need context you may have lost. "
+    "Record findings, decisions and open questions for this task with the task_working_notes tool "
+    "as you learn them, and read them back when you need context you may have lost. "
     "Finish with a concise report of the result."
 )
 
@@ -165,6 +171,21 @@ TELEGRAM_DELIVERY_INSTRUCTIONS = (
     "never upload logs, credentials or files that may contain secrets, and never send more "
     "than what was asked for. The user is told the file arrived; do not paste its contents "
     "into your reply as well."
+)
+
+#: Added to the executor when the global-memory tools are offered. The two memory systems
+#: are distinct: task_working_notes is this task's scratchpad, global memory is cross-run.
+GLOBAL_MEMORY_INSTRUCTIONS = (
+    "You have two separate memories — never confuse them. "
+    "task_working_notes is scratchpad for THIS task only: findings, decisions and open "
+    "questions while you work; it survives context compaction but is not shared across tasks. "
+    "global_memory_remember and global_memory_recall are DURABLE and shared across every run "
+    "and task: user preferences and habits, stable environment facts (OS, tools, paths), "
+    "reusable lessons, and anything else likely to matter across many runs or a lifetime. "
+    "Use global_memory_remember only for what really matters and would still be useful in a "
+    "future run — do not save transient task details or routine progress, and do not save every "
+    "turn. Use global_memory_recall when past knowledge or user context could change how you "
+    "work. Fix an old record with action=update and remove wrong ones with action=forget."
 )
 
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
@@ -327,6 +348,7 @@ def build_toolset(
     evidence: EvidenceSink,
     *,
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
     protected_paths: tuple[str, ...] = (),
     state_target: str = "",
     narration: Callable[[], str] | None = None,
@@ -393,7 +415,19 @@ def build_toolset(
         )
     if memory_store is not None:
         runner = _investigator(settings, file_tools, evidence)
-        parts.append(memory_tool(memory_store).merge(investigate_tool(runner, memory_store)))
+        parts.append(
+            task_working_notes_tool(memory_store).merge(
+                investigate_tool(runner, memory_store)
+            )
+        )
+    if global_memory is not None and with_exec:
+        # Durable cross-run memory: the executor gets read and write; the planner and
+        # task reviewer get their own read-only recall toolsets.
+        parts.append(
+            global_memory_remember_tool(global_memory).merge(
+                global_memory_recall_tool(global_memory)
+            )
+        )
     if state_target:
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
@@ -639,6 +673,7 @@ def build_agent(
     narration: Callable[[], str] | None = None,
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
     goal: str = "",
@@ -668,6 +703,7 @@ def build_agent(
             file_tools,
             evidence,
             memory_store=memory_store,
+            global_memory=global_memory,
             protected_paths=protected_paths,
             state_target=state_target,
             narration=narration,
@@ -706,6 +742,8 @@ def build_agent(
         instructions = f"{instructions}\n\n{COMPUTER_DELEGATION_INSTRUCTIONS}"
     if toolset is not None and TELEGRAM_SEND_TOOL["function"]["name"] in toolset.names:
         instructions = f"{instructions}\n\n{TELEGRAM_DELIVERY_INSTRUCTIONS}"
+    if toolset is not None and GLOBAL_MEMORY_RECALL_TOOL["function"]["name"] in toolset.names:
+        instructions = f"{instructions}\n\n{GLOBAL_MEMORY_INSTRUCTIONS}"
     if extra_instructions:
         instructions = f"{instructions}\n\n{extra_instructions}"
 
@@ -739,6 +777,7 @@ def build_session(
     context_notes: tuple[str, ...] = (),
     journal: Callable[[Mapping[str, Any]], None] | None = None,
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
     on_compaction: Callable[[str], None] | None = None,
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
@@ -759,6 +798,7 @@ def build_session(
             narration=narration.read,
             context_notes=context_notes,
             memory_store=memory_store,
+            global_memory=global_memory,
             task_root=task_root,
             runtime_root=runtime_root,
             goal=goal,
@@ -778,6 +818,7 @@ def build_planner_session(
     *,
     verbose_loop: bool | None = None,
     task_root: str | Path | None = None,
+    global_memory: GlobalMemory | None = None,
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -796,8 +837,17 @@ def build_planner_session(
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
         delegation = _browser_explore_toolset(settings, file_tools, evidence)
+    extra_toolsets = (
+        (global_memory_recall_tool(global_memory),)
+        if global_memory is not None
+        else ()
+    )
     agent = planner.build_planner(
-        settings, plan_target=plan_target, task_root=task_root, delegation=delegation
+        settings,
+        plan_target=plan_target,
+        task_root=task_root,
+        delegation=delegation,
+        extra_toolsets=extra_toolsets,
     )
     if any(tool["function"]["name"] == "browser_explore" for tool in agent.tools or []):
         agent.instructions = f"{agent.instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
@@ -1098,6 +1148,17 @@ def _plan_sandbox(
     return RoutedSandbox(settings.llm_agent_dir, task_root)
 
 
+def _global_memory(settings: Settings) -> GlobalMemory | None:
+    """Open the durable global memory, degrading to None when it cannot be built."""
+    if not settings.llm_agent_tools:
+        return None
+    try:
+        return GlobalMemory.from_settings(settings)
+    except Exception as exc:  # noqa: BLE001 - durable memory must not fail the run
+        LOGGER.warning("global memory unavailable (%s); continuing without it", exc)
+        return None
+
+
 def _plan_phase(
     settings: Settings,
     goal: str,
@@ -1107,6 +1168,7 @@ def _plan_phase(
     target: str | None = None,
     base: planner.Plan | None = None,
     answers: Sequence[planner.PlanAnswer] | None = None,
+    global_memory: GlobalMemory | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -1138,7 +1200,9 @@ def _plan_phase(
         # The goal is framed so its own instructions read as work to plan, not orders to
         # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
         prompt = planner.planner_prompt(goal)
-    session = build_planner_session(settings, target, task_root=task_root)
+    session = build_planner_session(
+        settings, target, task_root=task_root, global_memory=global_memory
+    )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
 
@@ -1327,6 +1391,7 @@ def _interactive_plan_refinement(
     *,
     task_root: str | Path | None = None,
     report_text: bool = False,
+    global_memory: GlobalMemory | None = None,
 ) -> planner.Plan | None:
     """Ask up to N questions about the draft and replan once with the answers.
 
@@ -1377,6 +1442,7 @@ def _interactive_plan_refinement(
         target=plan.path,
         base=plan,
         answers=answers,
+        global_memory=global_memory,
     )
     if refined is None:
         LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
@@ -1501,6 +1567,7 @@ def _task_review(
     task_root: str | Path | None,
     fields: dict[str, Any],
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
     evidence_messages: Sequence[Mapping[str, Any]] | None = None,
     goal: str = "",
 ) -> list[tuple[str, RunResult]]:
@@ -1536,6 +1603,8 @@ def _task_review(
         )
         runner = _investigator(settings, file_tools, evidence)
         extras.append(investigate_tool(runner, memory_store))
+    if global_memory is not None:
+        extras.append(global_memory_recall_tool(global_memory))
     try:
         agent = task_reviewer_agent.build_task_reviewer(
             settings,
@@ -1813,11 +1882,12 @@ def _run_goal(
     try:
         memory_store = (
             MemoryStore(
-                container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir)
+                container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
             )
             if settings.llm_agent_tools
             else None
         )
+        global_memory = _global_memory(settings)
         compaction = _checkpoint_observer(memory_store)
         notes: list[str] = ["Re-read files rather than reasoning from memory."]
         if memory_store is not None:
@@ -1853,6 +1923,7 @@ def _run_goal(
                         task_root=layout.storage,
                         target=base.path,
                         base=base,
+                        global_memory=global_memory,
                     )
                     if plan is None:
                         # Planning failed: the existing plan is still valid, so keep it.
@@ -1865,6 +1936,7 @@ def _run_goal(
                             plan,
                             task_root=layout.storage,
                             report_text=mode == "only",
+                            global_memory=global_memory,
                         ) or plan
                     if mode == "only":
                         state = planner.plan_state_path(plan.path)
@@ -1919,6 +1991,7 @@ def _run_goal(
                         workspace_settings,
                         journal=journal.append if journal is not None else None,
                         memory_store=memory_store,
+                        global_memory=global_memory,
                         on_compaction=compaction,
                         context_notes=tuple(notes),
                         task_root=layout.storage,
@@ -1951,6 +2024,7 @@ def _run_goal(
                     goal,
                     report_text=mode == "only",
                     task_root=layout.storage,
+                    global_memory=global_memory,
                 )
                 if plan is not None and workspace_settings.llm_agent_plan_interactive:
                     plan = _interactive_plan_refinement(
@@ -1959,6 +2033,7 @@ def _run_goal(
                         plan,
                         task_root=layout.storage,
                         report_text=mode == "only",
+                        global_memory=global_memory,
                     ) or plan
                 if mode == "only":
                     if plan is None:
@@ -2002,6 +2077,7 @@ def _run_goal(
             context_notes=tuple(notes),
             journal=journal.append if journal is not None else None,
             memory_store=memory_store,
+            global_memory=global_memory,
             on_compaction=compaction,
             task_root=layout.storage,
             runtime_root=layout.runtime,
@@ -2040,6 +2116,7 @@ def _run_goal(
                     task_root=layout.storage,
                     fields=fields,
                     memory_store=memory_store,
+                    global_memory=global_memory,
                     evidence_messages=evidence_messages,
                     goal=goal,
                 )
@@ -2138,11 +2215,12 @@ def _review_only(
         evidence_messages = read_journal(container_sandbox, journal_directory)
         memory_store = (
             MemoryStore(
-                container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir)
+                container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
             )
             if settings.llm_agent_tools
             else None
         )
+        global_memory = _global_memory(settings)
 
         session: ChatSession | None = None
         if settings.llm_agent_task_reviewer_mode == "fix":
@@ -2161,6 +2239,7 @@ def _review_only(
                     f"Live progress: {plan.state}",
                 ),
                 memory_store=memory_store,
+                global_memory=global_memory,
                 task_root=layout.storage,
                 runtime_root=layout.runtime,
                 goal=goal,
@@ -2174,6 +2253,7 @@ def _review_only(
             task_root=layout.storage,
             fields=fields,
             memory_store=memory_store,
+            global_memory=global_memory,
             evidence_messages=evidence_messages,
             goal=goal,
         )
@@ -2323,11 +2403,12 @@ def main() -> int:
         )
         memory_store = (
             MemoryStore(
-                container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir)
+                container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
             )
             if settings.llm_agent_tools
             else None
         )
+        global_memory = _global_memory(settings)
         status = "aborted"
         try:
             code = _interactive(
@@ -2335,6 +2416,7 @@ def main() -> int:
                     workspace_settings,
                     journal=journal.append if journal is not None else None,
                     memory_store=memory_store,
+                    global_memory=global_memory,
                     on_compaction=_checkpoint_observer(memory_store),
                     task_root=layout.storage,
                     runtime_root=layout.runtime,

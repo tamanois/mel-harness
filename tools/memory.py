@@ -1,7 +1,8 @@
-"""One memory tool: record, supersede and read durable findings.
+"""Task working notes: record, supersede and read findings for this task only.
 
 The store lives in :mod:`agents.memory`; this module only declares the schema and
-the handler so the model can call it like any other tool.
+the handler so the model can call it like any other tool. Durable cross-run memory
+is a separate pair of tools (:mod:`tools.global_memory`).
 """
 
 from __future__ import annotations
@@ -14,14 +15,16 @@ from tools.spec import ToolSet, ToolSpec
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from agents.memory import MemoryStore
 
-MEMORY_TOOL: dict[str, Any] = {
+TASK_WORKING_NOTES_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
-        "name": "memory",
+        "name": "task_working_notes",
         "description": (
-            "Record what you learned so it survives context elision and compaction. "
-            "`record` appends a finding, decision or open question; `supersede` replaces an "
-            "earlier record while keeping it in history; `read` returns the current working memory."
+            "Working notes for THIS task only: record findings, decisions and open questions "
+            "as you work so they survive context elision and compaction. `record` appends a "
+            "note; `supersede` replaces an earlier note while keeping it in history; `read` "
+            "returns the current task notes. Not shared across tasks or runs — use "
+            "the global memory tools for durable cross-run knowledge."
         ),
         "parameters": {
             "type": "object",
@@ -57,12 +60,14 @@ MEMORY_TOOL: dict[str, Any] = {
 }
 
 
-def memory_tool(store: "MemoryStore") -> ToolSet:
-    """The memory tool, bound to one store."""
-    return ToolSet.of(ToolSpec.from_schema(MEMORY_TOOL, partial(memory, store)))
+def task_working_notes_tool(store: "MemoryStore") -> ToolSet:
+    """The task working notes tool, bound to one store."""
+    return ToolSet.of(
+        ToolSpec.from_schema(TASK_WORKING_NOTES_TOOL, partial(task_working_notes, store))
+    )
 
 
-def memory(
+def task_working_notes(
     store: "MemoryStore",
     action: str,
     kind: str = "finding",
@@ -70,7 +75,7 @@ def memory(
     evidence: list[str] | None = None,
     target: str = "",
 ) -> dict[str, Any]:
-    """Dispatch one memory action against ``store``."""
+    """Dispatch one task working notes action against ``store``."""
     action = (action or "").strip().lower()
     if action == "record":
         entry = store.record(kind, content, evidence or ())

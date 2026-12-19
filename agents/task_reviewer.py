@@ -37,6 +37,7 @@ TASK_REVIEWER_TOOL_NAMES: tuple[str, ...] = (
     "checklist_status",
     "investigate",
     "describe_image",
+    "global_memory_recall",
 )
 
 #: Read-only investigation plus the two bound checklist tools: no work-file writes.
@@ -49,7 +50,9 @@ TASK_REVIEWER_INSTRUCTIONS = (
     "checklist. "
     "You have read-only file tools for the shared workspace and this task's plan storage, the bound "
     "checklist tools for the plan's state file, the investigate tool for a focused read-only "
-    "deep dive, and describe_image for inspecting an image the evidence refers to. "
+    "deep dive, and describe_image for inspecting an image the evidence refers to. You can also "
+    "query the durable global memory with global_memory_recall when past knowledge or user "
+    "preferences could help you judge the work. "
     "Evidence files live in the evidence directory named in the task prompt; list that directory "
     "when you need them instead of guessing a path. "
     "Read the plan, then call checklist_status() to list every step with its index and tick state. "

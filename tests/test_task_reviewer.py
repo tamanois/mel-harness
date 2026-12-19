@@ -105,7 +105,8 @@ class TaskReviewerBuildTests(_SettingsCase):
             "delete_path",
             "move_path",
             "exec_command",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
         ):
             self.assertNotIn(forbidden, names)
 
@@ -132,6 +133,28 @@ class TaskReviewerBuildTests(_SettingsCase):
 
         self.assertIn("describe_image", names)
         self.assertIn("describe_image", agent.handlers or {})
+
+    def test_a_caller_toolset_adds_global_memory_recall(self) -> None:
+        schema = {
+            "type": "function",
+            "function": {
+                "name": "global_memory_recall",
+                "description": "recall durable memory",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        recall = ToolSet.of(ToolSpec.from_schema(schema, lambda **_: {}))
+        agent = build_task_reviewer(
+            self._settings(),
+            plan_target=".task/plans/plan.md",
+            state_target=".task/plans/plan.state.md",
+            extra_toolsets=(recall,),
+        )
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertIn("global_memory_recall", names)
+        self.assertIn("global_memory_recall", agent.handlers or {})
+        self.assertNotIn("global_memory_remember", names)
 
     def test_the_declared_names_match_the_policy(self) -> None:
         # Adding a capability means adding its name here and passing its toolset.

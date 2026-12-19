@@ -85,7 +85,8 @@ run/resume/review commands lives in `commands.md`.
 | `agents/investigator.py` | Read-only investigator sub-agent behind the `investigate` tool: allow-listed web/file tools, no writes or shell |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
 | `agents/journal.py` | `Journal`: append-only JSONL record of every context message, framed by `run_start`/`run_end` markers; `read_journal`/`journal_runs` |
-| `agents/memory.py` | `MemoryStore`: append-only findings/decisions store + materialized view |
+| `agents/memory.py` | `MemoryStore`: append-only task working-notes store + materialized view |
+| `agents/global_memory.py` | `GlobalMemory`: durable cross-run memory in one local ChromaDB collection (`save`/`update`/`forget`/`recall`, similarity dedupe, char caps, Chroma embedding functions) |
 | `agents/tasks.py` | Task identity: `runtime/task.json` manifest, per-task storage/runtime, `runtime/runs/`, id resolution, `bind_workspace` |
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
@@ -94,7 +95,8 @@ run/resume/review commands lives in `commands.md`.
 | `tools/browser.py` | Playwright MCP browser toolset (dynamic `browser_*`), the `wrap_screenshot` auto-describe wrapper, and the `browser_explore` delegation tool |
 | `tools/computer.py` | Cua Driver MCP computer toolset (dynamic driver tools), the `wrap_state_screenshot` auto-describe wrapper, and the `computer_use` delegation tool |
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
-| `tools/memory.py` | The single `memory` tool (`record` / `supersede` / `read`); `memory_tool(store)` |
+| `tools/memory.py` | The `task_working_notes` tool (`record` / `supersede` / `read`) for this task's working notes; `task_working_notes_tool(store)` |
+| `tools/global_memory.py` | `global_memory_remember` (`save`/`update`/`forget`) and `global_memory_recall` (semantic query) tools for the durable cross-run store |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/telegram.py` | `send_file_to_user` delivery tool (`telegram_send_tool(send_fn, resolver=…, max_sends=…)`): sandbox-resolved file upload to the configured Telegram chat with a caption; per-run send cap; offered to the executor only when exec tools are on and Telegram is configured |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
@@ -124,7 +126,7 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | Cross-cutting helper (formatting, logging, banners, text) | `core/` |
 | A demo runner | `demo/`, dispatched from `cli/demo.py` |
 | Planning-phase behaviour (plan naming, plan file I/O, planner agent, executor addendum) | `agents/planner.py`; mode dispatch stays in `cli/run_agent.py` |
-| Working memory / evidence / journal store | `agents/`; the model-facing tool lives in `tools/` |
+| Task working-notes / global memory / evidence / journal store | `agents/`; the model-facing tools live in `tools/` |
 | Task identity / workspace layout | `agents/tasks.py`; `.task/` path routing in `tools/files/router.py`; the CLI wiring stays in `cli/` |
 | An evaluation run | `cli/`, manual, never in `tests/` |
 | A test | `tests/test_<module>.py`, flat (no test sub-packages: `unittest discover` skips them) |
@@ -282,7 +284,8 @@ started/done` and `_computer_event` prints one console line pair beside the agen
 
 **Tool shape and policy** — every tool is a `ToolSpec` (schema + handler, with the name read from
 `schema["function"]["name"]`, never repeated) and every producer returns a `ToolSet`
-(`clock_tool`, `web_tools`, `FileTools.toolset`, `checklist_tool`, `exec_tools`, `memory_tool`,
+(`clock_tool`, `web_tools`, `FileTools.toolset`, `checklist_tool`, `exec_tools`,
+`task_working_notes_tool`, `global_memory_remember_tool`, `global_memory_recall_tool`,
 `investigate_tool`, `telegram_send_tool`). `Agent` keeps `tools`/`handlers` and also accepts `toolsets=`, which
 `__post_init__` folds in, refusing a name declared twice. Each agent declares a `ToolPolicy` next to
 its instructions (`PLANNER_POLICY`, `INVESTIGATOR_POLICY`, `BROWSER_SUBAGENT_POLICY`,
@@ -557,14 +560,32 @@ so every plan/goal/reconcile banner in one process carries the same id and appen
 record left `running` is reported as `aborted` on read. Both writes are atomic and never fail the
 run.
 
-**Working memory, evidence and journal** — `web_fetch` persists its full payload to
-`tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns
+**Task working notes, global memory, evidence and journal** — `web_fetch` persists its full
+payload to `tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns
 `{evidence_id, preview, chars, truncated}`; the sink is bound in `cli/run_agent.py` and never enters
-the tool schema. `MemoryStore` (`agents/memory.py`) is append-only (`records.jsonl`): `supersede`
-appends a pointer, never overwrites. An overlong record is **truncated** to `MAX_CONTENT_CHARS`
-(head + ` … ` + tail) with a `WARNING`, never rejected; a `TODO` records the better options (split
-records, persist the full text to evidence and keep a pointer, per-kind/per-setting limits). `MemoryStore` and `Journal` live under the task `runtime/`,
-outside the shared workspace and the router's reach. The loop mirrors every message it
+the tool schema. `MemoryStore` (`agents/memory.py`) is append-only (`records.jsonl`) and is exposed
+to the model as the `task_working_notes` tool (`tools/memory.py`, `record`/`supersede`/`read`);
+`supersede` appends a pointer, never overwrites. An overlong record is **truncated** to
+`MAX_CONTENT_CHARS` (head + ` … ` + tail) with a `WARNING`, never rejected; a `TODO` records the
+better options (split records, persist the full text to evidence and keep a pointer,
+per-kind/per-setting limits). `MemoryStore` and `Journal` live under the task `runtime/`,
+outside the shared workspace and the router's reach.
+
+**Global memory** (`agents/global_memory.py`, `tools/global_memory.py`) — a durable, shared,
+cross-run store in one local ChromaDB collection under `llm_agent_dir/<llm_agent_global_memory_dir>`.
+The model sees two tools: `global_memory_remember` (`save` / `update` / `forget`) and
+`global_memory_recall` (semantic top-k query, bounded by `llm_agent_global_memory_recall_k` and
+`llm_agent_global_memory_recall_max_chars`). Content is capped at
+`llm_agent_global_memory_content_max_chars`; a `save` whose nearest match exceeds
+`llm_agent_global_memory_dedupe_threshold` updates that record instead of adding a duplicate.
+Embeddings come from Chroma's embedding functions selected by
+`llm_agent_global_memory_embedding_function`: `local` (default) runs the bundled all-MiniLM-L6-v2
+ONNX model on CPU with no API call (first use downloads the model once); `openai`/`ollama`/
+`huggingface` use the configured endpoint and `llm_agent_global_memory_embedding_model`. Access:
+the executor gets read and write; the planner and task reviewer get read-only `global_memory_recall`
+(never `global_memory_remember`); sub-agents get neither. The executor is instructed to save only
+durable, cross-run knowledge and to keep the two memories distinct (`task_working_notes` is this
+task's scratchpad). A build failure logs `WARNING` and leaves the run without global memory. The loop mirrors every message it
 appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`; the file opens with
 a `run_start` marker (run id, task id) and closes with a `run_end` marker (status), so a task that
 spans several runs stays auditable. `read_journal` filters those markers out of the message list,
@@ -636,6 +657,12 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 - Pylance synthesizes `Settings.__init__` from the fields, so optional-looking env values still need a
   field default to avoid `reportCallIssue`.
 - Pillow is pinned to 12.x because 13 requires Python 3.11; this venv is 3.10.
+- `LLM_AGENT_MEMORY_DIR` was renamed to `LLM_AGENT_TASK_MEMORY_DIR`; an old key in a `.env` is
+  rejected by `Settings`. The global memory lives under `LLM_AGENT_GLOBAL_MEMORY_DIR` (default
+  `global-memory`) beside `tasks/` in `LLM_AGENT_DIR`.
+- `chromadb` (pinned `~=1.5.9`) runs as an embedded `PersistentClient` with telemetry off. The
+  default `local` embedding function downloads all-MiniLM-L6-v2 on first use; unit tests inject a
+  fake embedding function so they stay offline and deterministic.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
 - `BROWSER_MCP_COMMAND` defaults to a real `npx` spawn, so `build_agent` starts the MCP server at
   process startup; unit tests pass `browser_mcp_command=""` (the shared `_settings()` helper does).

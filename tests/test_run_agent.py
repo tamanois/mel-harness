@@ -535,9 +535,35 @@ class BuildAgentTests(unittest.TestCase):
         agent = build_agent(_settings(llm_agent_dir=self.agent_dir), memory_store=store)
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
-        self.assertIn("memory", names)
+        self.assertIn("task_working_notes", names)
         self.assertIn("investigate", names)
         self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_a_global_memory_store_brings_its_tools(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir), global_memory=mock.Mock()
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("global_memory_remember", names)
+        self.assertIn("global_memory_recall", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+        self.assertIn("global_memory_recall", agent.instructions)
+
+    def test_subagents_do_not_get_global_memory(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir)
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        toolset = run_agent.build_toolset(
+            settings,
+            file_tools,
+            evidence,
+            global_memory=mock.Mock(),
+            with_exec=False,
+        )
+
+        self.assertNotIn("global_memory_remember", toolset.names)
+        self.assertNotIn("global_memory_recall", toolset.names)
 
     def test_deny_wins_over_only(self) -> None:
         agent = build_agent(
@@ -553,9 +579,10 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_denying_every_tool_leaves_a_plain_chat_agent(self) -> None:
         blocked = (
-            "exec_command,memory,investigate,get_time,web_search,web_fetch,browser_fetch,list_files,"
-            "search_names,search_content,read_file,write_file,edit_file,create_directory,"
-            "delete_path,move_path,describe_image"
+            "exec_command,task_working_notes,investigate,get_time,web_search,web_fetch,"
+            "browser_fetch,list_files,search_names,search_content,read_file,write_file,"
+            "edit_file,create_directory,delete_path,move_path,describe_image,"
+            "global_memory_remember,global_memory_recall"
         )
         agent = build_agent(
             _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_deny=blocked)
@@ -621,7 +648,9 @@ class SubagentPolicyTests(unittest.TestCase):
             "create_directory",
             "delete_path",
             "move_path",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
+            "global_memory_recall",
             "investigate",
         ):
             self.assertNotIn(forbidden, names)

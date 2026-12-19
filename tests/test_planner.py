@@ -401,6 +401,7 @@ class PlannerAgentTests(unittest.TestCase):
             ),
             plan_target="plans/p.md",
             delegation=_delegation_set("browser_explore"),
+            extra_toolsets=(_delegation_set("global_memory_recall"),),
         )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
@@ -414,8 +415,26 @@ class PlannerAgentTests(unittest.TestCase):
             "move_path",
             "create_directory",
             "exec_command",
+            "global_memory_remember",
         ):
             self.assertNotIn(forbidden, agent.handlers or {})
+
+    def test_global_memory_recall_is_only_offered_when_injected(self) -> None:
+        agent = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir), plan_target="plans/p.md"
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("global_memory_recall", names)
+
+        injected = planner.build_planner(
+            _settings(llm_agent_dir=self.agent_dir),
+            plan_target="plans/p.md",
+            extra_toolsets=(_delegation_set("global_memory_recall"),),
+        )
+        names = [tool["function"]["name"] for tool in injected.tools or []]
+
+        self.assertIn("global_memory_recall", names)
 
     def test_browser_delegation_is_only_offered_when_injected(self) -> None:
         agent = planner.build_planner(

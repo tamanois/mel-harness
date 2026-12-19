@@ -116,7 +116,9 @@ class CommandReviewerAgentTests(unittest.TestCase):
             "create_directory",
             "delete_path",
             "move_path",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
+            "global_memory_recall",
             "investigate",
             "web_fetch",
         ):

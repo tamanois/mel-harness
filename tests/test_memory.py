@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents.memory import MAX_CONTENT_CHARS, MemoryStore  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
-from tools.memory import memory  # noqa: E402
+from tools.memory import task_working_notes, task_working_notes_tool  # noqa: E402
 
 
 class MemoryStoreTests(unittest.TestCase):
@@ -103,26 +103,31 @@ class MemoryToolTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.store = MemoryStore(PathSandbox(self._tmp.name), "memory")
 
+    def test_tool_is_named_task_working_notes(self) -> None:
+        toolset = task_working_notes_tool(self.store)
+
+        self.assertEqual(toolset.names, ("task_working_notes",))
+
     def test_record_action(self) -> None:
-        result = memory(self.store, "record", kind="finding", content="hello")
+        result = task_working_notes(self.store, "record", kind="finding", content="hello")
 
         self.assertEqual(result["id"], "F001")
 
     def test_read_action_returns_the_view(self) -> None:
-        memory(self.store, "record", content="hello")
+        task_working_notes(self.store, "record", content="hello")
 
-        result = memory(self.store, "read")
+        result = task_working_notes(self.store, "read")
 
         self.assertEqual(result["path"], "memory/working_memory.md")
         self.assertIn("hello", result["view"])
 
     def test_supersede_action_requires_a_target(self) -> None:
         with self.assertRaises(ValueError):
-            memory(self.store, "supersede", content="x")
+            task_working_notes(self.store, "supersede", content="x")
 
     def test_unknown_action_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            memory(self.store, "forget")
+            task_working_notes(self.store, "forget")
 
 
 class CheckpointTests(unittest.TestCase):

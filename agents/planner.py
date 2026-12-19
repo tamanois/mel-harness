@@ -53,9 +53,10 @@ PLANNER_TOOL_NAMES: tuple[str, ...] = (
     "describe_image",
     "update_plan",
     "browser_explore",
+    "global_memory_recall",
 )
 
-#: Read-only: no edit, delete, move, shell, memory or investigation tools.
+#: Read-only: no edit, delete, move, shell, task-memory or investigation tools.
 PLANNER_POLICY = ToolPolicy(allow=frozenset(PLANNER_TOOL_NAMES))
 
 PLANNER_INSTRUCTIONS = """\
@@ -70,6 +71,8 @@ Understand the task before writing anything:
 - Accuracy beats completeness. Never invent file names, APIs or facts: inspect the workspace with the
   read-only tools, and use the web tools for facts you cannot verify locally. Use describe_image to
   inspect an image (workspace path, .task/ path or http(s) URL) when the plan depends on its contents.
+- Use global_memory_recall when durable knowledge from earlier runs (user preferences, environment
+  facts, lessons) could change the approach; it is read-only and returns only relevant excerpts.
 
 Then write a detailed, executable plan in Markdown with exactly these sections:
 ## Goal
@@ -605,12 +608,14 @@ def build_planner(
     plan_target: str,
     task_root: str | Path | None = None,
     delegation: ToolSet | None = None,
+    extra_toolsets: Sequence[ToolSet] = (),
 ) -> Agent:
     """Read-only planning agent whose single write, ``update_plan``, is the plan file.
 
     ``delegation`` carries caller-built delegation tools (e.g. ``browser_explore``);
-    the allow-list policy still decides what survives, so an unset browser simply is
-    never offered (reported as unbuilt)."""
+    ``extra_toolsets`` carries further caller-built tools (e.g. the read-only
+    ``global_memory_recall``). The allow-list policy still decides what survives, so
+    an unset browser or memory simply is never offered (reported as unbuilt)."""
     file_tools = FileTools(
         settings.llm_agent_dir,
         task_root=task_root,
@@ -636,6 +641,9 @@ def build_planner(
     if delegation is not None and delegation.names:
         # Merged last so the offered order matches PLANNER_TOOL_NAMES (browser_explore).
         candidates = candidates.merge(delegation)
+    for extra in extra_toolsets:
+        if extra.names:
+            candidates = candidates.merge(extra)
     policy = apply_overrides(
         PLANNER_POLICY,
         only=settings.llm_agent_tool_only,
