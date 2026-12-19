@@ -105,6 +105,21 @@ another embedding function. `LLM_AGENT_GLOBAL_MEMORY_RECALL_K`,
 `LLM_AGENT_GLOBAL_MEMORY_RECALL_MAX_CHARS`, `LLM_AGENT_GLOBAL_MEMORY_CONTENT_MAX_CHARS` and
 `LLM_AGENT_GLOBAL_MEMORY_DEDUPE_THRESHOLD` tune retrieval and storage.
 
+Browse and edit the store manually with `scripts/memory_cli.py`:
+
+```bash
+.venv/bin/python scripts/memory_cli.py list [--kind KIND] [--limit N] [--json]
+.venv/bin/python scripts/memory_cli.py get <id> [--json]
+.venv/bin/python scripts/memory_cli.py recall "user preferences" [--k N]
+.venv/bin/python scripts/memory_cli.py add "fact to remember" --kind note
+.venv/bin/python scripts/memory_cli.py update <id> "corrected fact" [--kind KIND]
+.venv/bin/python scripts/memory_cli.py delete <id>
+```
+
+It reads the same settings from `.env` / the environment (`LLM_AGENT_DIR`, embedding settings), so
+set `LLM_AGENT_DIR` to inspect another store. `add` and `update` accept `-` to read the content from
+stdin.
+
 ## Using the library
 
 ### Chat
@@ -387,6 +402,7 @@ client/        # the only package that imports litellm (client, tool loop, image
 agents/        # Agent, ChatSession, planner, reviewers, task stores
 tools/         # web, task + global memory, investigate, files/ (sandbox), execution/ (shell)
 cli/           # entry points: run_agent, demo, eval_agent, smoke_agent
+scripts/       # manual maintenance tools (memory_cli.py)
 demo/          # demo runners and rendering
 tests/         # unittest suite, fully mocked
 commands.md    # copy-paste command cheat sheet

@@ -155,6 +155,52 @@ class GlobalMemory:
         LOGGER.info("global memory forgotten id=%s", record_id)
         return {"action": "forget", "id": record_id, "forgotten": True}
 
+    def list_records(self, *, kind: str = "") -> list[dict[str, Any]]:
+        """Return every stored record, newest-updated first, optionally filtered by kind."""
+        found = self._collection.get(include=["documents", "metadatas"])
+        ids = found.get("ids") or []
+        documents = found.get("documents") or []
+        metadatas = found.get("metadatas") or []
+        wanted = (kind or "").strip()
+        records: list[dict[str, Any]] = []
+        for index, record_id in enumerate(ids):
+            metadata = _metadata_at(metadatas, index)
+            category = str(metadata.get("kind") or DEFAULT_KIND)
+            if wanted and category != wanted:
+                continue
+            records.append(
+                _record(
+                    str(record_id),
+                    category,
+                    str(documents[index] if index < len(documents) else ""),
+                    metadata,
+                )
+            )
+        records.sort(
+            key=lambda record: (record["updated_ts"] or record["ts"], record["id"]),
+            reverse=True,
+        )
+        return records
+
+    def get_record(self, record_id: str) -> dict[str, Any] | None:
+        """Return one record by id, or ``None`` when it does not exist."""
+        record_id = (record_id or "").strip()
+        if not record_id:
+            return None
+        found = self._collection.get(ids=[record_id], include=["documents", "metadatas"])
+        ids = found.get("ids") or []
+        if not ids:
+            return None
+        documents = found.get("documents") or []
+        metadatas = found.get("metadatas") or []
+        metadata = _metadata_at(metadatas, 0)
+        return _record(
+            str(ids[0]),
+            str(metadata.get("kind") or DEFAULT_KIND),
+            str(documents[0] if documents else ""),
+            metadata,
+        )
+
     def recall(
         self,
         query: str,
@@ -305,6 +351,28 @@ def _first(value: Any) -> list[Any]:
         return []
     first = value[0]
     return list(first) if first else []
+
+
+def _metadata_at(metadatas: Any, index: int) -> dict[str, Any]:
+    """The metadata dict at ``index``, or an empty dict when Chroma returned none."""
+    if not metadatas or index >= len(metadatas):
+        return {}
+    return dict(metadatas[index] or {})
+
+
+def _record(
+    record_id: str, kind: str, content: str, metadata: dict[str, Any]
+) -> dict[str, Any]:
+    """The public record shape shared by ``list_records`` and ``get_record``."""
+    return {
+        "id": record_id,
+        "kind": kind,
+        "content": content,
+        "ts": str(metadata.get("ts") or ""),
+        "updated_ts": str(metadata.get("updated_ts") or ""),
+        "source_task_id": str(metadata.get("source_task_id") or ""),
+        "source_run_id": str(metadata.get("source_run_id") or ""),
+    }
 
 
 def _stamp() -> str:

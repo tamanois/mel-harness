@@ -105,6 +105,7 @@ run/resume/review commands lives in `commands.md`.
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
+| `scripts/memory_cli.py` | Manual global-memory browser CLI (`list` / `get` / `recall` / `add` / `update` / `delete`); reads the same settings as the agent |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
@@ -123,6 +124,7 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | Provider behaviour (kwargs, normalization, a new client method) | `client/llm_client.py`; guard policy goes in `client/tool_loop.py` |
 | A setting | a field in `core/config.py` **and** a documented key in `.env.example` |
 | A CLI entry point | `cli/`, with `sys.path` bootstrapping like the existing scripts |
+| A manual maintenance script | `scripts/`, with `sys.path` bootstrapping like the CLI entry points |
 | Cross-cutting helper (formatting, logging, banners, text) | `core/` |
 | A demo runner | `demo/`, dispatched from `cli/demo.py` |
 | Planning-phase behaviour (plan naming, plan file I/O, planner agent, executor addendum) | `agents/planner.py`; mode dispatch stays in `cli/run_agent.py` |
