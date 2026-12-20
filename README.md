@@ -129,15 +129,22 @@ The agent can reuse a library of durable skills: self-contained folders under
 `LLM_AGENT_DIR/skills/` (`LLM_AGENT_SKILLS_DIR`), each with a `SKILL.md` carrying a small
 `name:`/`description:` frontmatter plus any `scripts/` and `references/` files the procedure needs.
 Skills are for repeatable procedures — they are not a task journal. Hand-written folders are picked
-up automatically; nothing needs registration. Enable the library with
-`LLM_AGENT_SKILLS=true`.
+up automatically; nothing needs registration. The library is on by default
+(`LLM_AGENT_SKILLS=true`; set `false` to disable it). The embedding index lives beside the library
+at `LLM_AGENT_DIR/skills-index/` — never inside it, so the library holds only skill folders; a
+legacy in-root `.index/` directory is migrated out on first open.
 
 Two tools expose it. `skills(list|search|read)` is read-only and offered to the executor, planner
 and task reviewer: search runs a hybrid text + embedding query and read returns a bounded window of
 one file from a skill's folder. `save_skill` is executor-only and delegation-shaped — its handler
 runs a dedicated skill-author sub-agent that writes the skill, bundles reusable scripts and **tests
 them** (the author's `exec_command` inherits the run's `LLM_AGENT_EXEC_MODE`, confined to the skills
-directory) before reporting back. The executor is told to reach for it only when it just completed
+directory) before reporting back. The author's file-tools root is the library itself: a skill is
+written as `<name>/SKILL.md`, never under a `skills/` wrapper, and dot-prefixed directories are
+off-limits. After the author returns, `save_skill` verifies the library against a before/after scan
+and adds a `summary` (what was created/updated), `changes`, the author's `feedback`, and a `hint`
+when the library did not change or a layout problem (nested folder, stray entry, name mismatch) is
+found. The executor is told to reach for `save_skill` only when it just completed
 a procedure likely to occur or be asked again — never for one-off work. `LLM_AGENT_SKILL_CREATION=off`
 drops `save_skill` and keeps only the read-only side. Recall and dedupe are tuned with
 `LLM_AGENT_SKILL_RECALL_K`, `LLM_AGENT_SKILL_RECALL_MAX_CHARS`, `LLM_AGENT_SKILL_DEDUPE_THRESHOLD`

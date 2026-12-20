@@ -459,8 +459,9 @@ def build_toolset(
         and gate.may_build("save_skill")
     ):
         # Skill authoring is a delegation, not a tool of the executor: the author
-        # sub-agent writes inside the skills library and tests its scripts in place.
-        parts.append(save_skill_tool(_skill_author(settings, skills)))
+        # sub-agent writes inside the skills library and tests its scripts in place;
+        # the handler verifies the library afterwards (summary/changes/hint).
+        parts.append(save_skill_tool(_skill_author(settings, skills), skills))
     if state_target and gate.may_build("tick_checklist_item", "checklist_status"):
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.

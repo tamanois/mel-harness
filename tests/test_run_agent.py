@@ -783,8 +783,15 @@ class SkillsWiringTests(unittest.TestCase):
         self.assertIn("skills", toolset.names)
         self.assertNotIn("save_skill", toolset.names)
 
-    def test_skills_are_off_by_default(self) -> None:
-        self.assertIsNone(run_agent._skills(_settings(llm_agent_dir=self.agent_dir)))
+    def test_skills_are_on_by_default(self) -> None:
+        store = run_agent._skills(_settings(llm_agent_dir=self.agent_dir))
+
+        self.assertIsInstance(store, SkillStore)
+
+    def test_skills_can_be_switched_off(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=False)
+
+        self.assertIsNone(run_agent._skills(settings))
 
     def test_disabled_skills_is_not_opened(self) -> None:
         settings = _settings(llm_agent_skills=True, llm_agent_tool_disabled="skills,save_skill")

@@ -257,6 +257,58 @@ class SkillStoreTests(unittest.TestCase):
 
         self.assertTrue(result["results"][0]["near_duplicate"])
 
+    def test_the_index_lives_outside_the_library_root(self) -> None:
+        store = _store(self.root)
+
+        self.assertEqual(store.index_path, self.root.parent / "skills-index")
+        self.assertFalse((self.root / ".index").exists())
+
+    def test_a_legacy_in_root_index_is_migrated(self) -> None:
+        legacy = self.root / ".index"
+        legacy.mkdir(parents=True)
+        (legacy / "marker").write_text("old index", encoding="utf-8")
+
+        store = _store(self.root)
+
+        self.assertFalse(legacy.exists())
+        self.assertTrue((store.index_path / "marker").is_file())
+
+    def test_a_legacy_index_is_left_when_a_new_one_exists(self) -> None:
+        store = _store(self.root)  # creates the sibling index directory
+        (store.index_path / "marker").write_text("new", encoding="utf-8")
+        legacy = self.root / ".index"
+        legacy.mkdir(parents=True)
+
+        again = _store(self.root)
+
+        self.assertTrue(legacy.is_dir())
+        self.assertEqual((again.index_path / "marker").read_text(encoding="utf-8"), "new")
+
+    def test_layout_problems_flags_nested_stray_and_mismatched_names(self) -> None:
+        _write_skill(self.root, "alpha", name="alpha")
+        _write_skill(self.root, "beta", name="gamma")
+        nested = self.root / "skills" / "omega"
+        nested.mkdir(parents=True)
+        (nested / "SKILL.md").write_text(
+            "---\nname: omega\ndescription: One level too deep.\n---\n", encoding="utf-8"
+        )
+        (self.root / "notes.txt").write_text("hello", encoding="utf-8")
+        (self.root / "empty-thing").mkdir()
+
+        problems = _store(self.root).layout_problems()
+
+        self.assertTrue(any("one level too deep" in problem for problem in problems))
+        self.assertTrue(any("stray file" in problem for problem in problems))
+        self.assertTrue(any("empty-thing" in problem for problem in problems))
+        self.assertTrue(
+            any("beta/" in problem and "gamma" in problem for problem in problems)
+        )
+
+    def test_layout_problems_is_clean_for_a_well_formed_library(self) -> None:
+        _write_skill(self.root, "alpha", name="alpha")
+
+        self.assertEqual(_store(self.root).layout_problems(), [])
+
 
 class SkillsToolTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -283,11 +335,17 @@ class SkillsToolTests(unittest.TestCase):
 
 
 class SaveSkillToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "skills"
+        self.store = _store(self.root)
+
     def test_objective_and_context_are_required(self) -> None:
         with self.assertRaises(ValueError):
-            save_skill(lambda prompt: "", "   ", "context")
+            save_skill(lambda prompt: "", self.store, "   ", "context")
         with self.assertRaises(ValueError):
-            save_skill(lambda prompt: "", "objective", "")
+            save_skill(lambda prompt: "", self.store, "objective", "")
 
     def test_the_prompt_carries_the_objective_and_the_method(self) -> None:
         seen: list[str] = []
@@ -296,7 +354,7 @@ class SaveSkillToolTests(unittest.TestCase):
             seen.append(prompt)
             return "created alpha"
 
-        result = save_skill(runner, "Compress images", "Use scripts/compress.sh with --keep")
+        result = save_skill(runner, self.store, "Compress images", "Use scripts/compress.sh with --keep")
 
         prompt = skill_author_prompt("Compress images", "Use scripts/compress.sh with --keep")
         # The handler builds the same prompt the wiring shows.
@@ -305,10 +363,14 @@ class SaveSkillToolTests(unittest.TestCase):
         self.assertEqual(seen[0], prompt)
         self.assertEqual(result["feedback"], "created alpha")
         self.assertFalse(result["truncated"])
+        # The author wrote nothing, so the verified summary says so and hints.
+        self.assertEqual(result["summary"], "no change to the skills library")
+        self.assertIn("did not change", result["hint"])
 
     def test_a_stopped_author_reports_truncation_with_a_hint(self) -> None:
         result = save_skill(
             lambda prompt: FakeRunResult("partial", status="failed", stop_reason="max_agent_loop"),
+            self.store,
             "objective",
             "context",
         )
@@ -317,8 +379,59 @@ class SaveSkillToolTests(unittest.TestCase):
         self.assertIn("hint", result)
         self.assertEqual(result["tool_calls"], 3)
 
+    def test_a_created_skill_is_reported_as_a_verified_summary(self) -> None:
+        def runner(prompt: str) -> str:
+            _write_skill(self.root, "alpha", name="alpha")
+            (self.root / "alpha" / "scripts").mkdir()
+            (self.root / "alpha" / "scripts" / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            self.store.refresh()
+            return "created alpha"
+
+        result = save_skill(runner, self.store, "Alpha thing", "Do the alpha thing")
+
+        self.assertEqual(result["summary"], "created alpha (alpha/, 2 files)")
+        self.assertEqual([item["dir"] for item in result["changes"]["created"]], ["alpha"])
+        self.assertEqual(result["changes"]["updated"], [])
+        self.assertNotIn("hint", result)
+
+    def test_an_updated_skill_is_flagged_not_created(self) -> None:
+        _write_skill(self.root, "alpha", name="alpha")
+        self.store.refresh()
+
+        def runner(prompt: str) -> str:
+            (self.root / "alpha" / "SKILL.md").write_text(
+                "---\nname: alpha\ndescription: Refined description.\n---\n# Steps\nRefined.\n",
+                encoding="utf-8",
+            )
+            self.store.refresh()
+            return "refined alpha"
+
+        result = save_skill(runner, self.store, "Alpha thing", "Do the alpha thing")
+
+        self.assertEqual([item["dir"] for item in result["changes"]["updated"]], ["alpha"])
+        self.assertEqual(result["changes"]["created"], [])
+        self.assertIn("updated alpha", result["summary"])
+        self.assertNotIn("hint", result)
+
+    def test_a_misplaced_author_is_caught_by_the_layout_check(self) -> None:
+        def runner(prompt: str) -> str:
+            # The classic mistake: one directory too deep.
+            nested = self.root / "skills" / "alpha"
+            nested.mkdir(parents=True)
+            (nested / "SKILL.md").write_text(
+                "---\nname: alpha\ndescription: Mis-placed.\n---\nbody\n", encoding="utf-8"
+            )
+            self.store.refresh()
+            return "created skills/alpha"
+
+        result = save_skill(runner, self.store, "Alpha thing", "Do the alpha thing")
+
+        self.assertEqual(result["summary"], "no change to the skills library")
+        self.assertIn("one level too deep", result["hint"])
+        self.assertIn("did not change", result["hint"])
+
     def test_the_toolset_binds_the_handler(self) -> None:
-        toolset = save_skill_tool(lambda prompt: "done")
+        toolset = save_skill_tool(lambda prompt: "done", self.store)
 
         self.assertEqual(toolset.names, ("save_skill",))
         self.assertEqual(set(SAVE_SKILL_TOOL["function"]["parameters"]["required"]), {"objective", "context"})
@@ -364,6 +477,16 @@ class SkillAuthorAgentTests(unittest.TestCase):
         self.assertNotIn(
             skill_author.SKILL_AUTHOR_TOOL_INSTRUCTIONS["exec_command"], agent.instructions
         )
+
+    def test_instructions_teach_the_library_root_and_dot_dir_rules(self) -> None:
+        instructions = skill_author.SKILL_AUTHOR_INSTRUCTIONS
+        prompt = skill_author_prompt("objective", "context")
+
+        for text in (instructions, prompt):
+            self.assertIn("root IS the skills library", text)
+            self.assertIn("never prefix paths with", text)
+        self.assertIn("dot-prefixed", instructions)
+        self.assertIn("at the library root", prompt)
 
 
 if __name__ == "__main__":

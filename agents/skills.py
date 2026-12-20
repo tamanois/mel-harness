@@ -8,6 +8,9 @@ which gets file tools rooted at this directory.
 
 Retrieval is hybrid: a text scan over the manifest reconciled with an embedding
 query over ``name + description`` in a dedicated Chroma index (never global memory).
+The index lives OUTSIDE the library root (default: ``<library>-index`` beside it),
+so the library itself holds only skill folders; a pre-relocation ``.index``
+directory inside a library is migrated on first open.
 The manifest is rescanned on construction, so hand-written skill folders need no
 registration, and through :meth:`refresh` after an author writes a skill. Embedding
 or index failures degrade the search to text-only with a WARNING; they never fail a
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +33,8 @@ from tools.files.paths import PathSandbox
 LOGGER = logging.getLogger(__name__)
 
 COLLECTION_NAME = "skills"
-#: Directory (inside the skills dir) holding the embedding index.
+#: Legacy directory (inside the skills dir) that used to hold the embedding
+#: index; kept only to migrate existing libraries out of the library root.
 INDEX_DIR = ".index"
 #: Skills files are listed at most so a listing stays a bounded manifest entry.
 MAX_SKILL_FILES = 100
@@ -50,6 +55,7 @@ class SkillStore:
         path: str | Path,
         *,
         embedding_function: Any | None = None,
+        index_path: str | Path | None = None,
         recall_k: int = 5,
         recall_max_chars: int = 10_000,
         dedupe_threshold: float = 0.90,
@@ -59,6 +65,12 @@ class SkillStore:
         self.recall_k = max(1, int(recall_k))
         self.recall_max_chars = max(0, int(recall_max_chars))
         self.dedupe_threshold = float(dedupe_threshold)
+        # The index lives OUTSIDE the library root by default (<name>-index beside
+        # it): the skill-author sub-agent gets the library as its file root, and an
+        # index inside it reads as part of the library structure.
+        self.index_path = (
+            Path(index_path) if index_path else self.path.parent / f"{self.path.name}-index"
+        )
         self._sandbox = PathSandbox(self.path)
         self._skills: dict[str, dict[str, Any]] = {}
         self._collection: Any | None = None
@@ -181,6 +193,72 @@ class SkillStore:
         LOGGER.info("skills library refreshed count=%d dir=%s", len(self._skills), self.path)
         return {"action": "refresh", "count": len(self._skills)}
 
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """The manifest's identity per folder, for change detection around authoring."""
+        return {
+            folder: {
+                "name": entry["name"],
+                "dir": folder,
+                "mtime": entry["mtime"],
+                "files": list(entry["files"]),
+            }
+            for folder, entry in self._skills.items()
+        }
+
+    def layout_problems(self) -> list[str]:
+        """Read-only structural check of the library root (never raises).
+
+        Reports the shape mistakes that keep a folder out of the manifest: a
+        ``SKILL.md`` one level too deep (``<dir>/<name>/SKILL.md``), top-level
+        entries that are not scannable skill folders, and a frontmatter ``name``
+        that does not match its folder name.
+        """
+        problems: list[str] = []
+        try:
+            entries = sorted(self.path.iterdir())
+        except OSError as exc:
+            LOGGER.warning("skills layout check failed (%s)", exc)
+            return problems
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if not entry.is_dir():
+                problems.append(f"stray file at the library root: {entry.name}")
+                continue
+            skill_md = entry / "SKILL.md"
+            if skill_md.is_file():
+                self._check_frontmatter_name(entry, problems)
+                continue
+            nested = False
+            try:
+                children = sorted(entry.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if child.is_dir() and (child / "SKILL.md").is_file():
+                    nested = True
+                    problems.append(
+                        f"nested skill folder: {entry.name}/{child.name}/SKILL.md is one "
+                        f"level too deep; move it to {child.name}/SKILL.md at the library root"
+                    )
+            if not nested:
+                problems.append(f"directory without SKILL.md at the library root: {entry.name}/")
+        return problems
+
+    def _check_frontmatter_name(self, folder: Path, problems: list[str]) -> None:
+        """Flag a frontmatter ``name`` that disagrees with the folder name."""
+        try:
+            with (folder / "SKILL.md").open("rb") as handle:
+                head = handle.read(_FRONTMATTER_SCAN_BYTES)
+            name, _ = _parse_frontmatter(head.decode("utf-8", errors="replace"))
+        except OSError:
+            return
+        if name and name != folder.name:
+            problems.append(
+                f"skill folder {folder.name}/ declares name '{name}'; rename one so "
+                "the folder and the frontmatter agree"
+            )
+
     # ---------------------------------------------------------------- private
 
     def _find(self, name: str) -> dict[str, Any]:
@@ -226,21 +304,47 @@ class SkillStore:
             from chromadb.config import Settings as ChromaSettings
             from chromadb.utils import embedding_functions
 
-            index_dir = self.path / INDEX_DIR
+            self._migrate_legacy_index()
+            index_dir = self.index_path
             index_dir.mkdir(parents=True, exist_ok=True)
             client = chromadb.PersistentClient(
                 path=str(index_dir),
                 settings=ChromaSettings(anonymized_telemetry=False),
             )
+            # Any: Chroma's own default function is untyped against its generic protocol.
+            collection_function: Any = (
+                embedding_function or embedding_functions.DefaultEmbeddingFunction()
+            )
             self._collection = client.get_or_create_collection(
                 COLLECTION_NAME,
-                embedding_function=embedding_function
-                or embedding_functions.DefaultEmbeddingFunction(),
+                embedding_function=collection_function,
                 metadata={"hnsw:space": "cosine"},
             )
         except Exception as exc:  # noqa: BLE001 - search degrades to text-only
             self._collection = None
             LOGGER.warning("skills embedding index unavailable (%s); search is text-only", exc)
+
+    def _migrate_legacy_index(self) -> None:
+        """Move a pre-relocation ``<library>/.index/`` out of the library root."""
+        legacy = self.path / INDEX_DIR
+        if not legacy.is_dir():
+            return
+        if self.index_path.exists():
+            LOGGER.warning(
+                "stale legacy skills index ignored at %s (a new index is at %s)",
+                legacy,
+                self.index_path,
+            )
+            return
+        try:
+            shutil.move(str(legacy), str(self.index_path))
+            LOGGER.info("skills index migrated %s -> %s", legacy, self.index_path)
+        except (OSError, shutil.Error) as exc:
+            LOGGER.warning(
+                "skills index migration failed (%s); starting a fresh index at %s",
+                exc,
+                self.index_path,
+            )
 
     def _sync_index(self) -> None:
         """Upsert new/changed skills and delete ids the folder no longer holds."""
