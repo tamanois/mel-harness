@@ -20,6 +20,7 @@ from chromadb.api.types import EmbeddingFunction  # noqa: E402
 from core.config import Settings  # noqa: E402
 from tools.skill import (  # noqa: E402
     SAVE_SKILL_TOOL,
+    SKILLS_INSTRUCTIONS,
     SKILLS_TOOL,
     save_skill,
     save_skill_tool,
@@ -180,6 +181,22 @@ class SkillStoreTests(unittest.TestCase):
         self.assertEqual(len(result["content"].splitlines()), 5)
         self.assertNotIn("line 10", result["content"])
 
+    def test_skill_results_carry_the_absolute_skill_dir(self) -> None:
+        _write_skill(self.root, "alpha", name="alpha")
+        store = _store(self.root)
+        expected = str((self.root / "alpha").resolve())
+
+        listed = store.list_skills()["skills"][0]
+        searched = next(
+            item for item in store.search("alpha")["results"] if item["name"] == "alpha"
+        )
+        read = store.read_skill("alpha")
+
+        self.assertTrue(Path(expected).is_absolute())
+        self.assertEqual(listed["skill_dir"], expected)
+        self.assertEqual(searched["skill_dir"], expected)
+        self.assertEqual(read["skill_dir"], expected)
+
     def test_read_rejects_paths_escaping_the_skill_folder(self) -> None:
         _write_skill(self.root, "alpha", name="alpha")
 
@@ -331,7 +348,9 @@ class SkillsToolTests(unittest.TestCase):
         toolset = skills_tool(self.store)
 
         self.assertEqual(toolset.names, (SKILLS_TOOL["function"]["name"],))
-        self.assertEqual(toolset.handlers["skills"](action="list")["count"], 1)
+        listed = toolset.handlers["skills"](action="list")
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["skills"][0]["skill_dir"], str((self.root / "alpha").resolve()))
 
 
 class SaveSkillToolTests(unittest.TestCase):
@@ -487,6 +506,21 @@ class SkillAuthorAgentTests(unittest.TestCase):
             self.assertIn("never prefix paths with", text)
         self.assertIn("dot-prefixed", instructions)
         self.assertIn("at the library root", prompt)
+
+
+class SkillsPromptTests(unittest.TestCase):
+    def test_skills_instructions_name_skill_dir_and_ban_filesystem_search(self) -> None:
+        self.assertIn("skill_dir", SKILLS_INSTRUCTIONS)
+        self.assertIn("<skill_dir>", SKILLS_INSTRUCTIONS)
+        self.assertIn("Never search the filesystem", SKILLS_INSTRUCTIONS)
+
+    def test_the_skills_tool_description_mentions_skill_dir(self) -> None:
+        self.assertIn("skill_dir", SKILLS_TOOL["function"]["description"])
+
+    def test_author_instructions_require_the_portable_placeholder(self) -> None:
+        instructions = skill_author.SKILL_AUTHOR_INSTRUCTIONS
+        self.assertIn("<skill_dir>", instructions)
+        self.assertIn("never hardcode", instructions)
 
 
 if __name__ == "__main__":

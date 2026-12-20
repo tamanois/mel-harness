@@ -348,13 +348,21 @@ def approval_silent_message(request: dict[str, Any]) -> Notification:
     )
 
 
-def outcome_message(task_id: str, status: str, elapsed_seconds: float | None) -> Notification:
-    """End-of-run notice: task id, status and how long the run took."""
+def outcome_message(
+    task_id: str,
+    status: str,
+    elapsed_seconds: float | None,
+    summary: str = "",
+) -> Notification:
+    """End-of-run notice: task id, status, duration and a short result summary."""
     event = EVENT_COMPLETION if status == "completed" else EVENT_FAILURE
+    message = f"{task_id} · {format_duration(elapsed_seconds)}"
+    if summary:
+        message = f"{message}\n{_clean(summary)}"
     return Notification(
         event=event,
         title=f"Agent run {status}",
-        message=f"{task_id} · {format_duration(elapsed_seconds)}",
+        message=message,
         critical=event_critical(event),
     )
 

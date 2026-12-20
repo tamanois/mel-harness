@@ -293,14 +293,12 @@ def wrap_screenshot(
 #: so a run that disables the tool never receives this text. Exploration is
 #: delegated so raw snapshots and screenshots never enter the executor's transcript.
 BROWSER_DELEGATION_INSTRUCTIONS = (
-    "For browsing, interacting with, or verifying a website or UI, call browser_explore "
-    "with the objective and the starting URL. Keep each objective small to medium and focused: one "
-    "page or one check per call, and split a large or multi-page task into several "
-    "browser_explore calls instead of one broad request. Pass context only with facts the "
-    "sub-agent cannot discover for itself (prior findings, expected values, what the app "
-    "is); do not dump the conversation. It drives a real browser in a sub-agent and returns "
-    "a report with screenshot paths and evidence ids; do not claim visual verification from "
-    "a fetch or an accessibility snapshot alone."
+    "For browsing, testing or verifying a website or UI, call browser_explore with the "
+    "objective and starting URL. Keep each call to one page or one check, splitting larger "
+    "tasks into several calls. Pass context only with facts the sub-agent cannot discover "
+    "itself; it drives a real browser and returns a report with screenshot paths and "
+    "evidence ids. Do not claim visual verification from a fetch or accessibility snapshot "
+    "alone."
 )
 
 BROWSER_EXPLORE_TOOL: dict[str, Any] = {
@@ -310,8 +308,8 @@ BROWSER_EXPLORE_TOOL: dict[str, Any] = {
         "description": (
             "Delegate a browser exploration to a sub-agent that drives a real browser "
             "(navigate, click, fill, screenshot) and verifies what it sees with a vision "
-            "model. Use it to test or verify a site or UI. Only the report and its evidence "
-            "ids (screenshot paths) come back, so the caller's context stays small."
+            "model. Use it to test or verify a site or UI; only the report and its evidence "
+            "ids (screenshot paths) come back."
         ),
         "parameters": {
             "type": "object",

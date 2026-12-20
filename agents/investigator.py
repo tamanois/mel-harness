@@ -33,29 +33,18 @@ INVESTIGATOR_POLICY = ToolPolicy(allow=frozenset(INVESTIGATOR_TOOL_NAMES))
 #: fragments in :data:`INVESTIGATOR_TOOL_INSTRUCTIONS`.
 INVESTIGATOR_INSTRUCTIONS = (
     "You are an investigation sub-agent. Answer the objective using only the read-only tools "
-    "offered to you. "
-    "Read the sources you need instead of guessing. Reply in short sections: '## Findings' as "
-    "bullets, and '## Open questions' as bullets when something is unresolved. Cite the file path "
-    "or evidence id for each finding. "
-    "If you approach your turn budget, stop calling tools and reply with the findings so far. "
-    "Do not edit or create files."
+    "offered to you; read the sources you need instead of guessing. Reply in short sections: "
+    "'## Findings' as bullets, and '## Open questions' when something is unresolved; cite the "
+    "file path or evidence id for each finding. If you approach your turn budget, stop calling "
+    "tools and reply with the findings so far. Do not edit or create files."
 )
 
 #: Tool-specific prompt text, included only while the tool is offered.
 INVESTIGATOR_TOOL_INSTRUCTIONS: dict[str, str] = {
     "list_files": (
-        "Use list_files to see what a directory contains before opening files. Evidence ids "
-        "are exact filenames under .task/evidence/; never guess one — list that directory if "
-        "unsure."
+        "Evidence ids are exact filenames under .task/evidence/; never guess one — list that "
+        "directory if unsure."
     ),
-    "search_names": (
-        "Use search_names to locate files by name; match='glob' accepts a shell-style pattern."
-    ),
-    "search_content": (
-        "Use search_content to find information inside text files; include narrows the scan "
-        "to matching paths."
-    ),
-    "read_file": "Use read_file to read a bounded window of a file.",
     "web_search": "Use web_search for facts you cannot verify locally.",
     "web_fetch": "Fetch retrieved pages with web_fetch before relying on their content.",
     "browser_fetch": "Use browser_fetch for pages that need a real browser to render.",

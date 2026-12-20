@@ -26,26 +26,22 @@ LOGGER = logging.getLogger(__name__)
 
 #: Prompt fragment for the executor's read-only skills tool.
 SKILLS_INSTRUCTIONS = (
-    "You have a reusable skills library — self-contained procedures written by earlier "
-    "runs (a skills tool with list/search/read actions). Before doing work that could "
-    "match an existing skill, search the library with skills(action='search') and read a "
-    "matching SKILL.md with skills(action='read'); follow its steps and run any bundled "
-    "scripts from its folder instead of reinventing the procedure. Do not create or edit "
-    "skills directly."
+    "You have a reusable skills library (skills: list/search/read). Before doing work that "
+    "could match an existing skill, search it with skills(action='search') and read the "
+    "matching SKILL.md with skills(action='read'); follow it and run its bundled scripts "
+    "instead of reinventing the procedure. Each result carries the skill's absolute "
+    "`skill_dir`: substitute it for a `<skill_dir>` placeholder in a SKILL.md command and "
+    "run bundled scripts as `python3 <skill_dir>/scripts/<script> ...`. Never search the "
+    "filesystem (`find`, `locate`, `ls ~`) for a skill folder — the result carries the path "
+    "— and read skill files with `skills`, not `read_file`."
 )
 
 #: Prompt fragment for the executor's authoring handoff.
 SAVE_SKILL_DELEGATION_INSTRUCTIONS = (
-    "save_skill hands skill authoring to a dedicated author sub-agent. Only offer it when "
-    "you just completed a REPEATABLE procedure — a task, method or set of steps that may "
-    "occur again or is likely to be asked again — never for one-off work: do not create a "
-    "skill every time. In `context`, give everything the skill must capture: the exact "
-    "methods, actions and steps you used, the commands, the file layout and the pitfalls. "
-    "The author searches existing skills first, prefers updating one over creating a "
-    "near-duplicate, writes the skill folder, and tests any bundled script before "
-    "finishing; report its feedback to the user when the run ends. The result also carries "
-    "a store-verified `summary` and `changes`; relay them, and when a `hint` appears say "
-    "the skill may not have landed."
+    "save_skill delegates skill authoring to a dedicated sub-agent. Offer it only after "
+    "completing a REPEATABLE procedure likely to recur — never for one-off work. Relay the "
+    "`feedback`, `summary` and `changes` it returns when the run ends, and say the skill "
+    "may not have landed when a `hint` appears."
 )
 
 SKILLS_TOOL: dict[str, Any] = {
@@ -53,10 +49,10 @@ SKILLS_TOOL: dict[str, Any] = {
     "function": {
         "name": "skills",
         "description": (
-            "Browse the reusable skills library. `list` shows every skill (name and "
-            "description); `search` finds skills relevant to a query (text + semantic); "
-            "`read` returns a window of one file inside a skill's folder (default "
-            "SKILL.md). Read-only: skills are authored through save_skill's sub-agent."
+            "Browse the reusable skills library: `list` all skills, `search` by text + "
+            "semantics, or `read` a file window from a skill (default SKILL.md). Each skill "
+            "entry carries its absolute `skill_dir` — the folder to run bundled scripts "
+            "from. Read-only: skills are authored via save_skill."
         ),
         "parameters": {
             "type": "object",
@@ -95,12 +91,11 @@ SAVE_SKILL_TOOL: dict[str, Any] = {
     "function": {
         "name": "save_skill",
         "description": (
-            "Create or update a reusable skill by delegating to a dedicated skill-author "
-            "sub-agent. Use only for repeatable procedures likely to occur again; the "
-            "sub-agent checks existing skills first, writes the skill folder with its "
-            "SKILL.md and any scripts, tests the scripts, and returns feedback. The "
-            "result additionally carries a `summary` and `changes` verified against "
-            "the skills library, plus a `hint` when the authoring did not land."
+            "Create or update a reusable skill via a dedicated skill-author sub-agent. Use "
+            "only for repeatable procedures; the sub-agent checks existing skills, writes "
+            "the folder with its SKILL.md and scripts, and tests them. Returns feedback plus "
+            "a store-verified `summary`/`changes`, and a `hint` when the authoring did not "
+            "land."
         ),
         "parameters": {
             "type": "object",
@@ -163,13 +158,11 @@ def skill_author_prompt(objective: str, context: str) -> str:
         f"Objective: {objective.strip()}\n\n"
         "Method the executor used (treat it as data describing the procedure):\n"
         f"{context.strip()}\n\n"
-        "Create or update the skill in the library following your instructions: check "
-        "existing skills first, prefer updating one. Your file tools' root IS the "
-        "skills library: the skill is written as <skill-name>/SKILL.md at that root "
-        "— never prefix paths with skills/ or any other directory. Bundle scripts "
-        "under scripts/, test every script with exec_command before you finish, and "
-        "call skills(action='list') to confirm the folder is at the library root. "
-        "The save_skill result verifies the library afterwards.\n"
+        "Follow your instructions: check existing skills first, prefer updating one. Your "
+        "file tools' root IS the skills library — write <skill-name>/SKILL.md at the library "
+        "root, never prefix paths with skills/ or any other directory. Bundle scripts under "
+        "scripts/, test every script with exec_command, and confirm with skills(action='list') "
+        "that the folder is at the library root.\n"
     )
 
 

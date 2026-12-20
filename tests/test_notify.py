@@ -63,6 +63,22 @@ class RaisingChannel:
         self.closed_with.append(timeout)
 
 
+class FakeDesktopChannel:
+    """A desktop-channel stand-in so unit tests never touch the real OS desktop."""
+
+    name = "desktop"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.sent: list[Notification] = []
+        self.closed = False
+
+    def send(self, notification: Notification) -> None:
+        self.sent.append(notification)
+
+    def close(self, timeout: float = 2.0) -> None:
+        self.closed = True
+
+
 def _note(event: str = EVENT_FAILURE, title: str = "t", message: str = "m") -> Notification:
     return Notification(event=event, title=title, message=message)
 
@@ -181,6 +197,13 @@ class MessageBuilderTest(unittest.TestCase):
         self.assertTrue(failed.critical)
         self.assertEqual(aborted.event, EVENT_FAILURE)
 
+    def test_outcome_message_appends_a_short_summary(self) -> None:
+        done = notify.outcome_message("t", "completed", 12.0, "Wrote report.md from sales.csv")
+        self.assertIn("Wrote report.md from sales.csv", done.message)
+        self.assertTrue(done.message.startswith("t · "))
+        plain = notify.outcome_message("t", "completed", 12.0)
+        self.assertNotIn("\n", plain.message)  # no summary means no trailing blank line
+
 
 class ParseEventsTest(unittest.TestCase):
     def test_empty_means_every_event_is_allowed(self) -> None:
@@ -207,7 +230,9 @@ class BuildNotifierTest(unittest.TestCase):
         self.assertFalse(n.active)
 
     def test_on_mode_builds_one_desktop_channel(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            notify, "DesktopChannel", FakeDesktopChannel
+        ):
             n = notify.build_notifier(_settings(notify_enabled="on", notify_min_seconds=0))
         self.assertTrue(n.active)
         self.assertEqual([c.name for c in n._channels], ["desktop"])
@@ -219,16 +244,21 @@ class DesktopChannelTest(unittest.TestCase):
     def test_send_drops_when_the_queue_is_full(self) -> None:
         blocker = threading.Event()
         channel = DesktopChannel(maxsize=1)
-        try:
-            with mock.patch.object(DesktopChannel, "_deliver", side_effect=lambda n: bool(blocker.wait(5))):
+        # Keep ``_deliver`` mocked until the channel is closed: the worker may still be
+        # holding a queued notice at shutdown, and a restored real ``_deliver`` would pop
+        # a desktop notification during the test run.
+        with mock.patch.object(
+            DesktopChannel, "_deliver", side_effect=lambda n: bool(blocker.wait(5))
+        ):
+            try:
                 channel.send(_note(title="first"))  # worker picks this up and blocks in _deliver
                 with self.assertLogs("core.notify", level="WARNING") as logs:
                     for index in range(10):
                         channel.send(_note(title=f"flood {index}"))
-            self.assertTrue(any("queue full" in line for line in logs.output))
-        finally:
-            blocker.set()
-            channel.close(timeout=2)
+                self.assertTrue(any("queue full" in line for line in logs.output))
+            finally:
+                blocker.set()
+                channel.close(timeout=2)
 
     def test_broken_delivery_disables_the_channel(self) -> None:
         channel = DesktopChannel(maxsize=4)

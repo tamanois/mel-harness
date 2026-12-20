@@ -100,6 +100,7 @@ class SkillStore:
                 "name": entry["name"],
                 "description": entry["description"],
                 "dir": entry["dir"],
+                "skill_dir": self._skill_dir(entry),
                 "files": entry["files"],
             }
             for entry in sorted(self._skills.values(), key=lambda item: item["name"])
@@ -122,6 +123,7 @@ class SkillStore:
             "action": "read",
             "name": entry["name"],
             "dir": entry["dir"],
+            "skill_dir": self._skill_dir(entry),
             "files": entry["files"],
             **result,
         }
@@ -175,6 +177,7 @@ class SkillStore:
                 {
                     "name": entry["name"],
                     "dir": entry["dir"],
+                    "skill_dir": self._skill_dir(entry),
                     "description": description,
                     "files": entry["files"],
                     "score": round(score, 4),
@@ -260,6 +263,10 @@ class SkillStore:
             )
 
     # ---------------------------------------------------------------- private
+
+    def _skill_dir(self, entry: dict[str, Any]) -> str:
+        """The skill folder as an absolute path, for running its bundled scripts."""
+        return str((self.path / entry["dir"]).resolve())
 
     def _find(self, name: str) -> dict[str, Any]:
         wanted = (name or "").strip().lower()

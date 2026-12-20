@@ -22,15 +22,13 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 #: so disabling the tools removes the text as well.
 GLOBAL_MEMORY_INSTRUCTIONS = (
     "You have two separate memories — never confuse them. "
-    "task_working_notes is scratchpad for THIS task only: findings, decisions and open "
-    "questions while you work; it survives context compaction but is not shared across tasks. "
-    "global_memory_remember and global_memory_recall are DURABLE and shared across every run "
-    "and task: user preferences and habits, stable environment facts (OS, tools, paths), "
-    "reusable lessons, and anything else likely to matter across many runs or a lifetime. "
-    "Use global_memory_remember only for what really matters and would still be useful in a "
-    "future run — do not save transient task details or routine progress, and do not save every "
-    "turn. Use global_memory_recall when past knowledge or user context could change how you "
-    "work. Fix an old record with action=update and remove wrong ones with action=forget."
+    "task_working_notes is scratchpad for THIS task only (findings, decisions and open "
+    "questions while you work); it survives compaction but is not shared across tasks. "
+    "global_memory_remember and global_memory_recall are durable and shared across runs: "
+    "user preferences and habits, stable environment facts (OS, tools, paths), reusable "
+    "lessons. Save only what will still matter in a future run — not transient task details "
+    "or every turn — and recall when past knowledge could change how you work. Fix an old "
+    "record with action=update, remove wrong ones with action=forget."
 )
 
 GLOBAL_MEMORY_REMEMBER_TOOL: dict[str, Any] = {
@@ -38,12 +36,10 @@ GLOBAL_MEMORY_REMEMBER_TOOL: dict[str, Any] = {
     "function": {
         "name": "global_memory_remember",
         "description": (
-            "Save, update or forget a durable memory that survives across runs and tasks: "
-            "user preferences and habits, environment facts, reusable lessons, summaries — "
-            "anything useful across many runs or a lifetime. Use sparingly, only for durable "
-            "knowledge; task-scoped notes belong in task_working_notes. `save` stores a new "
-            "fact (or updates a near-duplicate), `update` fixes an existing record by id, "
-            "`forget` removes one."
+            "Save, update or forget a durable memory shared across runs and tasks: user "
+            "preferences and habits, environment facts, reusable lessons. Save sparingly, only "
+            "durable knowledge — task-scoped notes belong in task_working_notes. `save` stores "
+            "(deduping near-duplicates), `update` fixes a record by id, `forget` removes one."
         ),
         "parameters": {
             "type": "object",
@@ -79,9 +75,9 @@ GLOBAL_MEMORY_RECALL_TOOL: dict[str, Any] = {
     "function": {
         "name": "global_memory_recall",
         "description": (
-            "Search the durable cross-run memory for records relevant to a query. Use it when "
-            "past knowledge, user preferences or environment facts could help; it returns only "
-            "the most relevant excerpts."
+            "Search the durable cross-run memory for records relevant to a query; returns the "
+            "most relevant excerpts. Use when past knowledge, preferences or environment facts "
+            "could help."
         ),
         "parameters": {
             "type": "object",

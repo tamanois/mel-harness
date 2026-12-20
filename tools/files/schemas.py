@@ -52,7 +52,7 @@ SEARCH_NAMES_TOOL: dict[str, Any] = {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of matching entries to return.",
+                    "description": "Maximum number of entries.",
                     "default": 50,
                 },
             },
@@ -77,12 +77,12 @@ SEARCH_CONTENT_TOOL: dict[str, Any] = {
                 },
                 "include": {
                     "type": "string",
-                    "description": "Only search files whose relative path matches this shell-style pattern, e.g. '*.md' or 'docs/*.md'. Empty searches every file.",
+                    "description": "Only search files matching this glob pattern, e.g. '*.md' or 'docs/*.md'.",
                     "default": "",
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of matching lines to return.",
+                    "description": "Maximum matching lines.",
                     "default": 20,
                 },
             },
@@ -107,7 +107,7 @@ READ_FILE_TOOL: dict[str, Any] = {
                 },
                 "max_lines": {
                     "type": "integer",
-                    "description": "Maximum number of lines to return.",
+                    "description": "Maximum lines to return.",
                     "default": 200,
                 },
             },
@@ -133,7 +133,7 @@ WRITE_FILE_TOOL: dict[str, Any] = {
                 },
                 "overwrite": {
                     "type": "boolean",
-                    "description": "Replace the file when it already exists. Only set this when replacing the whole file is intended.",
+                    "description": "Replace an existing file (only when replacing the whole file is intended).",
                     "default": False,
                 },
             },

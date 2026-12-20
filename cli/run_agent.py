@@ -123,7 +123,7 @@ DEFAULT_INSTRUCTIONS = (
     "adapt when a tool fails, and stop only when the task is done. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
     "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
-    "Organize your work: create a dedicated folder for this task and keep its files inside it, unless the workspace already contains a folder or files clearly belonging to this task — then reuse them; a resumed task continues in the folder the earlier run used. "
+    "Organize your work: create a dedicated folder for this task and keep its files there, unless the workspace already has a folder or files clearly for this task — reuse them; a resumed task continues in the folder the earlier run used. "
     "Finish with a concise report of the result."
 )
 
@@ -132,58 +132,46 @@ DEFAULT_INSTRUCTIONS = (
 #: names only its own tool, so a disabled tool never leaves a dangling mention.
 EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
     "web_search": (
-        "When asked for actual information or that you may not know, look on the web with "
-        "web_search when it is available."
+        "For facts you may not know, search the web with web_search."
     ),
     "web_fetch": (
-        "Never answer directly from search results: after a search, fetch the content of at "
-        "least the top two results with web_fetch before summarizing."
+        "Never answer from search snippets alone: fetch at least the top two results with "
+        "web_fetch before summarizing."
     ),
     "list_files": (
-        "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are "
-        "unsure, call list_files('.task/evidence') first and copy the returned name."
+        "Evidence ids are exact filenames under .task/evidence/; never guess one — if unsure, "
+        "call list_files('.task/evidence') first and copy the returned name."
     ),
     "search_names": (
-        "Use search_names to locate files by name before opening files; it accepts "
-        "match='glob' (e.g. '*.md')."
+        "Use search_names to find files by name; match='glob' takes a shell-style pattern like "
+        "'*.md'."
     ),
     "search_content": (
-        "Use search_content to locate information inside files before opening them; it "
-        "accepts include='*.md' to narrow the scan."
+        "Use search_content to find text inside files; include='*.md' narrows the scan."
     ),
     "read_file": "Use read_file to read a file before changing it.",
     "edit_file": (
         "Prefer edit_file for targeted line changes instead of rewriting the whole file."
     ),
     "write_file": (
-        "write_file never replaces an existing file: read it and change it in place, or pass "
-        "overwrite=true when replacing the whole file is intended."
+        "write_file never replaces an existing file; use edit_file for a change, or "
+        "overwrite=true to replace it whole."
     ),
     "delete_path": (
         "Never delete a file you did not create unless you have read it and are sure it is "
         "obsolete."
     ),
-    "describe_image": (
-        "When an image must be inspected, call describe_image with its workspace or .task/ "
-        "path, or an http(s) URL, and the purpose; it uses a dedicated vision model and "
-        "returns a description."
-    ),
     "exec_command": (
-        "When a shell command is genuinely needed, use exec_command for quick commands that "
-        "finish in seconds (checks, listings, short scripts); it waits and returns the result. "
-        "Never run a long or server-like command through it; that blocks and loses output. "
-        "Always state a short purpose for every command. A rejected command is a decision, "
-        "not an error: respect it and do not retry it or try to accomplish the same effect "
-        "another way."
+        "Use exec_command for quick shell commands and job for long-running or server-like "
+        "ones; always state a short purpose."
     ),
     "job": (
-        "Use the job tool for anything long or server-like: start it, read new output with "
-        "wait_seconds, and stop it before your final answer."
+        "Use the job tool for long or server-like commands; stop any job you started before "
+        "your final answer."
     ),
     "task_working_notes": (
-        "Record findings, decisions and open questions for this task with the "
-        "task_working_notes tool as you learn them, and read them back when you need context "
-        "you may have lost."
+        "Record findings, decisions and open questions with task_working_notes as you learn "
+        "them; read them back when you need context you lost."
     ),
     "browser_explore": BROWSER_DELEGATION_INSTRUCTIONS,
     "computer_use": COMPUTER_DELEGATION_INSTRUCTIONS,
@@ -1981,6 +1969,7 @@ def _run_goal(
     )
     record_fields: dict[str, Any] = {}
     status = "aborted"
+    summary = ""
     try:
         memory_store = (
             MemoryStore(
@@ -2118,6 +2107,7 @@ def _run_goal(
                     fields=fields,
                 )
                 _report(run)
+                summary = run.text or run.error or ""
                 status = run.status.value
                 return 0 if run.status is RunStatus.COMPLETED else 1
             if mode in ("only", "auto"):
@@ -2208,6 +2198,7 @@ def _run_goal(
             fields=fields,
         )
         _report(run)
+        summary = run.text or run.error or ""
 
         plan_phases: list[tuple[str, RunResult]] = []
         if plan is not None and run.status is RunStatus.COMPLETED:
@@ -2252,7 +2243,9 @@ def _run_goal(
         if notifier is not None:
             # One desktop outcome notice per run, whatever ended it.
             notifier.notify(
-                notify.outcome_message(layout.task_id, status, time.monotonic() - started)
+                notify.outcome_message(
+                    layout.task_id, status, time.monotonic() - started, summary
+                )
             )
 
 
@@ -2292,6 +2285,7 @@ def _review_only(
         fields={**fields, "review_only": True, "task_reviewer_mode": gated},
     )
     status = "aborted"
+    summary = ""
     try:
         plan = _load_existing_plan(
             workspace_settings,
@@ -2376,13 +2370,16 @@ def _review_only(
             status = "failed"
             return 1
         status = phases[-1][1].status.value
+        summary = phases[-1][1].text or phases[-1][1].error or ""
         return 0 if phases[-1][1].status is RunStatus.COMPLETED else 1
     finally:
         run_log.finish_record(record, status=status)
         update_task_manifest(layout, latest_run=record.run_id)
         if notifier is not None:
             notifier.notify(
-                notify.outcome_message(layout.task_id, status, time.monotonic() - started)
+                notify.outcome_message(
+                    layout.task_id, status, time.monotonic() - started, summary
+                )
             )
 
 

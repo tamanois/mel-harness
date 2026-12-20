@@ -136,7 +136,9 @@ legacy in-root `.index/` directory is migrated out on first open.
 
 Two tools expose it. `skills(list|search|read)` is read-only and offered to the executor, planner
 and task reviewer: search runs a hybrid text + embedding query and read returns a bounded window of
-one file from a skill's folder. `save_skill` is executor-only and delegation-shaped — its handler
+one file from a skill's folder. Every skill entry carries its absolute `skill_dir`, which the
+executor substitutes for the `<skill_dir>` placeholder in a SKILL.md command to run bundled scripts
+without searching the filesystem. `save_skill` is executor-only and delegation-shaped — its handler
 runs a dedicated skill-author sub-agent that writes the skill, bundles reusable scripts and **tests
 them** (the author's `exec_command` inherits the run's `LLM_AGENT_EXEC_MODE`, confined to the skills
 directory) before reporting back. The author's file-tools root is the library itself: a skill is

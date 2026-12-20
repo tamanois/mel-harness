@@ -239,12 +239,11 @@ def wrap_state_screenshot(
 #: a run that disables the tool never receives this text. Delegation keeps raw
 #: screen state out of the executor's transcript.
 COMPUTER_DELEGATION_INSTRUCTIONS = (
-    "For controlling a desktop application or the machine's UI, call computer_use with "
-    "the objective and the app to use. Keep each objective focused: one app or one check "
-    "per call, and split a large task into several computer_use calls. Pass context only "
-    "with facts the sub-agent cannot discover for itself; do not dump the conversation. "
-    "It drives the desktop in a sub-agent and returns a report with screenshot paths and "
-    "evidence ids; do not claim you saw the screen unless computer_use returned it."
+    "For controlling a desktop application or the machine's UI, call computer_use with the "
+    "objective and the app to use. Keep each call to one app or one check, splitting larger "
+    "tasks. Pass context only with facts the sub-agent cannot discover itself; it drives the "
+    "desktop and returns a report with screenshot paths and evidence ids. Do not claim you "
+    "saw the screen unless computer_use returned it."
 )
 
 COMPUTER_USE_TOOL: dict[str, Any] = {
@@ -255,7 +254,7 @@ COMPUTER_USE_TOOL: dict[str, Any] = {
             "Delegate a desktop task to a sub-agent that drives the machine's UI through "
             "the Cua driver (launch apps, list windows, click, type, read the screen) and "
             "verifies what it sees with a vision model. Only the report and its evidence "
-            "ids (screenshot paths) come back, so the caller's context stays small."
+            "ids (screenshot paths) come back."
         ),
         "parameters": {
             "type": "object",

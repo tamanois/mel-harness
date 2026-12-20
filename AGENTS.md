@@ -88,7 +88,7 @@ run/resume/review commands lives in `commands.md`.
 | `agents/memory.py` | `MemoryStore`: append-only task working-notes store + materialized view |
 | `agents/global_memory.py` | `GlobalMemory`: durable cross-run memory in one local ChromaDB collection (`save`/`update`/`forget`/`recall`, similarity dedupe, char caps, Chroma embedding functions) |
 | `agents/embeddings.py` | `embedding_function(settings)`: the embedding function shared by global memory and the skills index (selected by `llm_agent_global_memory_embedding_function`) |
-| `agents/skills.py` | `SkillStore`: the scanned skills library (`list`/`read`/hybrid `search`, `refresh`, `snapshot`/`layout_problems`); the Chroma index sits beside the library (`<name>-index`, migrating a legacy in-root `.index/`); degrades to text-only on index failures |
+| `agents/skills.py` | `SkillStore`: the scanned skills library (`list`/`read`/hybrid `search`, `refresh`, `snapshot`/`layout_problems`); every skill entry carries its absolute `skill_dir`; the Chroma index sits beside the library (`<name>-index`, migrating a legacy in-root `.index/`); degrades to text-only on index failures |
 | `agents/skill_author.py` | Skill-author sub-agent: confined `FileTools` (root IS the library; `<skill>/SKILL.md`, no wrapper, no dot-dirs) + `exec_command` (inherits the run's exec mode) + read-only `skills`, never `save_skill`; must verify with `skills(list)` and test bundled scripts before finishing |
 | `agents/tasks.py` | Task identity: `runtime/task.json` manifest, per-task storage/runtime, `runtime/runs/`, id resolution, `bind_workspace` |
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
@@ -100,7 +100,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
 | `tools/memory.py` | The `task_working_notes` tool (`record` / `supersede` / `read`) for this task's working notes; `task_working_notes_tool(store)` |
 | `tools/global_memory.py` | `global_memory_remember` (`save`/`update`/`forget`) and `global_memory_recall` (semantic query) tools for the durable cross-run store |
-| `tools/skill.py` | `skills` (read-only list/search/read over the `SkillStore`) and `save_skill` (delegation tool that runs the skill-author sub-agent and verifies the library afterwards — `summary`/`changes`/`hint`); both export `ToolSet`s and their prompt fragments live here |
+| `tools/skill.py` | `skills` (read-only list/search/read over the `SkillStore`, each result carrying the skill's absolute `skill_dir`) and `save_skill` (delegation tool that runs the skill-author sub-agent and verifies the library afterwards — `summary`/`changes`/`hint`); both export `ToolSet`s and their prompt fragments live here |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
 | `tools/telegram.py` | `send_file_to_user` delivery tool (`telegram_send_tool(send_fn, resolver=…, max_sends=…)`): sandbox-resolved file upload to the configured Telegram chat with a caption; per-run send cap; offered to the executor only when exec tools are on and Telegram is configured |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |

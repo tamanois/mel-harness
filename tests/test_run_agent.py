@@ -1950,6 +1950,24 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
+    def test_completion_notice_carries_the_final_answer(self) -> None:
+        recorder = RecordingNotifyChannel()
+        notifier = run_agent.notify.Notifier([recorder])
+        try:
+            with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                    mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                    redirect_stdout(io.StringIO()):
+                code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        finally:
+            notifier.close()
+        self.assertEqual(code, 0)
+        completions = [
+            notice for notice in recorder.sent
+            if notice.event == run_agent.notify.EVENT_COMPLETION
+        ]
+        self.assertEqual(len(completions), 1)
+        self.assertIn("goal answer", completions[0].message)
+
     def test_off_mode_writes_the_task_manifest_and_the_run_record(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \

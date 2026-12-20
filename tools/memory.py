@@ -21,10 +21,9 @@ TASK_WORKING_NOTES_TOOL: dict[str, Any] = {
         "name": "task_working_notes",
         "description": (
             "Working notes for THIS task only: record findings, decisions and open questions "
-            "as you work so they survive context elision and compaction. `record` appends a "
-            "note; `supersede` replaces an earlier note while keeping it in history; `read` "
-            "returns the current task notes. Not shared across tasks or runs — use "
-            "the global memory tools for durable cross-run knowledge."
+            "as you work so they survive context elision and compaction. `record` appends, "
+            "`supersede` replaces one note (history kept), `read` returns the current notes. "
+            "Use the global memory tools for durable cross-run knowledge."
         ),
         "parameters": {
             "type": "object",

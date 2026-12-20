@@ -33,24 +33,23 @@ CHECKLIST_TOOL: dict[str, Any] = {
     "function": {
         "name": "tick_checklist_item",
         "description": (
-            "Mark one or more items of this run's plan checklist as done (or not done). The "
-            "checklist file is bound to the run, so there is no path argument. Give `index` for a "
-            "single item or `indexes` for several; a batch is written in one call. `index` and "
-            "`indexes` are 1-based positions of the Nth Markdown checklist item (lines starting "
-            "with `- [ ]` or `- [x]`) in the state file; they are not file line numbers. The "
-            "result reports how many items remain and which item is next."
+            "Mark one or more items of this run's plan checklist as done (or not). The "
+            "checklist file is bound to the run, so there is no path argument. `index`/"
+            "`indexes` are 1-based positions of the Nth Markdown checklist item (`- [ ]`/"
+            "`- [x]`) in the state file, not file line numbers; a batch is one write. The "
+            "result reports how many remain and which is next."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "index": {
                     "type": "integer",
-                    "description": "1-based position of the one item to mark",
+                    "description": "1-based item position.",
                 },
                 "indexes": {
                     "type": "array",
                     "items": {"type": "integer"},
-                    "description": "1-based positions to mark in one call (one write)",
+                    "description": "Several 1-based positions to mark in one call (one write).",
                 },
                 "checked": {
                     "type": "boolean",
@@ -67,10 +66,9 @@ CHECKLIST_STATUS_TOOL: dict[str, Any] = {
     "function": {
         "name": "checklist_status",
         "description": (
-            "Report progress against this run's plan checklist: every step with its 1-based "
-            "position among the Markdown checklist items (`- [ ]`/`- [x]`), not its file line "
-            "number, and whether it is ticked, how many remain, and which is next. The checklist "
-            "file is bound to the run."
+            "Report this run's plan-checklist progress: every step, its 1-based item position "
+            "(not its file line number), whether it is ticked, how many remain, and which is "
+            "next. The checklist file is bound to the run."
         ),
         "parameters": {"type": "object", "properties": {}},
     },

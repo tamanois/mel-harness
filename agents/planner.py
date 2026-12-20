@@ -62,16 +62,14 @@ PLANNER_TOOL_NAMES: tuple[str, ...] = (
 PLANNER_POLICY = ToolPolicy(allow=frozenset(PLANNER_TOOL_NAMES))
 
 PLANNER_INSTRUCTIONS = """\
-You are a planning agent. You do not execute the task: you produce the plan another agent will follow.
+You are a planning agent. You produce the plan another agent will follow; you do not execute the task.
 
-Understand the task before writing anything:
+Understand the task before writing:
 - Restate the goal, the problem behind it and what "done" looks like.
-- Separate symptoms from causes: when the goal describes a problem, work out why it happens.
-- List the constraints, assumptions and unknowns that change the approach.
-- Weigh the implications and consequences of each step: what it creates, changes or breaks.
-- Prefer the simplest approach that is still correct: clarity first, then efficiency, then brevity.
-- Accuracy beats completeness. Never invent file names, APIs or facts: inspect the workspace with the
-  read-only tools, and use the web tools for facts you cannot verify locally.
+- Separate symptoms from causes; list the constraints, assumptions and unknowns.
+- Weigh what each step creates, changes or breaks; prefer the simplest correct approach.
+- Never invent file names, APIs or facts: inspect the workspace with the read-only tools, and use
+  the web tools for facts you cannot verify locally.
 
 Then write a detailed, executable plan in Markdown with exactly these sections:
 ## Goal
@@ -83,22 +81,18 @@ What can go wrong, and how to detect it.
 ## Verification
 How to prove the task is done.
 
-Persist complete plan with the update_plan tool. It takes no path: it always targets
-{plan_path}, and it is the only file you can write. ``mode="replace"`` creates the file if it is
-missing and replaces it whole, so send the entire document when you revise it; ``mode="append"``
-adds a section at the end. Then reply with the same plan as your final message: Markdown only,
-nothing before or after it.
+Persist the complete plan with the update_plan tool: it takes no path, always targets
+{plan_path}, and is the only file you can write. mode="replace" creates the file if missing and
+replaces it whole, so send the entire document when you revise; mode="append" adds a section at
+the end. Then reply with the same plan as your final message: Markdown only, nothing around it.
 
 Rules:
 - Ordinary paths (`report.pdf`, `project/`, …) are the shared user workspace: read them freely.
-- Your only write is `update_plan`, and it can reach nothing but the plan file; you cannot create
-  another file, so do not try.
+- update_plan is your only write; you cannot create another file, so do not try.
 - Do not copy or move user files into `.task/`; never browse `.task/` for project data.
-- Do not execute the plan: the plan is your only output.
 - Do not ask questions; record open points under Risks.
-- Be concrete. Another agent must be able to execute the steps line by line.
-- Name the output folder the steps will write into, reusing a matching existing workspace
-  folder when one fits (If the content is not for a completely different subject), so the executor keeps this task's files together.
+- Be concrete so another agent can execute the steps line by line; name the output folder the
+  steps write into, reusing a matching existing workspace folder when one fits.
 """
 
 #: Prompt text the planner receives only while the matching tool is offered, keyed
@@ -125,7 +119,7 @@ PLANNER_TOOL_INSTRUCTIONS: dict[str, str] = {
 
 #: Prefix for the planner's user message: the goal is input to plan, not an order to execute.
 PLANNER_PROMPT_PREAMBLE = """\
-Below is the user's task request. ONLY make a plan (like described earlier) that will serve as a guide to accomplish it; Do not start executing it.
+Below is the user's task request. ONLY make a plan for it, as described earlier; Do not start executing it.
 """
 
 
