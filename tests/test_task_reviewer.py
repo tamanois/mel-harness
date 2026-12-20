@@ -84,7 +84,7 @@ class _SettingsCase(unittest.TestCase):
 
 class TaskReviewerBuildTests(_SettingsCase):
     def test_the_reviewer_gets_its_file_and_checklist_tools(self) -> None:
-        agent = self._build()
+        agent = self._build(llm_agent_tool_disabled="")
         names = {tool["function"]["name"] for tool in agent.tools or []}
 
         self.assertEqual(
@@ -113,7 +113,7 @@ class TaskReviewerBuildTests(_SettingsCase):
 
     def test_a_caller_toolset_adds_investigate(self) -> None:
         agent = build_task_reviewer(
-            self._settings(),
+            self._settings(llm_agent_tool_disabled=""),
             plan_target=".task/plans/plan.md",
             state_target=".task/plans/plan.state.md",
             extra_toolsets=(_investigate_toolset(),),

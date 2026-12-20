@@ -37,11 +37,13 @@ from agents import browser_subagent as browser_subagent_agent  # noqa: E402
 from agents import computer_subagent as computer_subagent_agent  # noqa: E402
 from agents import command_reviewer as command_reviewer_agent  # noqa: E402
 from agents import investigator  # noqa: E402
+from agents import skill_author as skill_author_agent  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.global_memory import GlobalMemory  # noqa: E402
 from agents.journal import Journal, journal_runs, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
+from agents.skills import SkillStore  # noqa: E402
 from agents.tasks import (  # noqa: E402
     bind_plan_to_manifest,
     bind_workspace,
@@ -98,6 +100,12 @@ from tools.global_memory import (  # noqa: E402
 )
 from tools.investigate import investigate_tool  # noqa: E402
 from tools.memory import task_working_notes_tool  # noqa: E402
+from tools.skill import (  # noqa: E402
+    SAVE_SKILL_DELEGATION_INSTRUCTIONS,
+    SKILLS_INSTRUCTIONS,
+    save_skill_tool,
+    skills_tool,
+)
 from tools.policy import ToolGate, ToolPolicy, apply_settings, resolve  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
 from tools.telegram import (  # noqa: E402
@@ -181,6 +189,8 @@ EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
     "computer_use": COMPUTER_DELEGATION_INSTRUCTIONS,
     "send_file_to_user": TELEGRAM_DELIVERY_INSTRUCTIONS,
     "global_memory_recall": GLOBAL_MEMORY_INSTRUCTIONS,
+    "skills": SKILLS_INSTRUCTIONS,
+    "save_skill": SAVE_SKILL_DELEGATION_INSTRUCTIONS,
 }
 
 #: The executor may use every tool this run built.
@@ -355,6 +365,7 @@ def build_toolset(
     *,
     memory_store: MemoryStore | None = None,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     protected_paths: tuple[str, ...] = (),
     state_target: str = "",
     narration: Callable[[], str] | None = None,
@@ -439,6 +450,17 @@ def build_toolset(
                 global_memory_recall_tool(global_memory)
             )
         )
+    if skills is not None and gate.may_build("skills"):
+        parts.append(skills_tool(skills))
+    if (
+        skills is not None
+        and with_exec
+        and settings.llm_agent_skill_creation == "on"
+        and gate.may_build("save_skill")
+    ):
+        # Skill authoring is a delegation, not a tool of the executor: the author
+        # sub-agent writes inside the skills library and tests its scripts in place.
+        parts.append(save_skill_tool(_skill_author(settings, skills)))
     if state_target and gate.may_build("tick_checklist_item", "checklist_status"):
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
@@ -492,6 +514,54 @@ def _investigator(
         return ChatSession(
             LLMClient(settings), agent, on_compaction_event=_print_compaction_event
         ).send(prompt)
+
+    return run
+
+
+def _skill_author_agent(settings: Settings, skills: SkillStore) -> Agent:
+    """A fresh skill-author agent whose file tools and shell live in the skills library.
+
+    The library is confined even in full-access mode: the author needs no other part
+    of the filesystem, and its ``exec_command`` inherits the run's exec mode so the
+    operator's authorization decision governs every script test.
+    """
+    library = FileTools(skills.path)
+    candidates = library.toolset().merge(skills_tool(skills))
+    exec_mode = resolve_exec_mode(settings)
+    if exec_mode != "disabled":
+        candidates = candidates.merge(
+            exec_tools(
+                exec_mode,
+                sandbox=library.workspace_sandbox,
+                default_timeout=settings.llm_agent_exec_timeout,
+                approval_timeout=settings.llm_agent_exec_approval_timeout,
+                max_output_chars=settings.llm_agent_exec_max_output_chars,
+                command_reviewer=(
+                    _command_reviewer(settings, "Authoring a reusable skill", library)
+                    if exec_mode in ("review", "permissive")
+                    else None
+                ),
+            )
+        )
+    return skill_author_agent.build_skill_author(settings, candidates=candidates)
+
+
+def _skill_author(settings: Settings, skills: SkillStore) -> Callable[[str], RunResult]:
+    """A runner that authors one skill with a fresh, library-confined sub-agent."""
+    agent = _skill_author_agent(settings, skills)
+
+    def run(prompt: str) -> RunResult:
+        # A fresh session per authoring keeps the executor's context isolated.
+        try:
+            return ChatSession(
+                LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+            ).send(prompt)
+        finally:
+            # Rescan so the executor's next `skills` call sees the new skill.
+            try:
+                skills.refresh()
+            except OSError as exc:
+                LOGGER.warning("skills refresh after authoring failed (%s)", exc)
 
     return run
 
@@ -687,6 +757,7 @@ def build_agent(
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
     goal: str = "",
@@ -717,6 +788,7 @@ def build_agent(
             evidence,
             memory_store=memory_store,
             global_memory=global_memory,
+            skills=skills,
             protected_paths=protected_paths,
             state_target=state_target,
             narration=narration,
@@ -779,6 +851,7 @@ def build_session(
     journal: Callable[[Mapping[str, Any]], None] | None = None,
     memory_store: MemoryStore | None = None,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     on_compaction: Callable[[str], None] | None = None,
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
@@ -800,6 +873,7 @@ def build_session(
             context_notes=context_notes,
             memory_store=memory_store,
             global_memory=global_memory,
+            skills=skills,
             task_root=task_root,
             runtime_root=runtime_root,
             goal=goal,
@@ -820,6 +894,7 @@ def build_planner_session(
     verbose_loop: bool | None = None,
     task_root: str | Path | None = None,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -838,18 +913,18 @@ def build_planner_session(
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
         delegation = _browser_explore_toolset(settings, file_tools, evidence)
-    extra_toolsets = (
-        (global_memory_recall_tool(global_memory),)
-        if global_memory is not None
-        and ToolGate.from_settings(settings).may_build("global_memory_recall")
-        else ()
-    )
+    gate = ToolGate.from_settings(settings)
+    extra: list[ToolSet] = []
+    if global_memory is not None and gate.may_build("global_memory_recall"):
+        extra.append(global_memory_recall_tool(global_memory))
+    if skills is not None and gate.may_build("skills"):
+        extra.append(skills_tool(skills))
     agent = planner.build_planner(
         settings,
         plan_target=plan_target,
         task_root=task_root,
         delegation=delegation,
-        extra_toolsets=extra_toolsets,
+        extra_toolsets=tuple(extra),
     )
     return ChatSession(
         LLMClient(planner_settings(settings)),
@@ -1163,6 +1238,19 @@ def _global_memory(settings: Settings) -> GlobalMemory | None:
         return None
 
 
+def _skills(settings: Settings) -> SkillStore | None:
+    """Open the skills library, degrading to None when it is off or cannot be built."""
+    if not settings.llm_agent_tools or not settings.llm_agent_skills:
+        return None
+    if not ToolGate.from_settings(settings).may_build("skills", "save_skill"):
+        return None
+    try:
+        return SkillStore.from_settings(settings)
+    except Exception as exc:  # noqa: BLE001 - the library must not fail the run
+        LOGGER.warning("skills library unavailable (%s); continuing without it", exc)
+        return None
+
+
 def _plan_phase(
     settings: Settings,
     goal: str,
@@ -1173,6 +1261,7 @@ def _plan_phase(
     base: planner.Plan | None = None,
     answers: Sequence[planner.PlanAnswer] | None = None,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -1205,7 +1294,7 @@ def _plan_phase(
         # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
         prompt = planner.planner_prompt(goal)
     session = build_planner_session(
-        settings, target, task_root=task_root, global_memory=global_memory
+        settings, target, task_root=task_root, global_memory=global_memory, skills=skills
     )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
@@ -1396,6 +1485,7 @@ def _interactive_plan_refinement(
     task_root: str | Path | None = None,
     report_text: bool = False,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
 ) -> planner.Plan | None:
     """Ask up to N questions about the draft and replan once with the answers.
 
@@ -1447,6 +1537,7 @@ def _interactive_plan_refinement(
         base=plan,
         answers=answers,
         global_memory=global_memory,
+        skills=skills,
     )
     if refined is None:
         LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
@@ -1572,6 +1663,7 @@ def _task_review(
     fields: dict[str, Any],
     memory_store: MemoryStore | None = None,
     global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     evidence_messages: Sequence[Mapping[str, Any]] | None = None,
     goal: str = "",
 ) -> list[tuple[str, RunResult]]:
@@ -1612,6 +1704,8 @@ def _task_review(
         extras.append(investigate_tool(runner, memory_store))
     if global_memory is not None and gate.may_build("global_memory_recall"):
         extras.append(global_memory_recall_tool(global_memory))
+    if skills is not None and gate.may_build("skills"):
+        extras.append(skills_tool(skills))
     try:
         agent = task_reviewer_agent.build_task_reviewer(
             settings,
@@ -1895,6 +1989,7 @@ def _run_goal(
             else None
         )
         global_memory = _global_memory(settings)
+        skills = _skills(settings)
         compaction = _checkpoint_observer(memory_store)
         notes: list[str] = ["Re-read files rather than reasoning from memory."]
         if memory_store is not None:
@@ -1931,6 +2026,7 @@ def _run_goal(
                         target=base.path,
                         base=base,
                         global_memory=global_memory,
+                        skills=skills,
                     )
                     if plan is None:
                         # Planning failed: the existing plan is still valid, so keep it.
@@ -1944,6 +2040,7 @@ def _run_goal(
                             task_root=layout.storage,
                             report_text=mode == "only",
                             global_memory=global_memory,
+                            skills=skills,
                         ) or plan
                     if mode == "only":
                         state = planner.plan_state_path(plan.path)
@@ -1999,6 +2096,7 @@ def _run_goal(
                         journal=journal.append if journal is not None else None,
                         memory_store=memory_store,
                         global_memory=global_memory,
+                        skills=skills,
                         on_compaction=compaction,
                         context_notes=tuple(notes),
                         task_root=layout.storage,
@@ -2032,6 +2130,7 @@ def _run_goal(
                     report_text=mode == "only",
                     task_root=layout.storage,
                     global_memory=global_memory,
+                    skills=skills,
                 )
                 if plan is not None and workspace_settings.llm_agent_plan_interactive:
                     plan = _interactive_plan_refinement(
@@ -2041,6 +2140,7 @@ def _run_goal(
                         task_root=layout.storage,
                         report_text=mode == "only",
                         global_memory=global_memory,
+                        skills=skills,
                     ) or plan
                 if mode == "only":
                     if plan is None:
@@ -2085,6 +2185,7 @@ def _run_goal(
             journal=journal.append if journal is not None else None,
             memory_store=memory_store,
             global_memory=global_memory,
+            skills=skills,
             on_compaction=compaction,
             task_root=layout.storage,
             runtime_root=layout.runtime,
@@ -2124,6 +2225,7 @@ def _run_goal(
                     fields=fields,
                     memory_store=memory_store,
                     global_memory=global_memory,
+                    skills=skills,
                     evidence_messages=evidence_messages,
                     goal=goal,
                 )
@@ -2228,6 +2330,7 @@ def _review_only(
             else None
         )
         global_memory = _global_memory(settings)
+        skills = _skills(settings)
 
         session: ChatSession | None = None
         if settings.llm_agent_task_reviewer_mode == "fix":
@@ -2247,6 +2350,7 @@ def _review_only(
                 ),
                 memory_store=memory_store,
                 global_memory=global_memory,
+                skills=skills,
                 task_root=layout.storage,
                 runtime_root=layout.runtime,
                 goal=goal,
@@ -2261,6 +2365,7 @@ def _review_only(
             fields=fields,
             memory_store=memory_store,
             global_memory=global_memory,
+            skills=skills,
             evidence_messages=evidence_messages,
             goal=goal,
         )
@@ -2416,6 +2521,7 @@ def main() -> int:
             else None
         )
         global_memory = _global_memory(settings)
+        skills = _skills(settings)
         status = "aborted"
         try:
             code = _interactive(
@@ -2424,6 +2530,7 @@ def main() -> int:
                     journal=journal.append if journal is not None else None,
                     memory_store=memory_store,
                     global_memory=global_memory,
+                    skills=skills,
                     on_compaction=_checkpoint_observer(memory_store),
                     task_root=layout.storage,
                     runtime_root=layout.runtime,

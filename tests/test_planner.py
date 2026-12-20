@@ -396,12 +396,16 @@ class PlannerAgentTests(unittest.TestCase):
         agent = planner.build_planner(
             _settings(
                 llm_agent_dir=self.agent_dir,
+                llm_agent_tool_disabled="",
                 web_search_url="http://s/search",
                 web_fetch_url="http://f/fetch",
             ),
             plan_target="plans/p.md",
             delegation=_delegation_set("browser_explore"),
-            extra_toolsets=(_delegation_set("global_memory_recall"),),
+            extra_toolsets=(
+                _delegation_set("global_memory_recall"),
+                _delegation_set("skills"),
+            ),
         )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 

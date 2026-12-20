@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -15,9 +16,12 @@ from unittest import mock
 from agents import RunResult, RunStatus, investigator, planner
 from agents.evidence import EvidenceSink
 from agents.memory import MemoryStore
+from agents.skills import SkillStore
 from agents.tasks import TaskLayout
+from chromadb.api.types import EmbeddingFunction
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
+from tools.skill import SAVE_SKILL_DELEGATION_INSTRUCTIONS, SKILLS_INSTRUCTIONS
 from client.tool_loop import Compaction, LoopProgress
 from core.config import Settings
 from tools import web as web_tools
@@ -90,28 +94,35 @@ class BuildAgentTests(unittest.TestCase):
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
 
     def test_tools_are_enabled_by_default(self) -> None:
-        agent = build_agent(
-            _settings(
-                llm_agent_dir=self.agent_dir,
-                web_search_url="http://searx.test/search",
-                web_fetch_url="http://crawler.test/fetch",
-            ),
-            runtime_root=Path(self._tmp.name),
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            web_search_url="http://searx.test/search",
+            web_fetch_url="http://crawler.test/fetch",
         )
+        agent = build_agent(settings, runtime_root=Path(self._tmp.name))
         self.assertIsNotNone(agent.tools)
         names = [tool["function"]["name"] for tool in agent.tools]
+        disabled = {
+            name.strip()
+            for name in settings.llm_agent_tool_disabled.split(",")
+            if name.strip()
+        }
         expected = [
-            tool["function"]["name"]
-            for tool in [
-                web_tools.GET_TIME_TOOL,
-                web_tools.WEB_SEARCH_TOOL,
-                web_tools.WEB_FETCH_TOOL,
-                web_tools.BROWSER_FETCH_TOOL,
-                *TOOL_SCHEMAS,
-                DESCRIBE_IMAGE_TOOL,
-                EXEC_TOOL,
-                JOB_TOOL,
+            name
+            for name in [
+                tool["function"]["name"]
+                for tool in [
+                    web_tools.GET_TIME_TOOL,
+                    web_tools.WEB_SEARCH_TOOL,
+                    web_tools.WEB_FETCH_TOOL,
+                    web_tools.BROWSER_FETCH_TOOL,
+                    *TOOL_SCHEMAS,
+                    DESCRIBE_IMAGE_TOOL,
+                    EXEC_TOOL,
+                    JOB_TOOL,
+                ]
             ]
+            if name not in disabled
         ]
         self.assertEqual(names, expected)
         self.assertIn("exec_command", names)
@@ -276,7 +287,11 @@ class BuildAgentTests(unittest.TestCase):
             run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
         ):
             agent = build_agent(
-                _settings(llm_agent_dir=self.agent_dir, computer_mcp_command="cua-driver mcp")
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    computer_mcp_command="cua-driver mcp",
+                    llm_agent_tool_disabled="",
+                )
             )
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
@@ -286,7 +301,11 @@ class BuildAgentTests(unittest.TestCase):
         self.assertIn(run_agent.COMPUTER_DELEGATION_INSTRUCTIONS, agent.instructions)
 
     def test_the_executor_delegates_computer_use(self) -> None:
-        settings = _settings(llm_agent_dir=self.agent_dir, computer_mcp_command="cua-driver mcp")
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            computer_mcp_command="cua-driver mcp",
+            llm_agent_tool_disabled="",
+        )
         with mock.patch.object(
             run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
         ):
@@ -591,7 +610,10 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_a_memory_store_brings_its_tools(self) -> None:
         store = MemoryStore(PathSandbox(self.agent_dir), "memory")
-        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), memory_store=store)
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_disabled=""),
+            memory_store=store,
+        )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
         self.assertIn("task_working_notes", names)
@@ -710,6 +732,119 @@ class BuildAgentTests(unittest.TestCase):
         self.assertTrue(settings.llm_agent_verbose_loop)
 
 
+class SkillsWiringTests(unittest.TestCase):
+    """The skills library wiring: executor tools, the author guard and the gate."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def _store(self) -> SkillStore:
+        return SkillStore(self.agent_dir / "skills", embedding_function=_FakeSkillEmbeddings())
+
+    def test_a_skills_store_brings_its_tools(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True),
+            skills=self._store(),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("skills", names)
+        self.assertIn("save_skill", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+        self.assertIn(SKILLS_INSTRUCTIONS, agent.instructions)
+        self.assertIn(SAVE_SKILL_DELEGATION_INSTRUCTIONS, agent.instructions)
+
+    def test_creation_off_drops_save_skill_and_its_prompt(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True, llm_agent_skill_creation="off"),
+            skills=self._store(),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("skills", names)
+        self.assertNotIn("save_skill", names)
+        self.assertNotIn(SAVE_SKILL_DELEGATION_INSTRUCTIONS, agent.instructions)
+        self.assertIn(SKILLS_INSTRUCTIONS, agent.instructions)
+
+    def test_subagents_do_not_get_save_skill(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True)
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        toolset = run_agent.build_toolset(
+            settings,
+            file_tools,
+            evidence,
+            skills=self._store(),
+            with_exec=False,
+        )
+
+        self.assertIn("skills", toolset.names)
+        self.assertNotIn("save_skill", toolset.names)
+
+    def test_skills_are_off_by_default(self) -> None:
+        self.assertIsNone(run_agent._skills(_settings(llm_agent_dir=self.agent_dir)))
+
+    def test_disabled_skills_is_not_opened(self) -> None:
+        settings = _settings(llm_agent_skills=True, llm_agent_tool_disabled="skills,save_skill")
+
+        with mock.patch.object(SkillStore, "from_settings") as open_store:
+            store = run_agent._skills(settings)
+
+        self.assertIsNone(store)
+        open_store.assert_not_called()
+
+    def test_the_author_runner_refreshes_the_store(self) -> None:
+        store = self._store()
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True)
+        runner = run_agent._skill_author(settings, store)
+
+        def fake_send(prompt: str) -> RunResult:
+            skill_dir = store.path / "fresh-skill"
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: fresh-skill\ndescription: Written by the author.\n---\nbody\n",
+                encoding="utf-8",
+            )
+            return RunResult(text="done", status=RunStatus.COMPLETED)
+
+        with mock.patch.object(run_agent, "ChatSession") as session_cls:
+            session_cls.return_value.send.side_effect = fake_send
+            runner("author it")
+
+        self.assertEqual([item["name"] for item in store.list_skills()["skills"]], ["fresh-skill"])
+
+
+class _FakeSkillEmbeddings(EmbeddingFunction):
+    """Deterministic word-hash embeddings so the wiring tests stay offline."""
+
+    def __init__(self) -> None:
+        pass
+
+    def __call__(self, input):  # noqa: A002 - Chroma's protocol name
+        vectors = []
+        for text in input:
+            vector = [0.0] * 16
+            for word in str(text).lower().split():
+                digest = hashlib.md5(word.encode("utf-8")).digest()
+                vector[digest[0] % 16] += 1.0
+            norm = sum(value * value for value in vector) ** 0.5 or 1.0
+            vectors.append([value / norm for value in vector])
+        return vectors
+
+    @staticmethod
+    def name() -> str:
+        return "test-fake-skills"
+
+    def get_config(self) -> dict:
+        return {}
+
+    @staticmethod
+    def build_from_config(config) -> "_FakeSkillEmbeddings":
+        return _FakeSkillEmbeddings()
+
+
 class SubagentPolicyTests(unittest.TestCase):
     """The delegated investigation gets the same builder under a read-only policy."""
 
@@ -725,7 +860,11 @@ class SubagentPolicyTests(unittest.TestCase):
         return run_agent._investigator_agent(settings, file_tools, evidence)
 
     def test_subagent_is_read_only_and_has_no_shell(self) -> None:
-        agent = self._agent(llm_agent_exec_mode="manual", web_search_url="http://s/search")
+        agent = self._agent(
+            llm_agent_exec_mode="manual",
+            web_search_url="http://s/search",
+            llm_agent_tool_disabled="",
+        )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
         self.assertEqual(
@@ -748,7 +887,9 @@ class SubagentPolicyTests(unittest.TestCase):
         self.assertEqual(set(agent.handlers or {}), set(names))
 
     def test_deny_reaches_the_subagent(self) -> None:
-        agent = self._agent(llm_agent_tool_deny="list_files,read_file")
+        agent = self._agent(
+            llm_agent_tool_deny="list_files,read_file", llm_agent_tool_disabled=""
+        )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
         self.assertNotIn("list_files", names)
@@ -2442,7 +2583,7 @@ class TaskReviewDispatchTests(unittest.TestCase):
         ), redirect_stdout(io.StringIO()):
             run_agent._task_review(
                 session,
-                self._settings("review"),
+                self._settings("review", llm_agent_tool_disabled=""),
                 plan,
                 task_root=None,
                 fields={},

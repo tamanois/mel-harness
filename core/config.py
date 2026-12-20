@@ -784,6 +784,44 @@ class Settings(BaseSettings):
         description="Cosine similarity above which a saved global-memory record updates the "
         "nearest existing record instead of adding a duplicate.",
     )
+    llm_agent_skills: bool = Field(
+        default=True,
+        description="Enable the reusable skills library: the read-only skills "
+        "tool plus the save_skill authoring handoff.",
+    )
+    llm_agent_skills_dir: str = Field(
+        default="skills",
+        description="Directory (relative to llm_agent_dir) holding the reusable "
+        "skills library; each skill is a folder with a SKILL.md.",
+    )
+    llm_agent_skill_creation: Literal["off", "on"] = Field(
+        default="on",
+        description="Whether the executor may hand off skill authoring via "
+        "save_skill; the read-only skills tool is offered either way.",
+    )
+    llm_agent_skill_dedupe_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which a skill search result is "
+        "flagged as a near-duplicate of an existing skill.",
+    )
+    llm_agent_skill_recall_k: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of skills returned by one skills search query.",
+    )
+    llm_agent_skill_recall_max_chars: int = Field(
+        default=10_000,
+        ge=0,
+        description="Character budget for one skills search result; 0 disables the cap.",
+    )
+    llm_agent_skill_author_max_loop: int = Field(
+        default=30,
+        ge=1,
+        description="Assistant turns the skill-author sub-agent may take; kept "
+        "separate from the generic sub-agent budget.",
+    )
     llm_agent_journal_dir: str = Field(
         default="journal",
         description="Directory (relative to the task runtime) where the append-only execution "

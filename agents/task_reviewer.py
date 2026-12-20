@@ -38,6 +38,7 @@ TASK_REVIEWER_TOOL_NAMES: tuple[str, ...] = (
     "investigate",
     "describe_image",
     "global_memory_recall",
+    "skills",
 )
 
 #: Read-only investigation plus the two bound checklist tools: no work-file writes.
@@ -79,6 +80,11 @@ TASK_REVIEWER_TOOL_INSTRUCTIONS: dict[str, str] = {
     "global_memory_recall": (
         "Query the durable global memory with global_memory_recall when past knowledge or user "
         "preferences could help you judge the work."
+    ),
+    "skills": (
+        "Query the reusable skills library with skills(action='list'/'search') when a step "
+        "should have followed an existing skill, or when judging whether a saved skill is "
+        "accurate; it is read-only."
     ),
 }
 

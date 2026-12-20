@@ -55,6 +55,7 @@ PLANNER_TOOL_NAMES: tuple[str, ...] = (
     "update_plan",
     "browser_explore",
     "global_memory_recall",
+    "skills",
 )
 
 #: Read-only: no edit, delete, move, shell, task-memory or investigation tools.
@@ -111,6 +112,12 @@ PLANNER_TOOL_INSTRUCTIONS: dict[str, str] = {
         "Use global_memory_recall when durable knowledge from earlier runs (user preferences, "
         "environment facts, lessons) could change the approach; it is read-only and returns only "
         "relevant excerpts."
+    ),
+    "skills": (
+        "Search the reusable skills library with skills(action='search') when the task "
+        "matches a procedure earlier runs already wrote down; the plan may build a step on an "
+        "existing skill instead of reinventing it. Read-only: use skills(action='read') to "
+        "inspect a skill's SKILL.md."
     ),
     "browser_explore": BROWSER_DELEGATION_INSTRUCTIONS,
 }

@@ -785,12 +785,16 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_global_memory_content_max_chars, 2_000)
         self.assertEqual(settings.llm_agent_global_memory_dedupe_threshold, 0.90)
 
-    def test_tool_disabled_defaults_to_empty(self) -> None:
+    def test_tool_disabled_defaults_to_builtin_list(self) -> None:
         settings = self._settings()
 
         self.assertEqual(settings.llm_agent_tool_only, "")
         self.assertEqual(settings.llm_agent_tool_deny, "")
-        self.assertEqual(settings.llm_agent_tool_disabled, "")
+        self.assertEqual(
+            settings.llm_agent_tool_disabled,
+            "computer_use,create_directory,move_path,delete_path,search_names,"
+            "search_content,investigate,browser_fetch",
+        )
 
     def test_compact_ratio_must_be_a_fraction(self) -> None:
         with self.assertRaises(ValidationError):
