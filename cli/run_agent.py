@@ -199,6 +199,14 @@ CONTINUE_PROMPT = (
     "state, then pick up from the first unticked step."
 )
 
+#: Asked of the executor after a completed run when a completion notice is deliverable:
+#: a short what-was-done summary for the notification, not the whole final report.
+COMPLETION_SUMMARY_PROMPT = (
+    "Write a summary of this task for a completion notification: what was done and the "
+    "most important steps taken. Use at most 300 words. Reply with the summary only; "
+    "do not call tools or do new work."
+)
+
 def _warn_exec_mode(settings: Settings) -> None:
     """Tell the operator how exec commands will be authorized before the run starts."""
     mode = resolve_exec_mode(settings)
@@ -1905,6 +1913,39 @@ def _goal_source(settings: Settings) -> str:
     return "resume" if _resume_requested(settings) else "unknown"
 
 
+def _completion_summary(
+    session: ChatSession,
+    run: RunResult,
+    *,
+    fields: dict[str, Any],
+    notifier: notify.Notifier | None,
+) -> str:
+    """A short what-was-done summary for the completion notice.
+
+    When a completion notice can actually be delivered, the executor is asked for a
+    <=300-word summary of the work and its key steps; otherwise, or when that turn
+    fails, the run's own final report (or error) is the fallback. Never fails the run.
+    """
+    fallback = run.text or run.error or ""
+    if run.status is not RunStatus.COMPLETED:
+        return fallback
+    if notifier is None or not notifier.enabled_for(notify.EVENT_COMPLETION):
+        return fallback
+    try:
+        summary_run = _turn(session, COMPLETION_SUMMARY_PROMPT, label="summary", fields=fields)
+    except Exception as exc:  # noqa: BLE001 - the summary must never fail the run
+        LOGGER.warning("completion summary failed (%s); using the final report", exc)
+        return fallback
+    text = (summary_run.text or "").strip()
+    if summary_run.status is RunStatus.COMPLETED and text:
+        return text
+    LOGGER.warning(
+        "completion summary ended status=%s; using the final report",
+        summary_run.status.value,
+    )
+    return fallback
+
+
 def _run_goal(
     settings: Settings, fields: dict[str, Any], *, notifier: notify.Notifier | None = None
 ) -> int:
@@ -2080,20 +2121,21 @@ def _run_goal(
                     )
                     status = "failed"
                     return 2
+                session = build_session(
+                    workspace_settings,
+                    journal=journal.append if journal is not None else None,
+                    memory_store=memory_store,
+                    global_memory=global_memory,
+                    skills=skills,
+                    on_compaction=compaction,
+                    context_notes=tuple(notes),
+                    task_root=layout.storage,
+                    runtime_root=layout.runtime,
+                    goal=goal,
+                    notifier=notifier,
+                )
                 run = _turn(
-                    build_session(
-                        workspace_settings,
-                        journal=journal.append if journal is not None else None,
-                        memory_store=memory_store,
-                        global_memory=global_memory,
-                        skills=skills,
-                        on_compaction=compaction,
-                        context_notes=tuple(notes),
-                        task_root=layout.storage,
-                        runtime_root=layout.runtime,
-                        goal=goal,
-                        notifier=notifier,
-                    ),
+                    session,
                     _first_turn(
                         goal,
                         resume=resume,
@@ -2107,7 +2149,9 @@ def _run_goal(
                     fields=fields,
                 )
                 _report(run)
-                summary = run.text or run.error or ""
+                summary = _completion_summary(
+                    session, run, fields=fields, notifier=notifier
+                )
                 status = run.status.value
                 return 0 if run.status is RunStatus.COMPLETED else 1
             if mode in ("only", "auto"):
@@ -2198,7 +2242,6 @@ def _run_goal(
             fields=fields,
         )
         _report(run)
-        summary = run.text or run.error or ""
 
         plan_phases: list[tuple[str, RunResult]] = []
         if plan is not None and run.status is RunStatus.COMPLETED:
@@ -2233,6 +2276,7 @@ def _run_goal(
         if len(phases) > 1:
             _report_total(phases)
 
+        summary = _completion_summary(session, run, fields=fields, notifier=notifier)
         status = run.status.value
         return 0 if run.status is RunStatus.COMPLETED else 1
     finally:

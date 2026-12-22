@@ -106,6 +106,21 @@ class NotifierTest(unittest.TestCase):
         n.notify(_note(event=EVENT_FAILURE))
         self.assertEqual(len(channel.sent), 1)  # failures always pass
 
+    def test_enabled_for_respects_channels_events_and_min_seconds(self) -> None:
+        channel = RecordingChannel()
+        self.assertFalse(Notifier().enabled_for(EVENT_COMPLETION))
+        filtered = Notifier([channel], events=[EVENT_FAILURE])
+        self.assertTrue(filtered.enabled_for(EVENT_FAILURE))
+        self.assertFalse(filtered.enabled_for(EVENT_COMPLETION))
+        every = Notifier([channel])
+        self.assertTrue(every.enabled_for(EVENT_COMPLETION))
+        slow = Notifier([channel], min_seconds=10_000)
+        self.assertFalse(slow.enabled_for(EVENT_COMPLETION))
+        self.assertTrue(slow.enabled_for(EVENT_FAILURE))
+        closed = Notifier([channel])
+        closed.close()
+        self.assertFalse(closed.enabled_for(EVENT_COMPLETION))
+
     def test_identical_notices_are_deduplicated(self) -> None:
         channel = RecordingChannel()
         n = Notifier([channel])
@@ -203,6 +218,22 @@ class MessageBuilderTest(unittest.TestCase):
         self.assertTrue(done.message.startswith("t · "))
         plain = notify.outcome_message("t", "completed", 12.0)
         self.assertNotIn("\n", plain.message)  # no summary means no trailing blank line
+
+    def test_outcome_message_caps_the_summary_at_300_words(self) -> None:
+        long_summary = " ".join(f"word{index}" for index in range(320))
+        done = notify.outcome_message("t", "completed", 12.0, long_summary)
+        summary = done.message.split("\n", 1)[1]
+        words = summary.split()
+        self.assertEqual(len(words), 301)  # 300 words plus the ellipsis
+        self.assertEqual(words[-1], "…")
+        self.assertEqual(words[0], "word0")
+        self.assertEqual(words[-2], "word299")
+        self.assertNotIn("word300", summary)
+
+    def test_outcome_message_keeps_summary_line_breaks(self) -> None:
+        summary = "What was done.\n\n  Key steps:  \n- a\n- b"
+        done = notify.outcome_message("t", "completed", 1.0, summary)
+        self.assertIn("What was done.\n\nKey steps:\n- a\n- b", done.message)
 
 
 class ParseEventsTest(unittest.TestCase):

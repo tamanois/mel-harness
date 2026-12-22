@@ -1950,7 +1950,7 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
-    def test_completion_notice_carries_the_final_answer(self) -> None:
+    def test_completion_notice_carries_the_executor_summary(self) -> None:
         recorder = RecordingNotifyChannel()
         notifier = run_agent.notify.Notifier([recorder])
         try:
@@ -1958,6 +1958,73 @@ class PlanModeDispatchTests(unittest.TestCase):
                     mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
                     redirect_stdout(io.StringIO()):
                 code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        finally:
+            notifier.close()
+        self.assertEqual(code, 0)
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal", "summary"])
+        self.assertEqual(self.turns[1]["text"], run_agent.COMPLETION_SUMMARY_PROMPT)
+        completions = [
+            notice for notice in recorder.sent
+            if notice.event == run_agent.notify.EVENT_COMPLETION
+        ]
+        self.assertEqual(len(completions), 1)
+        self.assertIn("summary answer", completions[0].message)
+
+    def test_inactive_notifier_skips_the_summary_turn(self) -> None:
+        notifier = run_agent.notify.Notifier([])
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        self.assertEqual(code, 0)
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+
+    def test_failed_summary_falls_back_to_the_final_report(self) -> None:
+        recorder = RecordingNotifyChannel()
+        notifier = run_agent.notify.Notifier([recorder])
+
+        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+            self.turns.append({"session": session, "text": text, "label": label})
+            if label == "summary":
+                return RunResult(status=RunStatus.FAILED, error="summary boom", iterations=1)
+            return RunResult(
+                status=RunStatus.COMPLETED, text="goal answer", iterations=1, elapsed_ms=1000.0
+            )
+
+        try:
+            with self.assertLogs(run_agent.LOGGER.name, level="WARNING"):
+                with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                        mock.patch.object(run_agent, "_turn", side_effect=turn), \
+                        redirect_stdout(io.StringIO()):
+                    code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        finally:
+            notifier.close()
+        self.assertEqual(code, 0)
+        self.assertEqual([t["label"] for t in self.turns], ["goal", "summary"])
+        completions = [
+            notice for notice in recorder.sent
+            if notice.event == run_agent.notify.EVENT_COMPLETION
+        ]
+        self.assertEqual(len(completions), 1)
+        self.assertIn("goal answer", completions[0].message)
+
+    def test_summary_turn_error_never_fails_the_run(self) -> None:
+        recorder = RecordingNotifyChannel()
+        notifier = run_agent.notify.Notifier([recorder])
+
+        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+            if label == "summary":
+                raise RuntimeError("summary boom")
+            return RunResult(
+                status=RunStatus.COMPLETED, text="goal answer", iterations=1, elapsed_ms=1000.0
+            )
+
+        try:
+            with self.assertLogs(run_agent.LOGGER.name, level="WARNING"):
+                with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                        mock.patch.object(run_agent, "_turn", side_effect=turn), \
+                        redirect_stdout(io.StringIO()):
+                    code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
         finally:
             notifier.close()
         self.assertEqual(code, 0)

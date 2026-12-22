@@ -348,6 +348,9 @@ Approval notices carry **risk and purpose only**, never command text,
 narration or goal; `_notifying_prompter` in `cli/run_agent.py` pops the notice around the exec
 approval ask and sends the `approval_silent` rear-view when a `permissive` timeout meant "yes". One
 end-of-run outcome notice is emitted per run from the `finally` of `_run_goal`/`_review_only`;
+a completed run's notice carries an executor-written summary (`COMPLETION_SUMMARY_PROMPT`, capped at
+`OUTCOME_SUMMARY_MAX_WORDS` = 300 words by `_clean_summary`), requested only when
+`Notifier.enabled_for(EVENT_COMPLETION)` is true and falling back to the final report on failure;
 `NOTIFY_MIN_SECONDS` gates completions only (failures always notify), dedupe is by
 `(event, title, message)` and delivery past an approval cap of 5 suppresses further approvals.
 `build_notifier(settings)` reads `llm_agent_notify_enabled/events/min_seconds`; `auto` skips a

@@ -388,8 +388,10 @@ Linux, `NSUserNotification` on macOS) and send the same events to a Telegram cha
 - **Command approval needed** — a `manual`/`review`/`permissive` exec prompt that needs you; the
   notice carries only the risk level and purpose, never the command text.
 - **Approved without review** — rear-view for `permissive` mode when a timeout meant "yes".
-- **Run completed / failed** — one outcome notice per run: task id and elapsed time. Approval,
-  rear-view and failure notices are marked critical so they survive quiet modes.
+- **Run completed / failed** — one outcome notice per run: task id, elapsed time, and for a
+  completed run a short executor-written summary (≤300 words) of what was done and the key steps;
+  failures carry the error instead. Approval, rear-view and failure notices are marked critical so
+  they survive quiet modes.
 
 Settings:
 
