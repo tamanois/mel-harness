@@ -1,0 +1,86 @@
+/** The one-row status strip: a live beacon, the turn, tokens, wall clock and compactions. */
+
+import { formatElapsed, formatUsage } from "../format";
+import type { RunState } from "../state";
+
+const STATUS_LABEL: Record<RunState["status"], string> = {
+  starting: "starting",
+  running: "running",
+  paused: "paused",
+  completed: "completed",
+  failed: "failed",
+  stopped: "stopped",
+};
+
+function speed(value: number | null): string {
+  return value === null || !Number.isFinite(value) ? "" : `${Math.round(value)}/s`;
+}
+
+export function StatusStrip({ state, compact = false }: { state: RunState; compact?: boolean }) {
+  const totals = {
+    prompt_tokens: state.cumulative.prompt_tokens || null,
+    completion_tokens: state.cumulative.completion_tokens || null,
+    total_tokens: state.cumulative.total_tokens || null,
+  };
+  const prefill = speed(state.prefillTokPerSec);
+  const decode = speed(state.decodeTokPerSec);
+  return (
+    <div
+      className={`status-strip ${compact ? "status-strip-compact" : ""}`}
+      data-testid="status-strip"
+    >
+      <span className={`chip chip-${state.status}`} data-testid="status-chip">
+        <i className={`beacon beacon-${state.status}`} data-testid="status-beacon" aria-hidden />
+        {STATUS_LABEL[state.status]}
+      </span>
+      {!compact && state.phase && (
+        <span className="status-metric status-phase" data-testid="status-phase">
+          {state.phase.label} {state.phase.status}
+        </span>
+      )}
+      <span className="status-metric" data-testid="status-turn">
+        turn {state.iteration}
+        {state.limit > 0 ? `/${state.limit}` : ""}
+      </span>
+      {compact ? (
+        <span className="status-metric status-tokens" data-testid="status-tokens">
+          {totals.total_tokens ? `${totals.total_tokens} tok` : formatUsage(totals)}
+        </span>
+      ) : (
+        <span className="status-metric status-tokens" data-testid="status-tokens">
+          {formatUsage(totals)}
+        </span>
+      )}
+      {!compact && state.context && state.context.limit !== null && state.context.limit > 0 && (
+        <span className="status-metric" data-testid="status-context">
+          ctx {Math.min(100, Math.round((state.context.tokens / state.context.limit) * 100))}%
+        </span>
+      )}
+      <span className="status-metric" data-testid="status-elapsed">
+        {formatElapsed(state.elapsedMs)}
+      </span>
+      {(prefill || decode) && (
+        <span className="status-metric status-speed" data-testid="status-speed">
+          {prefill ? `prefill ${prefill}` : ""}
+          {prefill && decode ? " · " : ""}
+          {decode ? `decode ${decode}` : ""}
+        </span>
+      )}
+      {!compact && state.compactions > 0 && (
+        <span className="status-metric" data-testid="status-compactions">
+          compacted ×{state.compactions}
+        </span>
+      )}
+      {!compact && state.stepsTotal > 0 && (
+        <span className="status-metric" data-testid="status-steps">
+          {state.stepsDone}/{state.stepsTotal} steps
+        </span>
+      )}
+      {compact && !state.connected && (
+        <span className="status-metric status-offline" data-testid="status-offline">
+          offline
+        </span>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,310 @@
+/** Pure run-state reducer: one watched run's live status, driven by SSE events.
+ *  Beyond the run metrics it accumulates the transcript (`messages`) and the
+ *  log ring (`logs`) live, so the chat and the logs modal are fed from one
+ *  reducer while the run is being watched. */
+
+import type { RunEvent } from "./events";
+
+export type RunStatus = "starting" | "running" | "paused" | "completed" | "failed" | "stopped";
+
+/** Caps that keep a long watch memory-safe. */
+export const MAX_MESSAGES = 1000;
+export const MAX_LOGS = 500;
+
+/** One live transcript message, appended from `transcript` events. */
+export interface LiveMessage {
+  role: string;
+  content: string;
+  tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+  tool_call_id?: string;
+  run_id: string;
+  ts: number;
+  meta?: Record<string, unknown>;
+  truncated?: boolean;
+}
+
+/** One live log line, appended from `log` events. */
+export interface LogLine {
+  level: string;
+  text: string;
+  logger: string;
+  ts: number;
+}
+
+/** One open command-approval card; mirrored by the `approval_required` event. */
+export interface ApprovalCard {
+  nonce: string;
+  command: string;
+  purpose: string;
+  cwd: string;
+  narration: string;
+  risk: string;
+  justification: string;
+  onTimeout: string;
+  timeoutSeconds: number;
+}
+
+/** The context measurement the provider (or the estimator) reports per loop. */
+export interface ContextInfo {
+  tokens: number;
+  limit: number | null;
+  source: string;
+}
+
+/** The finished `compaction_finish` snapshot, kept for the context panel. */
+export interface CompactionDetail {
+  before: number;
+  after: number;
+  source: string;
+  limit: number;
+  ratio: number;
+  elapsedMs: number;
+  checkpoint: string;
+}
+
+export interface ResolvedApproval {
+  nonce: string;
+  decision: string;
+}
+
+export interface RunState {
+  status: RunStatus;
+  runId: string;
+  taskId: string;
+  goal: string;
+  iteration: number;
+  limit: number;
+  cumulative: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  elapsedMs: number | null;
+  compactions: number;
+  stepsTotal: number;
+  stepsDone: number;
+  nextText: string;
+  phase: { label: string; status: string } | null;
+  context: ContextInfo | null;
+  lastCompaction: CompactionDetail | null;
+  approval: ApprovalCard | null;
+  resolvedApprovals: ResolvedApproval[];
+  error: string;
+  finalText: string;
+  events: RunEvent[];
+  /** Live transcript, oldest first, capped at `MAX_MESSAGES`. */
+  messages: LiveMessage[];
+  /** Live log ring, oldest first, capped at `MAX_LOGS`. */
+  logs: LogLine[];
+  /** True while the SSE connection to the run is open. */
+  connected: boolean;
+  /** Prefill/decode speed from the terminal `run_finished` (tok/s), if sent. */
+  prefillTokPerSec: number | null;
+  decodeTokPerSec: number | null;
+}
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function totals(value: unknown): RunState["cumulative"] {
+  const source = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  return {
+    prompt_tokens: num(source.prompt_tokens) ?? 0,
+    completion_tokens: num(source.completion_tokens) ?? 0,
+    total_tokens: num(source.total_tokens) ?? 0,
+  };
+}
+
+export function initialRunState(): RunState {
+  return {
+    status: "starting",
+    runId: "",
+    taskId: "",
+    goal: "",
+    iteration: 0,
+    limit: 0,
+    cumulative: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    elapsedMs: null,
+    compactions: 0,
+    stepsTotal: 0,
+    stepsDone: 0,
+    nextText: "",
+    phase: null,
+    context: null,
+    lastCompaction: null,
+    approval: null,
+    resolvedApprovals: [],
+    error: "",
+    finalText: "",
+    events: [],
+    messages: [],
+    logs: [],
+    connected: false,
+    prefillTokPerSec: null,
+    decodeTokPerSec: null,
+  };
+}
+
+function transcriptMessage(ev: RunEvent): LiveMessage {
+  const meta =
+    ev.meta && typeof ev.meta === "object" ? (ev.meta as Record<string, unknown>) : undefined;
+  return {
+    role: typeof ev.role === "string" ? ev.role : "unknown",
+    content: typeof ev.content === "string" ? ev.content : "",
+    tool_calls: Array.isArray(ev.tool_calls)
+      ? (ev.tool_calls as LiveMessage["tool_calls"])
+      : undefined,
+    tool_call_id: typeof ev.tool_call_id === "string" ? ev.tool_call_id : undefined,
+    run_id: String(ev.run_id ?? ""),
+    ts: Number(ev.ts) || 0,
+    meta,
+    truncated: ev.truncated === true,
+  };
+}
+
+function approvalCard(ev: RunEvent): ApprovalCard | null {
+  const nonce = str(ev.nonce);
+  if (!nonce) return null;
+  return {
+    nonce,
+    command: str(ev.command),
+    purpose: str(ev.purpose),
+    cwd: str(ev.cwd),
+    narration: str(ev.narration),
+    risk: str(ev.risk),
+    justification: str(ev.justification),
+    onTimeout: str(ev.on_timeout) || "deny",
+    timeoutSeconds: num(ev.timeout_seconds) ?? 0,
+  };
+}
+
+export function applyEvent(state: RunState, ev: RunEvent): RunState {
+  const events = state.events.length >= MAX_MESSAGES ? state.events.slice(1) : state.events;
+  const next = { ...state, events: [...events, ev] };
+  switch (ev.type) {
+    case "transcript": {
+      const messages = [...next.messages, transcriptMessage(ev)];
+      return { ...next, messages: messages.slice(-MAX_MESSAGES) };
+    }
+    case "log": {
+      const logs = [
+        ...next.logs,
+        {
+          level: typeof ev.level === "string" ? ev.level : "INFO",
+          text: typeof ev.text === "string" ? ev.text : "",
+          logger: typeof ev.logger === "string" ? ev.logger : "",
+          ts: Number(ev.ts) || 0,
+        },
+      ];
+      return { ...next, logs: logs.slice(-MAX_LOGS) };
+    }
+    case "run_started":
+      next.status = "running";
+      next.runId = str(ev.run_id);
+      next.taskId = str(ev.task_id);
+      next.goal = str(ev.goal);
+      return next;
+    case "phase":
+      next.phase = { label: str(ev.label), status: str(ev.status) };
+      return next;
+    case "loop": {
+      const iteration = num(ev.iteration) ?? next.iteration;
+      const cumulative = ev.cumulative_usage !== undefined ? totals(ev.cumulative_usage) : next.cumulative;
+      const totalElapsed = num(ev.total_elapsed_ms);
+      const contextLimit = num(ev.context_limit);
+      const contextTokens = num(ev.context_tokens);
+      const context =
+        contextTokens !== null && ev.context_source !== undefined
+          ? { tokens: contextTokens, limit: contextLimit, source: str(ev.context_source) || "estimate" }
+          : next.context;
+      return {
+        ...next,
+        // A loop event means the run is executing again: a resume cleared the pause.
+        status: next.status === "paused" || next.status === "starting" ? "running" : next.status,
+        iteration,
+        limit: num(ev.limit) ?? next.limit,
+        cumulative,
+        elapsedMs: totalElapsed ?? next.elapsedMs,
+        context,
+      };
+    }
+    case "checklist_tick": {
+      if (typeof ev.steps_total === "number" && typeof ev.steps_done === "number") {
+        return {
+          ...next,
+          stepsTotal: ev.steps_total,
+          stepsDone: ev.steps_done,
+          nextText: str(ev.next_text),
+        };
+      }
+      const checked = ev.checked !== false;
+      return {
+        ...next,
+        stepsTotal: Math.max(next.stepsTotal, next.stepsDone + 1),
+        stepsDone: checked ? next.stepsDone + 1 : Math.max(0, next.stepsDone - 1),
+        nextText: str(ev.next_text),
+      };
+    }
+    case "approval_required": {
+      const nonce = str(ev.nonce);
+      if (ev.resolved === true) {
+        const approvals = [...next.resolvedApprovals, { nonce, decision: str(ev.decision) }];
+        const approval = next.approval && next.approval.nonce === nonce ? null : next.approval;
+        return { ...next, approval, resolvedApprovals: approvals };
+      }
+      const card = approvalCard(ev);
+      return card ? { ...next, approval: card } : next;
+    }
+    case "compaction_start":
+      return next;
+    case "compaction_finish": {
+      const before = num(ev.before);
+      const after = num(ev.after);
+      const limit = num(ev.limit);
+      const ratio = num(ev.ratio);
+      const elapsed = num(ev.elapsed_ms);
+      const lastCompaction =
+        before !== null && after !== null && limit !== null && ratio !== null
+          ? {
+              before,
+              after,
+              source: str(ev.source) || "estimate",
+              limit,
+              ratio,
+              elapsedMs: elapsed ?? 0,
+              checkpoint: str(ev.checkpoint),
+            }
+          : next.lastCompaction;
+      return { ...next, compactions: next.compactions + 1, lastCompaction };
+    }
+    case "run_paused":
+      return { ...next, status: "paused" };
+    case "run_stopped":
+      return { ...next, status: "stopped" };
+    case "run_finished": {
+      const status = str(ev.status) as RunStatus;
+      const cumulative = ev.usage !== undefined ? totals(ev.usage) : next.cumulative;
+      return {
+        ...next,
+        status: status === "completed" || status === "failed" || status === "stopped" ? status : next.status,
+        runId: str(ev.run_id) || next.runId,
+        taskId: str(ev.task_id) || next.taskId,
+        cumulative,
+        elapsedMs: num(ev.elapsed_ms) ?? next.elapsedMs,
+        error: str(ev.error),
+        finalText: str(ev.text),
+        approval: null,
+        prefillTokPerSec: num(ev.prefill_tokens_per_second) ?? next.prefillTokPerSec,
+        decodeTokPerSec: num(ev.decode_tokens_per_second) ?? next.decodeTokPerSec,
+      };
+    }
+    default:
+      return next;
+  }
+}
+
+/** Mark the SSE connection state without an event round-trip. */
+export function withConnected(state: RunState, connected: boolean): RunState {
+  return state.connected === connected ? state : { ...state, connected };
+}

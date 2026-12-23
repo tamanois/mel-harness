@@ -369,6 +369,7 @@ def build_toolset(
     with_exec: bool = True,
     runtime_root: str | Path | None = None,
     notifier: notify.Notifier | None = None,
+    prompt: Callable[[dict[str, Any], int], str] | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -376,6 +377,8 @@ def build_toolset(
     ``memory_store=None`` leave out the tools those agents must never see.
     ``state_target`` is this run's plan state file: when it is set, the checklist
     tools are offered already bound to it, so they take no path to get wrong.
+    ``prompt`` overrides the exec-approval channel: a web run injects its own
+    prompter so the ask rides the browser instead of the terminal.
     """
     gate = ToolGate.from_settings(settings)
     parts = [clock_tool()]
@@ -425,7 +428,9 @@ def build_toolset(
                 narration=narration,
                 jobs=registry,
                 prompt=(
-                    _notifying_prompter(notifier) if notifier is not None else None
+                    prompt
+                    if prompt is not None
+                    else (_notifying_prompter(notifier) if notifier is not None else None)
                 ),
             )
         )
@@ -759,13 +764,15 @@ def build_agent(
     runtime_root: str | Path | None = None,
     goal: str = "",
     notifier: notify.Notifier | None = None,
+    prompt: Callable[[dict[str, Any], int], str] | None = None,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
 
     ``extra_instructions`` is appended to the resolved instructions; the planning
     phase uses it to inject the plan workflow. ``protected_paths`` are files the
     executor must never rewrite (the plan and its state file), and ``state_target``
-    is the state file the bound checklist tools operate on.
+    is the state file the bound checklist tools operate on. ``prompt`` overrides
+    the exec-approval channel (see :func:`build_toolset`).
     """
     toolset: ToolSet | None = None
     if settings.llm_agent_tools:
@@ -792,6 +799,7 @@ def build_agent(
             goal=goal,
             runtime_root=runtime_root,
             notifier=notifier,
+            prompt=prompt,
         )
         # Only the delegation tools (browser_explore, computer_use) reach the executor;
         # the raw MCP tools stay in their sub-agents, so their output never grows the
@@ -892,8 +900,14 @@ def build_planner_session(
     task_root: str | Path | None = None,
     global_memory: GlobalMemory | None = None,
     skills: SkillStore | None = None,
+    on_loop: Callable[[LoopProgress], None] | None = None,
+    on_message: Callable[[str, Sequence[str]], None] | None = None,
 ) -> ChatSession:
-    """Planner session: its own client (own model/base/key) over a read-only toolset."""
+    """Planner session: its own client (own model/base/key) over a read-only toolset.
+
+    ``on_loop``/``on_message`` replace the console observers so a web run can
+    stream the planner's turns as events instead of printing them.
+    """
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
     # Delegation tools reach the planner only when their wiring can work: browser_explore
     # needs the MCP command, and its evidence sink lives under the task storage.
@@ -926,8 +940,8 @@ def build_planner_session(
     return ChatSession(
         LLMClient(planner_settings(settings)),
         agent,
-        on_loop=_print_loop if show_loop else None,
-        on_message=_message_observer(show_loop),
+        on_loop=on_loop if on_loop is not None else (_print_loop if show_loop else None),
+        on_message=on_message if on_message is not None else _message_observer(show_loop),
         on_compaction_event=_print_compaction_event,
     )
 
@@ -1259,13 +1273,16 @@ def _plan_phase(
     answers: Sequence[planner.PlanAnswer] | None = None,
     global_memory: GlobalMemory | None = None,
     skills: SkillStore | None = None,
+    on_loop: Callable[[LoopProgress], None] | None = None,
+    on_message: Callable[[str, Sequence[str]], None] | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
     ``target`` pins the plan path (a replan rewrites the plan already on disk); when
     it is omitted a new, goal-named path is generated. ``base`` is the plan a replan
     revises: its text and progress frame the prompt, and a file the planner did not
-    rewrite is treated as stale rather than accepted as the answer.
+    rewrite is treated as stale rather than accepted as the answer. ``on_loop`` and
+    ``on_message`` replace the console observers (a web run streams them as events).
 
     The plan is ``None`` when planning failed or produced nothing usable: a broken
     plan phase must not fail an otherwise viable run, so the caller continues
@@ -1291,7 +1308,13 @@ def _plan_phase(
         # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
         prompt = planner.planner_prompt(goal)
     session = build_planner_session(
-        settings, target, task_root=task_root, global_memory=global_memory, skills=skills
+        settings,
+        target,
+        task_root=task_root,
+        global_memory=global_memory,
+        skills=skills,
+        on_loop=on_loop,
+        on_message=on_message,
     )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     _report(run, show_text=report_text)
@@ -1663,6 +1686,8 @@ def _task_review(
     skills: SkillStore | None = None,
     evidence_messages: Sequence[Mapping[str, Any]] | None = None,
     goal: str = "",
+    on_loop: Callable[[LoopProgress], None] | None = None,
+    on_message: Callable[[str, Sequence[str]], None] | None = None,
 ) -> list[tuple[str, RunResult]]:
     """Verify the finished plan with the task reviewer, optionally fixing and re-verifying.
 
@@ -1754,8 +1779,12 @@ def _task_review(
         reviewer = ChatSession(
             client,
             agent,
-            on_loop=_print_loop if show_loop else None,
-            on_message=_message_observer(show_loop),
+            on_loop=on_loop if on_loop is not None else (_print_loop if show_loop else None),
+            on_message=(
+                on_message
+                if on_message is not None
+                else _message_observer(show_loop)
+            ),
             on_compaction_event=_print_compaction_event,
         )
         run = _review_turn(
@@ -1845,6 +1874,26 @@ def _checkpoint_observer(
         store.record_checkpoint(text)
 
     return record
+
+
+def _with_checkpoint_summary(
+    *observers: Callable[[str], None] | None,
+) -> Callable[[str], None] | None:
+    """Fan one compaction summary out to every observer; none may break the run."""
+    callbacks = [observer for observer in observers if observer is not None]
+    if not callbacks:
+        return None
+
+    def summary(text: str) -> None:
+        for observer in callbacks:
+            try:
+                observer(text)
+            except Exception as exc:  # noqa: BLE001 - observers must never break the run
+                LOGGER.warning(
+                    "checkpoint summary observer failed: %s: %s", type(exc).__name__, exc
+                )
+
+    return summary
 
 
 def _journal_observer(

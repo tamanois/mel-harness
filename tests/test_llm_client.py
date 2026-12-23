@@ -1671,6 +1671,35 @@ class MeasuredPromptTests(unittest.TestCase):
         self.assertEqual(info.limit, 20_000)
         self.assertAlmostEqual(info.ratio, 0.5)
 
+    def test_loop_progress_carries_the_context_measurement(self) -> None:
+        seen: list[LoopProgress] = []
+        client = self._client(llm_context_tokens=200_000, llm_context_compact_ratio=0.9)
+        self._run(client, first=12_000, second=20_000, on_loop=seen.append)
+        self.assertTrue(seen)
+        # The second tool turn is anchored on the provider's 20_000-token count.
+        progress = seen[1]
+        self.assertEqual(progress.context_source, "provider")
+        self.assertEqual(progress.context_limit, 200_000)
+        self.assertGreaterEqual(progress.context_tokens, 20_000)
+
+    def test_loop_progress_marks_an_unmeasured_context_as_the_estimate(self) -> None:
+        seen: list[LoopProgress] = []
+        zero = {"prompt_tokens": 0, "completion_tokens": 1, "total_tokens": 1}
+        responses = [
+            _tool_response(_ToolCall("a", "read_file", {"path": "a"}), usage=zero),
+            _response("done", usage=zero),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            self._client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                on_loop=seen.append,
+            )
+        self.assertTrue(seen)
+        self.assertEqual(seen[0].context_source, "estimate")
+        self.assertEqual(seen[0].context_limit, 20_000)
+
 
 if __name__ == "__main__":
     unittest.main()

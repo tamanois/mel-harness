@@ -1,0 +1,814 @@
+"""The web interface server: FastAPI + SSE over one subprocess worker per run.
+
+Run creation spawns a ``web.worker`` subprocess (never the agent in-process),
+a per-worker pump thread drains its events into a bounded buffer, and the SSE
+endpoint replays that buffer to subscribers. Two-tier stop: the graceful
+``stop`` command ends the run at its next turn boundary, and if the worker is
+still alive ``STOP_GRACE_SECONDS`` later the server escalates to SIGTERM
+(then SIGKILL inside the worker handle).
+
+Auth: when ``web_auth_token`` is set every ``/api/`` request must carry
+``Authorization: Bearer <token>`` (single user; the token is never logged).
+Settings the UI edits persist in a web-only overlay (``web/settings_store.py``)
+and reach workers through an explicit spawn environment; ``.env`` keeps serving
+console and CLI runs untouched.
+
+Beyond the live run surface, the server serves durable history: the merged task
+transcript (``/api/tasks/{id}/transcript``, every run's journal in one list),
+the task list (paginated, with the live worker per task), per-run log files
+(``/api/tasks/{id}/runs/{run_id}/log``) and the editable settings surface
+(``GET``/``PATCH /api/settings``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+import shutil
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from datetime import date, datetime
+from itertools import islice
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from agents import checkpoint
+from agents.tasks import RUNTIME_DIR, RUNS_DIR, STORAGE_DIR, TASKS_DIR
+from core import run_log
+from core.config import Settings
+from tools.files.checklist import checklist_progress
+from tools.files.service import FileTools
+from web import events, settings_store
+from web.workers import AgentWorker, WorkerError, build_worker_env
+
+LOGGER = logging.getLogger("web.app")
+
+#: How long a graceful stop may take before SIGTERM escalates.
+STOP_GRACE_SECONDS = 10.0
+#: Events one run keeps buffered for late or reconnecting subscribers.
+EVENT_BUFFER = 1000
+#: Seconds a quiet SSE stream waits before a keep-alive comment.
+SSE_HEARTBEAT_SECONDS = 15.0
+#: How many trailing log lines the log-tail endpoint serves at most.
+LOG_TAIL_MAX_LINES = 2000
+#: The built SPA (`npm --prefix webui run build`), served at `/` when present.
+SPA_DIST = Path(__file__).resolve().parent.parent / "webui" / "dist"
+
+
+class RunRequest(BaseModel):
+    goal: str = ""
+    task_id: str = ""
+    resume: bool = False
+    replan: bool = False
+    review_only: bool = False
+    #: Per-run autonomy overrides; empty keeps the configured setting.
+    exec_mode: str = ""
+    plan_mode: str = ""
+    task_reviewer_mode: str = ""
+
+
+class MessageRequest(BaseModel):
+    text: str
+
+
+class ApprovalRequest(BaseModel):
+    nonce: str = ""
+    decision: str = ""
+
+
+class SettingsRequest(BaseModel):
+    values: dict[str, Any] = {}
+
+
+#: The valid values of the per-run autonomy overrides (the Settings literals).
+_EXEC_MODES = ("disabled", "manual", "review", "permissive", "dangerous")
+_PLAN_MODES = ("off", "only", "auto", "existing")
+_REVIEWER_MODES = ("off", "review", "fix")
+
+
+class _RunRecord:
+    """Server-side state for one worker: a bounded event buffer and its pump thread."""
+
+    def __init__(self, worker_id: str, worker: AgentWorker) -> None:
+        self.worker_id = worker_id
+        self.worker = worker
+        self.task_id = ""
+        self.done = False
+        self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_BUFFER)
+        self._total = 0
+        self._cond = threading.Condition()
+        self._pump = threading.Thread(target=self._pump_loop, daemon=True, name=f"pump-{worker_id}")
+
+    def start(self) -> None:
+        self._pump.start()
+
+    def stop(self) -> None:
+        """Ask the run to stop gracefully; escalate to SIGTERM if it lingers."""
+
+        def escalate() -> None:
+            deadline = time.monotonic() + STOP_GRACE_SECONDS
+            while self.worker.alive and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if self.worker.alive:
+                self.worker.terminate()
+
+        threading.Thread(target=escalate, daemon=True, name=f"stop-{self.worker_id}").start()
+
+    @property
+    def event_count(self) -> int:
+        with self._cond:
+            return self._total
+
+    def since(self, index: int) -> tuple[list[dict[str, Any]], int, bool]:
+        """Events buffered after ``index``, plus the buffer total and whether the run ended."""
+        with self._cond:
+            first = self._total - len(self._events)
+            batch = list(islice(self._events, max(0, index - first), None))
+            return batch, self._total, self.done
+
+    def wait(self, index: float, timeout: float = SSE_HEARTBEAT_SECONDS) -> None:
+        """Block until events past ``index`` arrive or the run ends (or the heartbeat is due)."""
+        with self._cond:
+            self._cond.wait_for(lambda: self._total > index or self.done, timeout=timeout)
+
+    def _pump_loop(self) -> None:
+        while True:
+            try:
+                batch = self.worker.poll(timeout=0.25)
+            except (OSError, WorkerError):
+                batch = []
+            if batch:
+                with self._cond:
+                    for payload in batch:
+                        # Server-authoritative seq: the single funnel here covers
+                        # every event (including approval cards that bypass the
+                        # runner's own emit), so it doubles as the SSE ``id``.
+                        self._total += 1
+                        payload["seq"] = self._total
+                        self._events.append(payload)
+                        if (
+                            payload.get("type") == events.KIND_RUN_STARTED
+                            and payload.get("task_id")
+                        ):
+                            self.task_id = str(payload["task_id"])
+                    self._cond.notify_all()
+            if not self.worker.alive:
+                # One last drain of whatever died in the pipe, then close the run.
+                try:
+                    final = self.worker.poll(timeout=0.0)
+                except (OSError, WorkerError):
+                    final = []
+                if final:
+                    with self._cond:
+                        for payload in final:
+                            self._total += 1
+                            payload["seq"] = self._total
+                            self._events.append(payload)
+                        self._cond.notify_all()
+                with self._cond:
+                    self.done = True
+                    self._cond.notify_all()
+                return
+
+
+def _tail_lines(path: Path, count: int) -> list[str]:
+    """The last ``count`` lines of a file, read from the end in 8 KiB blocks."""
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        block = 8192
+        data = b""
+        while data.count(b"\n") <= count and size > 0:
+            read = min(block, size)
+            size -= read
+            handle.seek(size)
+            data = handle.read(read) + data
+    return data.decode("utf-8", errors="replace").splitlines()[-count:]
+
+
+def _log_path(settings: Settings) -> Path:
+    """The active log file: the exact override, else the run's dated file."""
+    if settings.log_file.strip():
+        return Path(settings.log_file)
+    if not settings.log_dir.strip():
+        return Path()
+    return (
+        Path(settings.log_dir) / f"{settings.log_file_prefix.strip() or 'agent'}-{date.today()}.log"
+    )
+
+
+def _task_runtime(settings: Settings, task_id: str) -> Path:
+    """The runtime directory of one task, guarded against traversal."""
+    tasks_root = Path(settings.llm_agent_dir) / TASKS_DIR
+    runtime = (tasks_root / task_id / RUNTIME_DIR).resolve()
+    if not str(runtime).startswith(str(tasks_root.resolve())):
+        raise HTTPException(status_code=404, detail="unknown task")
+    return runtime
+
+
+def _task_dir(settings: Settings, task_id: str) -> tuple[Path, Path, dict[str, Any]]:
+    """``(tasks_root, task_dir, manifest)`` for one task, guarded against traversal."""
+    tasks_root = (Path(settings.llm_agent_dir) / TASKS_DIR).resolve()
+    task_dir = (tasks_root / task_id).resolve()
+    if not str(task_dir).startswith(str(tasks_root)) or not task_dir.is_dir():
+        raise HTTPException(status_code=404, detail="unknown task")
+    manifest: dict[str, Any] = {}
+    try:
+        data = json.loads((task_dir / RUNTIME_DIR / "task.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            manifest = data
+    except (OSError, ValueError):
+        pass
+    return tasks_root, task_dir, manifest
+
+
+def _task_file_tools(settings: Settings, task_dir: Path, manifest: dict[str, Any]) -> FileTools:
+    """Sandboxed file tools over one task's workspace root and its ``.task/`` storage."""
+    workspace = str(manifest.get("workspace") or settings.llm_agent_workspace or task_dir.parent)
+    storage = task_dir / STORAGE_DIR
+    return FileTools(
+        workspace,
+        task_root=str(storage) if storage.is_dir() else None,
+        access_mode=settings.llm_agent_access_mode,
+    )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    # The UI's overlay wins over ``.env``/shell defaults when settings is not supplied.
+    if settings is None:
+        settings = settings_store.apply_overlay(Settings())
+    app = FastAPI(title="litellm agent web", docs_url=None, redoc_url=None)
+    app.state.settings = settings
+    app.state.workers = {}
+    app.state.lock = threading.Lock()
+
+    @app.middleware("http")
+    async def authenticate(request: Request, call_next: Any) -> Any:  # type: ignore[no-untyped-def]
+        if request.url.path.startswith("/api/"):
+            token = settings.web_auth_token
+            if token:
+                header = request.headers.get("authorization", "")
+                scheme, _, value = header.partition(" ")
+                if scheme.lower() != "bearer" or not secrets.compare_digest(value.strip(), token):
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+            request.state.user = request.headers.get("x-user", "").strip() or "default"
+        return await call_next(request)
+
+    def record_for(worker_id: str) -> _RunRecord:
+        with app.state.lock:
+            record = app.state.workers.get(worker_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="unknown run")
+        return record
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        """What the app believes it is: the page that answers 'is it configured right?'."""
+        current = app.state.settings
+        return {
+            "ok": True,
+            "model": current.model_name,
+            "api_base": str(current.api_base or current.llm_host or ""),
+            "api_key_set": bool(current.api_key.get_secret_value()),
+            "auth_required": bool(current.web_auth_token),
+            "workspace": str(current.llm_agent_workspace or ""),
+            "agent_dir": str(current.llm_agent_dir),
+            "tasks_dir": str(Path(current.llm_agent_dir) / TASKS_DIR),
+            "log_path": str(_log_path(current)),
+            "overlay_active": settings_store.overlay_path().is_file(),
+            "schema_version": events.SCHEMA_VERSION,
+        }
+
+    @app.get("/api/settings")
+    async def settings_view() -> dict[str, Any]:
+        return {
+            "fields": settings_store.field_descriptors(app.state.settings),
+            "groups": list(settings_store.GROUPS),
+            "overlay_path": str(settings_store.overlay_path()),
+            "overlay_active": settings_store.overlay_path().is_file(),
+        }
+
+    @app.patch("/api/settings")
+    async def patch_settings(body: SettingsRequest) -> dict[str, Any]:
+        """Validate against the model, persist to the overlay, apply to new runs."""
+        nonlocal settings
+        values = dict(body.values)
+        # Empty secret submissions mean "keep the current value".
+        for name in list(values):
+            spec = settings_store.FIELD_BY_NAME.get(name)
+            if spec is not None and spec.secret and not str(values[name] or "").strip():
+                values.pop(name)
+        try:
+            updates = settings_store.validate_updates(values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            settings_store.write_overlay(updates)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"could not save settings: {exc}") from exc
+        settings = settings.model_copy(update=updates)
+        app.state.settings = settings
+        LOGGER.info(
+            "web settings updated: %s", ", ".join(sorted(updates)) or "(no changes)"
+        )
+        return {"ok": True, "fields": settings_store.field_descriptors(settings)}
+
+    @app.get("/api/tasks")
+    async def list_tasks(limit: int = 8, offset: int = 0) -> dict[str, Any]:
+        """Tasks newest-first, paginated, each tagged with its live worker (if any)."""
+        current = app.state.settings
+        tasks_root = Path(current.llm_agent_dir) / TASKS_DIR
+        tasks: list[dict[str, Any]] = []
+        if tasks_root.is_dir():
+            for task_dir in sorted(tasks_root.iterdir()):
+                manifest_path = task_dir / RUNTIME_DIR / "task.json"
+                if not manifest_path.is_file():
+                    continue
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(manifest, dict):
+                    continue
+                tasks.append(
+                    {
+                        "task_id": manifest.get("task_id", task_dir.name),
+                        "goal": str(manifest.get("goal", ""))[:500],
+                        "created_at": manifest.get("created_at", ""),
+                        "updated_at": manifest.get("updated_at", ""),
+                        "latest_run": manifest.get("latest_run", ""),
+                        "plan_file": manifest.get("plan_file", ""),
+                    }
+                )
+        tasks.sort(key=lambda task: str(task["updated_at"]), reverse=True)
+        with app.state.lock:
+            live = {
+                record.task_id: record.worker_id
+                for record in app.state.workers.values()
+                if record.task_id and record.worker.alive
+            }
+        for task in tasks:
+            task["active_worker_id"] = live.get(str(task["task_id"]), "")
+        total = len(tasks)
+        start = max(0, int(offset))
+        page_size = max(1, min(int(limit), 100))
+        page = tasks[start : start + page_size]
+        return {
+            "tasks": page,
+            "total": total,
+            "offset": start,
+            "limit": page_size,
+            "has_more": start + len(page) < total,
+        }
+
+    @app.delete("/api/tasks/{task_id}")
+    async def delete_task(task_id: str) -> dict[str, Any]:
+        """Delete a task and its runtime/storage; a live run for it is terminated first."""
+        current = app.state.settings
+        _, task_dir, _ = _task_dir(current, task_id)
+        with app.state.lock:
+            doomed = [
+                (worker_id, record)
+                for worker_id, record in app.state.workers.items()
+                if record.task_id == task_id and record.worker.alive
+            ]
+            for worker_id, _ in doomed:
+                app.state.workers.pop(worker_id, None)
+        for _, record in doomed:
+            record.stop()  # two-tier stop, then the directory goes regardless
+            record.worker.terminate()
+        try:
+            shutil.rmtree(task_dir)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"could not delete task: {exc}") from exc
+        return {"ok": True, "task_id": task_id, "stopped_runs": len(doomed)}
+
+    @app.get("/api/tasks/{task_id}/sessions")
+    async def list_sessions(task_id: str) -> list[dict[str, Any]]:
+        runtime = _task_runtime(app.state.settings, task_id)
+        runs_root = runtime / RUNS_DIR
+        sessions: list[dict[str, Any]] = []
+        if runs_root.is_dir():
+            for record_path in sorted(runs_root.glob("*.json")):
+                data = run_log.read_record(record_path)
+                if not data:
+                    continue
+                if data.get("status") == "running":
+                    data = {**data, "status": "aborted"}
+                sessions.append(
+                    {
+                        "run_id": data.get("run_id", record_path.stem),
+                        "task_id": data.get("task_id", task_id),
+                        "label": data.get("label", ""),
+                        "prompt": str(data.get("prompt", ""))[:500],
+                        "status": data.get("status", "unknown"),
+                        "started_at": data.get("started_at", ""),
+                        "elapsed_ms": data.get("elapsed_ms"),
+                        "phases": data.get("phases", []),
+                    }
+                )
+        sessions.sort(key=lambda session: str(session["started_at"]), reverse=True)
+        return sessions
+
+    @app.get("/api/tasks/{task_id}/runs/{run_id}/log")
+    async def run_log_tail(task_id: str, run_id: str, tail: int = 400) -> dict[str, Any]:
+        """A finished run's tee'd log file (the same lines the live modal showed)."""
+        runtime = _task_runtime(app.state.settings, task_id)
+        guarded = (runtime / RUNS_DIR / f"{run_id}.log").resolve()
+        if not str(guarded).startswith(str(runtime)) or not guarded.is_file():
+            raise HTTPException(status_code=404, detail="no log for this run")
+        count = max(1, min(int(tail), LOG_TAIL_MAX_LINES))
+        return {"task_id": task_id, "run_id": run_id, "lines": _tail_lines(guarded, count)}
+
+    @app.get("/api/tasks/{task_id}/plan")
+    async def task_plan(task_id: str) -> dict[str, Any]:
+        _, task_dir, manifest = _task_dir(settings, task_id)
+        plan_file = str(manifest.get("plan_file") or "")
+        if not plan_file:
+            raise HTTPException(status_code=404, detail="this task has no plan")
+        tools = _task_file_tools(settings, task_dir, manifest)
+        try:
+            content = tools.read_file(path=plan_file, max_lines=2000)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        steps: list[dict[str, Any]] = []
+        done = 0
+        total = 0
+        plan_state = str(manifest.get("plan_state") or "")
+        if plan_state:
+            try:
+                progress = checklist_progress(tools.sandbox, plan_state)
+                steps = progress["steps"]
+                done = int(progress["checked"])
+                total = int(progress["items"])
+            except (ValueError, OSError):
+                pass
+        return {
+            "task_id": task_id,
+            "plan_file": plan_file,
+            "plan_state": plan_state,
+            "text": content,
+            "steps": steps,
+            "done": done,
+            "total": total,
+        }
+
+    @app.get("/api/tasks/{task_id}/context")
+    async def task_context(task_id: str) -> dict[str, Any]:
+        """What the model would see on a resume: the context pointer + its checkpoint."""
+        _, _, _ = _task_dir(app.state.settings, task_id)
+        runtime = _task_runtime(app.state.settings, task_id)
+        pointer = checkpoint.read_task_context(runtime)
+        snapshot: dict[str, Any] | None = None
+        if pointer and pointer.get("run_id"):
+            loaded = checkpoint.load_checkpoint(runtime, str(pointer["run_id"]))
+            if loaded is not None:
+                snapshot = {
+                    "run_id": loaded.run_id,
+                    "status": loaded.status,
+                    "summary": loaded.summary,
+                    "messages": len(loaded.history),
+                    "iterations": loaded.iterations,
+                    "tool_calls_made": loaded.tool_calls_made,
+                    "cumulative_usage": dict(loaded.cumulative_usage),
+                    "prompt_usage": dict(loaded.prompt_usage),
+                    "plan_file": loaded.plan_file,
+                    "plan_state": loaded.plan_state,
+                }
+        return {"task_id": task_id, "pointer": pointer, "snapshot": snapshot}
+
+    @app.get("/api/tasks/{task_id}/files")
+    async def list_task_files(task_id: str, path: str = ".", recursive: bool = False) -> dict[str, Any]:
+        _, task_dir, manifest = _task_dir(settings, task_id)
+        tools = _task_file_tools(settings, task_dir, manifest)
+        try:
+            return tools.list_files(path=path, recursive=recursive)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/tasks/{task_id}/file")
+    async def read_task_file(
+        task_id: str, path: str, start_line: int = 1, max_lines: int = 200
+    ) -> dict[str, Any]:
+        _, task_dir, manifest = _task_dir(settings, task_id)
+        tools = _task_file_tools(settings, task_dir, manifest)
+        try:
+            return tools.read_file(path=path, start_line=start_line, max_lines=max_lines)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/tasks/{task_id}/transcript")
+    async def task_transcript(task_id: str, limit: int = 2000) -> dict[str, Any]:
+        """The whole task as one conversation: every run's journal, oldest first.
+
+        Each entry carries its ``run_id`` so the chat view can draw run dividers.
+        Legacy tasks (no ``context.json`` pointer, therefore pre-checkpoint) serve
+        only their newest run — their journals were never meant to be one story —
+        and the response says ``legacy: true`` so the UI can explain the cut.
+        """
+        current = app.state.settings
+        runtime = _task_runtime(current, task_id)
+        journal_dir = (
+            runtime / current.llm_agent_journal_dir
+            if current.llm_agent_journal_dir.strip()
+            else runtime / "journal"
+        )
+        journal_files = sorted(journal_dir.glob("journal-*.jsonl")) if journal_dir.is_dir() else []
+        pointer = checkpoint.read_task_context(runtime)
+        legacy = len(journal_files) > 1 and pointer is None
+        collected: list[dict[str, Any]] = []
+        for journal_path in journal_files:
+            run_id = journal_path.stem.removeprefix("journal-")
+            run_messages: list[dict[str, Any]] = []
+            started_at = ""
+            status = ""
+            try:
+                with journal_path.open("r", encoding="utf-8") as handle:
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(entry, dict):
+                            continue
+                        kind = entry.get("type")
+                        if kind == "run_start":
+                            started_at = str(entry.get("started_at") or entry.get("ts") or "")
+                            continue
+                        if kind == "run_end":
+                            status = str(entry.get("status") or "")
+                            continue
+                        if kind:
+                            continue  # any future marker is metadata, not a message
+                        entry = dict(entry)
+                        entry["run_id"] = run_id
+                        run_messages.append(entry)
+            except OSError:
+                continue
+            # Journals are named by run id (hex), so filename order is not run
+            # order: sort by the run_start stamp, falling back to the file mtime.
+            try:
+                fallback = datetime.fromtimestamp(journal_path.stat().st_mtime).isoformat()
+            except OSError:
+                fallback = ""
+            collected.append(
+                {
+                    "run_id": run_id,
+                    "started_at": started_at,
+                    "status": status,
+                    "run_messages": run_messages,
+                    "sort_key": started_at or fallback,
+                }
+            )
+        collected.sort(key=lambda item: (item["sort_key"], item["run_id"]))
+        if legacy and collected:
+            # A legacy task serves only its newest run: the last one it started.
+            collected = collected[-1:]
+        messages: list[dict[str, Any]] = []
+        runs: list[dict[str, Any]] = []
+        for item in collected:
+            runs.append(
+                {
+                    "run_id": item["run_id"],
+                    "started_at": item["started_at"],
+                    "status": item["status"],
+                    "messages": len(item["run_messages"]),
+                }
+            )
+            messages.extend(item["run_messages"])
+        total = len(messages)
+        count = max(1, min(int(limit), 10000))
+        messages = messages[-count:]
+        return {
+            "task_id": task_id,
+            "messages": messages,
+            "runs": runs,
+            "legacy": legacy,
+            "truncated": total > len(messages),
+        }
+
+    @app.get("/api/logs/tail")
+    async def tail_log(lines: int = 50) -> dict[str, Any]:
+        if not 1 <= lines <= LOG_TAIL_MAX_LINES:
+            raise HTTPException(status_code=422, detail="lines must be between 1 and 2000")
+        path = _log_path(app.state.settings)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="no log file yet")
+        return {"path": str(path), "lines": _tail_lines(path, lines)}
+
+    @app.get("/api/runs")
+    async def list_runs(task_id: str = "") -> list[dict[str, Any]]:
+        with app.state.lock:
+            records = list(app.state.workers.values())
+        return [
+            {
+                "worker_id": record.worker_id,
+                "task_id": record.task_id,
+                "alive": record.worker.alive,
+                "done": record.done,
+                "events": record.event_count,
+            }
+            for record in records
+            if not task_id or record.task_id == task_id
+        ]
+
+    @app.post("/api/runs", status_code=201)
+    async def create_run(body: RunRequest) -> dict[str, str]:
+        if not (body.goal.strip() or body.resume or body.review_only):
+            raise HTTPException(status_code=400, detail="a run needs a goal, or resume")
+        # One live run per task: a second runner on the same task would race the
+        # journal and context pointer, so the caller gets the live worker instead.
+        if body.task_id.strip():
+            with app.state.lock:
+                for worker_id, record in app.state.workers.items():
+                    if record.task_id == body.task_id.strip() and record.worker.alive:
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "message": "this task already has a live run",
+                                "worker_id": worker_id,
+                            },
+                        )
+        # Per-run autonomy overrides: validated here, applied by the worker.
+        overrides: dict[str, str] = {}
+        for field, value, valid in (
+            ("llm_agent_exec_mode", body.exec_mode, _EXEC_MODES),
+            ("llm_agent_plan_mode", body.plan_mode, _PLAN_MODES),
+            ("llm_agent_task_reviewer_mode", body.task_reviewer_mode, _REVIEWER_MODES),
+        ):
+            if value and value not in valid:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{value!r} is not a valid {field}; expected one of {', '.join(valid)}",
+                )
+            if value:
+                overrides[field] = value
+        try:
+            worker = AgentWorker.spawn(env=build_worker_env(app.state.settings))
+        except OSError as exc:
+            raise HTTPException(status_code=502, detail=f"worker failed to start: {exc}") from exc
+        worker_id = uuid.uuid4().hex[:12]
+        record = _RunRecord(worker_id, worker)
+        with app.state.lock:
+            app.state.workers[worker_id] = record
+        record.start()
+        try:
+            worker.request(
+                "run",
+                {
+                    "goal": body.goal,
+                    "task_id": body.task_id,
+                    "resume": body.resume,
+                    "replan": body.replan,
+                    "review_only": body.review_only,
+                    "overrides": overrides,
+                },
+                timeout=30.0,
+            )
+        except WorkerError as exc:
+            with app.state.lock:
+                app.state.workers.pop(worker_id, None)
+            worker.terminate()
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"worker_id": worker_id}
+
+    async def _command(
+        worker_id: str, method: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        record = record_for(worker_id)
+        if not record.worker.alive:
+            raise HTTPException(status_code=409, detail="this run has already ended")
+        try:
+            record.worker.post(method, params)
+        except WorkerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/runs/{worker_id}/messages")
+    async def inject_message(worker_id: str, body: MessageRequest) -> dict[str, Any]:
+        if not body.text.strip():
+            raise HTTPException(status_code=400, detail="text must not be empty")
+        return await _command(worker_id, "inject", {"text": body.text})
+
+    @app.post("/api/runs/{worker_id}/approvals")
+    async def resolve_approval(worker_id: str, body: ApprovalRequest) -> dict[str, Any]:
+        record = record_for(worker_id)
+        if not body.nonce.strip():
+            raise HTTPException(status_code=400, detail="nonce must not be empty")
+        if body.decision.strip() not in ("approved", "denied", "approve", "deny", "allow", "reject"):
+            raise HTTPException(status_code=400, detail="decision must be 'approved' or 'denied'")
+        if not record.worker.alive:
+            raise HTTPException(status_code=409, detail="this run has already ended")
+        try:
+            response = record.worker.request(
+                "resolve_approval",
+                {"nonce": body.nonce, "decision": body.decision},
+                timeout=10.0,
+            )
+        except WorkerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        error = str(response.get("error", ""))
+        if error:
+            raise HTTPException(
+                status_code=404 if "nonce" in error else 400, detail=error
+            )
+        return {"ok": True}
+
+    @app.post("/api/runs/{worker_id}/pause")
+    async def pause_run(worker_id: str) -> dict[str, Any]:
+        return await _command(worker_id, "pause")
+
+    @app.post("/api/runs/{worker_id}/resume")
+    async def resume_run(worker_id: str) -> dict[str, Any]:
+        return await _command(worker_id, "resume")
+
+    @app.post("/api/runs/{worker_id}/stop")
+    async def stop_run(worker_id: str) -> dict[str, Any]:
+        record = record_for(worker_id)
+        await _command(worker_id, "stop")
+        record.stop()  # two-tier: graceful command, SIGTERM if it lingers
+        return {"ok": True}
+
+    @app.delete("/api/runs/{worker_id}")
+    async def remove_run(worker_id: str) -> dict[str, bool]:
+        record = record_for(worker_id)
+        record.worker.terminate()
+        with app.state.lock:
+            app.state.workers.pop(worker_id, None)
+        return {"ok": True}
+
+    @app.get("/api/runs/{worker_id}/events")
+    async def run_events(request: Request, worker_id: str) -> StreamingResponse:
+        record = record_for(worker_id)
+        # Reconnect resumes where the client last saw: query `after` wins over the
+        # SSE-standard Last-Event-ID header, both are the buffer seq the pump stamps.
+        after = request.headers.get("last-event-id", "") or request.query_params.get("after", "")
+        index = 0
+        if str(after).strip().isdigit():
+            index = max(0, int(str(after).strip()))
+
+        async def stream() -> Any:
+            nonlocal index
+            while True:
+                if await request.is_disconnected():
+                    return
+                batch, total, done = record.since(index)
+                for payload in batch:
+                    index += 1
+                    seq = payload.get("seq") or index
+                    yield f"id: {seq}\ndata: {json.dumps(payload)}\n\n"
+                if done:
+                    return
+                await asyncio.to_thread(record.wait, index)
+                if record.event_count <= index:
+                    yield ": keep-alive\n\n"
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # Serve the built SPA at `/`. Every API route is registered first, so the
+    # catch-all mount never shadows an endpoint; an unbuilt webui simply
+    # leaves the server API-only.
+    if SPA_DIST.is_dir():
+        app.mount("/", StaticFiles(directory=SPA_DIST, html=True), name="spa")
+
+    return app
+
+
+def serve(host: str = "", port: int = 0) -> None:
+    """Run the server on the configured ``web_host``/``web_port`` (CLI override allowed)."""
+    import uvicorn
+
+    settings = settings_store.apply_overlay(Settings())
+    uvicorn.run(
+        create_app(settings),
+        host=host or settings.web_host,
+        port=port or settings.web_port,
+    )
+
+
+if __name__ == "__main__":
+    serve()

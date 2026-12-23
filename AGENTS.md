@@ -112,6 +112,15 @@ run/resume/review commands lives in `commands.md`.
 | `scripts/memory_cli.py` | Manual global-memory browser CLI (`list` / `get` / `recall` / `add` / `update` / `delete`); reads the same settings as the agent |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
+| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list + `DELETE /api/tasks/{id}`, merged transcript, plan/files, context snapshot (`GET /api/tasks/{id}/context`), approvals, settings GET/PATCH, logs tail, health), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples |
+| `web/worker.py` | One run per subprocess: JSON-RPC on stdin, versioned events on stdout (real stdout is redirected to the logger); `_apply_overrides` re-copies `Settings` for the run's exec/plan/reviewer modes |
+| `web/workers.py` | Server-side spawner: one worker per run, `build_worker_env(settings)` re-materializes every Settings field as an uppercase env var (None pops a stale var, `SecretStr` unwrapped, containers JSON-dumped) so the subprocess reads the server's live config |
+| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer, and review-only runs journal the reviewer's assessment |
+| `web/approvals.py` | `WebApprover`: nonce cards with risk/purpose/narration, blocking `resolve`, `cancel_all` on stop; `normalize_decision` maps the wire vocabulary |
+| `web/events.py` | The versioned event schema (`SCHEMA_VERSION=2`) incl. the `log` kind; kind-for-kind parity with `webui/src/events.ts` is enforced by `tests/test_web_events_parity.py` |
+| `web/settings_store.py` | Editable settings overlay: `FieldSpec` descriptors (label/group/kind/options/restart/secret), `.web-settings.json` overlay in the agent dir, `overlay_active` detection; secrets never leave the server as values |
+| `web/log_stream.py` | `format_record` (`clock LEVEL logger text`, 4000-char cap) + `RunLogBridge` logging.Handler: emits `log` events for the run's worker and tees the same lines to `runtime/runs/<run>.log`; `install()` attaches it to the root logger |
+| `webui/` | React SPA: `src/api.ts` (REST + SSE client), `src/state.ts` (pure event reducer), `src/routes.ts` / `src/theme.ts` / `src/toolVisibility.ts` (routing, persisted light/dark theme, persisted tool args/results toggles), `src/components/`, Vitest unit tests, Playwright e2e (11 specs) against `e2e/mock-server.mjs`, which speaks the v2 contract end to end |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
 | `main.py` | Launcher only: delegates to `cli.demo.main()` |
 | `tests/` | `unittest`, fully mocked, no network |
@@ -135,6 +144,8 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | Task working-notes / global memory / evidence / journal store | `agents/`; the model-facing tools live in `tools/` |
 | Task identity / workspace layout | `agents/tasks.py`; `.task/` path routing in `tools/files/router.py`; the CLI wiring stays in `cli/` |
 | An evaluation run | `cli/`, manual, never in `tests/` |
+| A web endpoint or SSE event | `web/` — handlers in `app.py`, emission in `runner.py` through `events.py`; a new event kind needs the matching `ALL_KINDS` entry in `webui/src/events.ts` |
+| A web UI component | `webui/src/components/`; REST calls go in `webui/src/api.ts` typed against the server's shapes; run-state logic belongs in the `state.ts` reducer, not a component |
 | A test | `tests/test_<module>.py`, flat (no test sub-packages: `unittest discover` skips them) |
 
 Never add a second way to do something that already exists in `core/` — extend it.

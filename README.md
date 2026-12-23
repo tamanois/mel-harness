@@ -288,6 +288,49 @@ fields, so anything you can put in `.env` also works as a flag.
 The internals (compaction, guards, the file sandbox, the review loop) are in `AGENTS.md`. Common
 commands are collected in [`commands.md`](commands.md).
 
+## Web interface
+
+A FastAPI + SSE web app (`web/`) and a React SPA (`webui/`) wrap the agent run: start a run,
+watch its live status and transcript, pause / resume / stop it, inject messages mid-run, resume
+past tasks, delete them, and read back any task's full merged conversation across runs with
+markdown rendering and collapsible tool cards (args/results hidden by default, toggles persisted).
+Light and dark themes; a paginated task sidebar; a live log modal; an editable full-page Settings
+backed by a `.web-settings.json` overlay; a health page reporting the resolved server config.
+
+```bash
+.venv/bin/python -m web.app          # serves the API + the built SPA at http://127.0.0.1:8300
+npm --prefix webui install           # first time only
+npm --prefix webui run build         # build the SPA into webui/dist
+npm --prefix webui run dev           # Vite dev server with /api proxied to :8300
+npm --prefix webui test              # Vitest unit tests
+npm --prefix webui run test:e2e      # Playwright e2e against a mock server (no live model)
+```
+
+Each run executes in its own subprocess worker and streams a versioned event schema (v2, parity
+enforced by `tests/test_web_events_parity.py`) over SSE; the worker exits when the run finishes,
+so no process outlives its run. Settings are editable in the UI (`GET`/`PATCH /api/settings`) and
+persist in a `.web-settings.json` overlay in the agent dir (gitignored); secrets are never sent
+back to the browser and appear as "(set)". `GET /api/health` reports the resolved server
+configuration. Configure the server with `WEB_HOST`, `WEB_PORT` and `WEB_AUTH_TOKEN`.
+
+While a run is watched the console also shows:
+
+- **Plan panel** — the task's plan document with its step checklist (`GET /api/tasks/{id}/plan`),
+  refreshed whenever a tick or phase moves.
+- **Approval card** — when a run pauses for a command approval, the card shows risk, purpose,
+  narration and the reviewer's justification; **Approve** / **Deny** post to
+  `POST /api/runs/{worker}/approvals` and the card closes on the resolved marker event.
+- **Context panel** — the provider-measured context usage bar (tokens / limit, `provider` vs
+  `estimate`) and the last compaction's before → after detail.
+- **Workspace panel** — a read-only browser over the shared workspace and `.task/` evidence
+  (`GET /api/tasks/{id}/files`, `GET /api/tasks/{id}/file`).
+
+The start panel carries **per-run autonomy overrides** (exec mode, plan mode, task reviewer mode,
+replan, review-only) that are validated server-side and applied to that one worker without
+touching the server's `.env`. `GET /api/settings` reports the full resolved configuration — the
+expanded snapshot covers behaviour limits, tool policy, task dirs and logging; secrets stay
+booleans (`api_key_set`, `web_auth_token_set`).
+
 ## Results
 
 `complete()` returns an `LLMResult`. The fields worth knowing:

@@ -257,6 +257,23 @@ class Settings(BaseSettings):
         description="Per-run cap on send_file_to_user calls; beyond it the tool refuses further sends.",
     )
 
+    # --- Web interface (web/) ---------------------------------------------
+    web_host: str = Field(
+        default="127.0.0.1",
+        description="Host the web interface binds to (web/app.py).",
+    )
+    web_port: int = Field(
+        default=8300,
+        ge=1,
+        le=65535,
+        description="Port the web interface listens on (web/app.py).",
+    )
+    web_auth_token: str = Field(
+        default="",
+        description="Bearer token every /api/ request must send when set; empty disables "
+        "authentication. Never logged.",
+    )
+
     # --- Demo (main.py) ----------------------------------------------------
     llm_show_thinking: bool = Field(
         default=False,
