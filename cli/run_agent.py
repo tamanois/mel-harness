@@ -1317,7 +1317,13 @@ def _plan_phase(
         # The goal is framed so its own instructions read as work to plan, not orders to
         # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
         prompt = planner.planner_prompt(goal, history=history)
-    tagged_journal = planner.tag_plan_entries(journal)
+    if answers is not None:
+        attempt = "refine"
+    elif base is not None:
+        attempt = "revise"
+    else:
+        attempt = "draft"
+    tagged_journal = planner.tag_plan_entries(journal, attempt=attempt)
     session = build_planner_session(
         settings,
         target,
@@ -1331,8 +1337,9 @@ def _plan_phase(
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     if tagged_journal is not None and run.text is not None:
         # The tool loop journals tool turns only; mirror the planner's final answer
-        # (its plan) like the executor's final assistant message.
-        tagged_journal({"role": "assistant", "content": run.text})
+        # (its plan) like the executor's final assistant message. ``final`` marks the
+        # plan the UI shows in the merged plan card; earlier drafts stay hidden.
+        tagged_journal({"role": "assistant", "content": run.text, "meta": {"final": True}})
     _report(run, show_text=report_text)
 
     if run.status is not RunStatus.COMPLETED:
@@ -1400,8 +1407,11 @@ def _record_plan_summary(
     """Print the planner-written summary and mirror it into the journal.
 
     The summary is optional: a failed or empty model response logs a WARNING and
-    skips printing/journaling instead of failing the plan.
+    skips printing/journaling instead of failing the plan. Disabled unless
+    ``llm_agent_plan_summary`` is on, so an off run makes no extra model call.
     """
+    if not settings.llm_agent_plan_summary:
+        return
     try:
         text = _generate_plan_summary(
             settings,

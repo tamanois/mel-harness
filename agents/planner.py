@@ -302,6 +302,7 @@ The summary must:
   not restate the whole plan verbatim;
 - mention the key decisions, constraints/limits and relevant risks or open questions;
 - mention relevant context from the user request or prior conversation that shaped the plan;
+- emphasize the important elements; do not replicate the full plan or rewrite every step in detail;
 - if the plan revises or updates an earlier plan, briefly state what changed.
 Reply with Markdown only. Do not call tools, execute the task or edit the plan.
 """
@@ -569,12 +570,17 @@ def planner_instructions(plan_target: str) -> str:
 
 def tag_plan_entries(
     sink: Callable[[Mapping[str, Any]], None] | None,
+    *,
+    attempt: str = "",
 ) -> Callable[[Mapping[str, Any]], None] | None:
     """Tag every planner transcript entry as a plan entry for the journal/UI.
 
     Planner assistant and tool messages are shown like executor messages but carry
     ``meta.kind = "plan"`` so history digests and reviewer evidence can skip them. An
-    entry that already has a kind (a guard notice) keeps it.
+    entry that already has a kind (a guard notice) keeps it. ``attempt`` names which
+    planning pass produced the entries (``draft`` / ``revise`` / ``refine``) so the
+    UI can hide superseded drafts and show only the final plan; an entry that already
+    carries an ``attempt`` keeps its own.
     """
 
     if sink is None:
@@ -583,6 +589,8 @@ def tag_plan_entries(
     def append(entry: Mapping[str, Any]) -> None:
         meta = dict(entry.get("meta") or {})
         meta.setdefault("kind", "plan")
+        if attempt:
+            meta.setdefault("attempt", attempt)
         sink({**entry, "meta": meta})
 
     return append

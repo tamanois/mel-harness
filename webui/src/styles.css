@@ -304,6 +304,13 @@ textarea {
   width: 100%;
 }
 
+.bubble-tool {
+  align-self: flex-start;
+  width: 100%;
+  font-size: 0.62rem;
+  color: var(--muted);
+}
+
 .bubble-text p {
   margin: 0 0 8px;
   white-space: pre-wrap;
@@ -409,9 +416,32 @@ textarea {
   margin-bottom: 6px;
 }
 
-.plan-summary-block {
+.plan-summary-block,
+.plan-card {
   width: 100%;
   box-sizing: border-box;
+}
+
+.plan-card-file {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.plan-card-details {
+  margin-top: 8px;
+}
+
+.plan-card-details > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.plan-card-text {
+  margin-top: 6px;
 }
 
 .run-error-block {
@@ -466,23 +496,24 @@ textarea {
 
 .tool-card {
   border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  margin-top: 6px;
-  font-size: 0.86rem;
+  border-radius: 5px;
+  background: transparent;
+  margin-top: 3px;
+  font-size: 0.6rem;
+  max-width: 520px;
 }
 
 .tool-card-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px 12px;
+  gap: 6px;
+  padding: 2px 7px;
   min-width: 0;
 }
 
 .tool-card-dot {
-  width: 7px;
-  height: 7px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--ok);
   flex: none;
@@ -495,7 +526,7 @@ textarea {
 
 .tool-card-name {
   font-family: var(--font-mono);
-  font-weight: 600;
+  font-weight: 500;
   flex: none;
 }
 
@@ -510,8 +541,12 @@ textarea {
 
 .tool-card-actions {
   display: flex;
-  gap: 10px;
+  gap: 6px;
   flex: none;
+}
+
+.tool-card-actions .link {
+  font-size: 0.6rem;
 }
 
 .tool-card-args,
@@ -520,9 +555,10 @@ textarea {
   border: none;
   border-top: 1px solid var(--hairline);
   border-radius: 0;
-  max-height: 280px;
+  max-height: 140px;
   overflow: auto;
-  font-size: 0.8rem;
+  padding: 4px 7px;
+  font-size: 0.6rem;
 }
 
 .tool-card-result-running {
@@ -1233,6 +1269,20 @@ textarea {
   font-size: 0.8rem;
 }
 
+.plan-document {
+  white-space: normal;
+}
+
+.plan-document .markdown {
+  font-size: 0.86rem;
+}
+
+.plan-truncated {
+  color: var(--muted);
+  font-size: 0.74rem;
+  margin: 4px 0 0;
+}
+
 /* ------------------------------------------------------------ approval card */
 
 .approval-card {
@@ -1473,6 +1523,60 @@ textarea {
   padding: 0;
   max-height: 320px;
   overflow-y: auto;
+}
+
+.workspace-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.workspace-entry-link {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.icon-button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.icon-button:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.icon-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.workspace-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.workspace-preview-path {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .workspace-error {

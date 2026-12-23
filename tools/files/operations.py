@@ -11,6 +11,7 @@ from stat import S_IMODE
 from typing import TYPE_CHECKING, Any
 
 from tools.files.paths import (
+    MAX_DOWNLOAD_BYTES,
     MAX_LIST_ENTRIES,
     MAX_READ_BYTES,
     MAX_WRITE_BYTES,
@@ -73,6 +74,25 @@ def list_files(sandbox: PathSandbox, path: str = ".", recursive: bool = False) -
     return {"path": sandbox.relative(lexical), "entries": entries, "truncated": truncated}
 
 
+def _resolve_regular_file(sandbox: PathSandbox, path: str, action: str):
+    """Resolve ``path`` inside the sandbox and require an existing regular file.
+
+    Shared by ``read_file`` and ``read_file_bytes`` so both fail the same way on
+    missing, dangling, directory and non-regular entries.
+    """
+    lexical, _ = sandbox.resolve(path)
+    sandbox.require_not_root(lexical, action)
+    if not lexical.exists() and not lexical.is_symlink():
+        raise FileNotFoundError(f"file not found: {sandbox.relative(lexical)}")
+    if lexical.is_symlink() and not lexical.exists():
+        raise FileNotFoundError(f"dangling symlink: {sandbox.relative(lexical)}")
+    if lexical.is_dir():
+        raise IsADirectoryError(f"not a file: {sandbox.relative(lexical)}")
+    if not lexical.is_file():
+        raise ValueError(f"not a regular file: {sandbox.relative(lexical)}")
+    return lexical
+
+
 def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: int = 200) -> dict[str, Any]:
     """Read a bounded line window from a file of any type.
 
@@ -80,7 +100,6 @@ def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: i
     NUL) are still returned, with replacement characters, and flagged with
     ``binary=True`` so the caller knows the read was lossy.
     """
-    lexical, _ = sandbox.resolve(path)
     if (
         not isinstance(start_line, int)
         or isinstance(start_line, bool)
@@ -91,15 +110,7 @@ def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: i
     ):
         raise ValueError("start_line and max_lines must be positive integers")
 
-    sandbox.require_not_root(lexical, "read")
-    if not lexical.exists() and not lexical.is_symlink():
-        raise FileNotFoundError(f"file not found: {sandbox.relative(lexical)}")
-    if lexical.is_symlink() and not lexical.exists():
-        raise FileNotFoundError(f"dangling symlink: {sandbox.relative(lexical)}")
-    if lexical.is_dir():
-        raise IsADirectoryError(f"not a file: {sandbox.relative(lexical)}")
-    if not lexical.is_file():
-        raise ValueError(f"not a regular file: {sandbox.relative(lexical)}")
+    lexical = _resolve_regular_file(sandbox, path, "read")
 
     with lexical.open("rb") as handle:
         data = handle.read(MAX_READ_BYTES + 1)
@@ -136,6 +147,32 @@ def read_file(sandbox: PathSandbox, path: str, start_line: int = 1, max_lines: i
         "truncated": end_line < total_lines,
         "size_bytes": size,
         "binary": binary,
+    }
+
+
+def read_file_bytes(
+    sandbox: PathSandbox, path: str, *, max_bytes: int | None = None
+) -> dict[str, Any]:
+    """Read a regular file byte-for-byte, bounded by ``max_bytes``.
+
+    No decoding: this backs the web download endpoint, which serves files
+    (including binary ones) exactly as stored. Over-limit files raise ``ValueError``
+    like the other size-cap refusals. The limit is read at call time from
+    ``MAX_DOWNLOAD_BYTES`` when not given, so tests can patch it.
+    """
+    limit = MAX_DOWNLOAD_BYTES if max_bytes is None else max_bytes
+    lexical = _resolve_regular_file(sandbox, path, "download")
+    with lexical.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(
+            f"file is too large to download ({lexical.stat().st_size} bytes; limit {limit}): "
+            f"{sandbox.relative(lexical)}"
+        )
+    return {
+        "path": sandbox.relative(lexical),
+        "data": data,
+        "size_bytes": len(data),
     }
 
 

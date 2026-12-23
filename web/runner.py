@@ -827,7 +827,7 @@ class Runner:
         previous_plan: str = "",
     ) -> None:
         """Ask the planner model for a summary and journal/stream it as a card entry."""
-        if append_entry is None:
+        if append_entry is None or not settings.llm_agent_plan_summary:
             return
         try:
             text = _generate_plan_summary(

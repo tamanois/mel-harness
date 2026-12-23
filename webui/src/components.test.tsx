@@ -9,21 +9,36 @@ import { PlanQuestionsCard } from "./components/PlanQuestionsCard";
 import { WorkingIndicator } from "./components/WorkingIndicator";
 import { DisplayToggles, ToolVisibilityFields } from "./components/DisplayToggles";
 import { MessageList, type ChatMessage } from "./components/MessageList";
+import { PlanPanel } from "./components/PlanPanel";
 import { StatusStrip } from "./components/StatusStrip";
 import { ToolActivityCard, summarizeArgs } from "./components/ToolActivityCard";
+import { WorkspacePanel } from "./components/WorkspacePanel";
 import { initialRunState, type ApprovalCard as Card, type RunState } from "./state";
 import { getToolVisibility, setToolVisibility } from "./toolVisibility";
 import { SettingsPage } from "./components/SettingsPage";
 import {
   getSettingsSurface,
   patchSettings,
+  getPlan,
+  listFiles,
+  readFile,
+  downloadFile,
   type SettingsField,
   type SettingsSurface,
 } from "./api";
+import { saveBlob } from "./download";
 
 vi.mock("./api", () => ({
   getSettingsSurface: vi.fn(),
   patchSettings: vi.fn(),
+  getPlan: vi.fn(),
+  listFiles: vi.fn(),
+  readFile: vi.fn(),
+  downloadFile: vi.fn(),
+}));
+
+vi.mock("./download", () => ({
+  saveBlob: vi.fn(),
 }));
 
 /** One fixture field; `over` overrides any descriptor key. */
@@ -315,6 +330,279 @@ describe("MessageList", () => {
     expect(summary).toHaveTextContent("Summary covering every step and key decision");
     expect(summary).toHaveAttribute("data-kind", "plan_summary");
     expect(screen.queryByTestId("bubble-text")).toBeNull();
+  });
+
+  it("merges the plan document and its summary into one card", () => {
+    render(
+      <MessageList
+        messages={[
+          { role: "user", content: "plan it", runId: "r1" },
+          {
+            role: "assistant",
+            content: "# Plan doc\n\n## Steps\n1. step A\n",
+            runId: "r1",
+            meta: { kind: "plan", attempt: "draft", final: true },
+          },
+          {
+            role: "assistant",
+            content: "**Summary** leads the card.",
+            runId: "r1",
+            meta: {
+              kind: "plan_summary",
+              revised: true,
+              plan_file: ".task/plans/plan-1.md",
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getAllByTestId("plan-card")).toHaveLength(1);
+    expect(screen.getByTestId("plan-card")).toHaveTextContent("plan · revised");
+    expect(screen.getByTestId("plan-card")).toHaveTextContent(".task/plans/plan-1.md");
+    expect(screen.getByTestId("plan-card-summary")).toHaveTextContent("Summary leads the card.");
+    // The full plan stays available, collapsed behind the disclosure.
+    const details = screen.getByTestId("plan-card-details");
+    expect(details).not.toHaveAttribute("open");
+    expect(screen.getByTestId("plan-card-text")).toHaveTextContent("step A");
+    expect(screen.queryByTestId("plan-summary-block")).toBeNull();
+  });
+
+  it("opens the full plan on the newest card when there is no summary", () => {
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "assistant",
+            content: "# Plan\n\n## Steps\n1. only step\n",
+            runId: "r1",
+            meta: { kind: "plan", attempt: "draft", final: true },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("plan-card-details")).toHaveAttribute("open");
+    expect(screen.getByTestId("plan-card-text")).toHaveTextContent("only step");
+  });
+
+  it("hides the draft document and shows only the refined final one", () => {
+    render(
+      <MessageList
+        messages={[
+          { role: "assistant", content: "# Draft", runId: "r1", meta: { kind: "plan", attempt: "draft" } },
+          {
+            role: "assistant",
+            content: "# Final plan",
+            runId: "r1",
+            meta: { kind: "plan", attempt: "refine", final: true },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getAllByTestId("plan-card")).toHaveLength(1);
+    expect(screen.queryByText("Draft")).toBeNull();
+    expect(screen.getByTestId("plan-card-text")).toHaveTextContent("Final plan");
+  });
+
+  it("hides the earlier document of a legacy two-document run", () => {
+    render(
+      <MessageList
+        messages={[
+          { role: "assistant", content: "# Old plan", runId: "r1", meta: { kind: "plan" } },
+          { role: "assistant", content: "# New plan", runId: "r1", meta: { kind: "plan", final: true } },
+        ]}
+      />,
+    );
+    expect(screen.getAllByTestId("plan-card")).toHaveLength(1);
+    expect(screen.queryByText("Old plan")).toBeNull();
+    expect(screen.getByTestId("plan-card-text")).toHaveTextContent("New plan");
+  });
+
+  it("pairs the summary with the same-run plan document of another run", () => {
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "assistant",
+            content: "# Plan one",
+            runId: "r1",
+            meta: { kind: "plan", final: true },
+          },
+          {
+            role: "assistant",
+            content: "**Summary one** for run one.",
+            runId: "r1",
+            meta: { kind: "plan_summary" },
+          },
+          {
+            role: "assistant",
+            content: "# Plan two",
+            runId: "r2",
+            meta: { kind: "plan", final: true },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getAllByTestId("plan-card")).toHaveLength(2);
+    // The summary of run one rides its own card, never twice in the timeline.
+    expect(screen.getByTestId("plan-card-summary")).toHaveTextContent("Summary one");
+    expect(screen.queryByTestId("plan-summary-block")).toBeNull();
+  });
+});
+
+describe("PlanPanel", () => {
+  const planText = "## Steps\n1. first step\n2. second step\n";
+
+  it("renders the plan document as Markdown, not raw text", async () => {
+    vi.mocked(getPlan).mockResolvedValue({
+      task_id: "t-1",
+      plan_file: ".task/plans/plan-x.md",
+      plan_state: "",
+      text: {
+        path: ".task/plans/plan-x.md",
+        content: planText,
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        truncated: false,
+        size_bytes: planText.length,
+        binary: false,
+      },
+      steps: [],
+      done: 0,
+      total: 0,
+    });
+    render(<PlanPanel taskId="t-1" refreshKey="1" />);
+    const body = await screen.findByTestId("plan-text");
+    expect(body.querySelector("h2")?.textContent).toBe("Steps");
+    expect(body.querySelectorAll("ol li")).toHaveLength(2);
+    expect(screen.queryByText("## Steps")).toBeNull();
+    expect(screen.queryByTestId("plan-truncated")).toBeNull();
+  });
+
+  it("shows the truncation note when the document is cut", async () => {
+    vi.mocked(getPlan).mockResolvedValue({
+      task_id: "t-1",
+      plan_file: ".task/plans/plan-x.md",
+      plan_state: "",
+      text: {
+        path: ".task/plans/plan-x.md",
+        content: "## Steps\n",
+        start_line: 1,
+        end_line: 1,
+        total_lines: 40,
+        truncated: true,
+        size_bytes: 400,
+        binary: false,
+      },
+      steps: [],
+      done: 0,
+      total: 0,
+    });
+    render(<PlanPanel taskId="t-1" refreshKey="1" />);
+    expect(await screen.findByTestId("plan-truncated")).toHaveTextContent("1–1 of 40");
+  });
+});
+
+describe("WorkspacePanel", () => {
+  function fileListing() {
+    vi.mocked(listFiles).mockResolvedValue({
+      path: ".",
+      entries: [
+        { path: "notes.txt", type: "file" },
+        { path: "plot.bin", type: "file" },
+        { path: "nested", type: "directory" },
+      ],
+      truncated: false,
+    });
+  }
+
+  async function openFiles() {
+    await userEvent.click(screen.getByText("files"));
+  }
+
+  it("offers a download icon per file but not per directory", async () => {
+    fileListing();
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    expect(screen.getByTestId("workspace-download-notes.txt")).toBeInTheDocument();
+    expect(screen.getByTestId("workspace-download-plot.bin")).toBeInTheDocument();
+    expect(screen.queryByTestId("workspace-download-nested")).toBeNull();
+  });
+
+  it("downloads a file through the API and saves the blob", async () => {
+    fileListing();
+    vi.mocked(downloadFile).mockResolvedValue({ blob: new Blob(["data"]), filename: "notes.txt" });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    await userEvent.click(screen.getByTestId("workspace-download-notes.txt"));
+    expect(downloadFile).toHaveBeenCalledWith("t-1", "notes.txt");
+    expect(saveBlob).toHaveBeenCalled();
+    expect(screen.queryByTestId("workspace-error")).toBeNull();
+  });
+
+  it("reports a failed download", async () => {
+    fileListing();
+    vi.mocked(downloadFile).mockRejectedValue(new Error("too large to download"));
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    await userEvent.click(screen.getByTestId("workspace-download-notes.txt"));
+    expect(screen.getByTestId("workspace-error")).toHaveTextContent("too large to download");
+  });
+
+  it("shows the open file preview with its own download action", async () => {
+    fileListing();
+    vi.mocked(readFile).mockResolvedValue({
+      path: "notes.txt",
+      content: "alpha\nbeta",
+      start_line: 1,
+      end_line: 2,
+      total_lines: 2,
+      truncated: false,
+      size_bytes: 9,
+      binary: false,
+    });
+    vi.mocked(downloadFile).mockResolvedValue({ blob: new Blob(["alpha"]), filename: "notes.txt" });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    await userEvent.click(screen.getByTestId("workspace-entry-notes.txt"));
+    expect(screen.getByTestId("workspace-content")).toHaveTextContent("alpha");
+    expect(screen.getByTestId("workspace-preview-head")).toHaveTextContent("notes.txt");
+    await userEvent.click(screen.getByTestId("workspace-content-download"));
+    expect(downloadFile).toHaveBeenCalledWith("t-1", "notes.txt");
+  });
+
+  it("keeps the binary placeholder in the preview", async () => {
+    fileListing();
+    vi.mocked(readFile).mockResolvedValue({
+      path: "plot.bin",
+      content: "\u0000\u0001",
+      start_line: 1,
+      end_line: 1,
+      total_lines: 1,
+      truncated: false,
+      size_bytes: 2,
+      binary: true,
+    });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    await userEvent.click(screen.getByTestId("workspace-entry-plot.bin"));
+    expect(screen.getByTestId("workspace-content")).toHaveTextContent("(binary file)");
+  });
+});
+
+describe("filenameFromDisposition", () => {
+  it("prefers the UTF-8 filename, then the quoted one, then the path fallback", async () => {
+    const { filenameFromDisposition } = await vi.importActual<typeof import("./api")>("./api");
+    expect(
+      filenameFromDisposition(
+        "attachment; filename=\"plot.bin\"; filename*=UTF-8''rapport%20final.bin",
+        "nested/plot.bin",
+      ),
+    ).toBe("rapport final.bin");
+    expect(filenameFromDisposition('attachment; filename="notes.txt"', "notes.txt")).toBe(
+      "notes.txt",
+    );
+    expect(filenameFromDisposition(null, "nested/notes.txt")).toBe("notes.txt");
   });
 });
 

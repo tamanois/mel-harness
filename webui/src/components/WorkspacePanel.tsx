@@ -1,7 +1,8 @@
 /** A read-only browser over the task's workspace and `.task/` evidence. */
 
 import { useCallback, useEffect, useState } from "react";
-import { listFiles, readFile, type FileContent, type FileEntry } from "../api";
+import { downloadFile, listFiles, readFile, type FileContent, type FileEntry } from "../api";
+import { saveBlob } from "../download";
 
 const TABS: Array<{ id: string; label: string; root: string }> = [
   { id: "workspace", label: "workspace", root: "." },
@@ -10,12 +11,32 @@ const TABS: Array<{ id: string; label: string; root: string }> = [
 
 const EVIDENCE_ROOT = ".task/evidence";
 
+function DownloadIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M8 2.5v7.5M8 10 5 7m3 3 3-3" />
+      <path d="M2.5 11.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1" />
+    </svg>
+  );
+}
+
 export function WorkspacePanel({ taskId }: { taskId: string }) {
   const [tab, setTab] = useState(TABS[0].id);
   const [path, setPath] = useState(TABS[0].root);
   const [entries, setEntries] = useState<FileEntry[] | null>(null);
   const [content, setContent] = useState<FileContent | null>(null);
   const [error, setError] = useState("");
+  const [downloading, setDownloading] = useState<Record<string, boolean>>({});
 
   const root = TABS.find((entry) => entry.id === tab)?.root ?? TABS[0].root;
 
@@ -60,6 +81,17 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
         setError("");
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+  }
+
+  function download(at: string) {
+    setDownloading((prev) => ({ ...prev, [at]: true }));
+    downloadFile(taskId, at)
+      .then(({ blob, filename }) => {
+        saveBlob(blob, filename);
+        setError("");
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setDownloading((prev) => ({ ...prev, [at]: false })));
   }
 
   // Segments are relative to the tab's root, so the breadcrumb never repeats
@@ -140,18 +172,49 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
         ) : (
           <ul className="workspace-entries" data-testid="workspace-entries">
             {entries.map((entry) => (
-              <li key={entry.path}>
-                <button type="button" className="link" data-testid={`workspace-entry-${entry.path}`} onClick={() => open(entry)}>
+              <li key={entry.path} className="workspace-row">
+                <button type="button" className="link workspace-entry-link" data-testid={`workspace-entry-${entry.path}`} onClick={() => open(entry)}>
                   {entry.type === "directory" ? "📁" : entry.type === "symlink" ? "🔗" : "📄"} {entry.path}
                 </button>
+                {entry.type !== "directory" && (
+                  <button
+                    type="button"
+                    className="icon-button workspace-download"
+                    aria-label={`Download ${entry.path}`}
+                    title="Download"
+                    data-testid={`workspace-download-${entry.path}`}
+                    disabled={downloading[entry.path] === true}
+                    onClick={() => download(entry.path)}
+                  >
+                    <DownloadIcon />
+                  </button>
+                )}
               </li>
             ))}
           </ul>
         )}
         {content && (
-          <pre className="workspace-content" data-testid="workspace-content">
-            {content.binary ? "(binary file)" : content.content}
-          </pre>
+          <div className="workspace-preview">
+            <div className="workspace-preview-head" data-testid="workspace-preview-head">
+              <span className="workspace-preview-path" title={content.path}>
+                {content.path}
+              </span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={`Download ${content.path}`}
+                title="Download"
+                data-testid="workspace-content-download"
+                disabled={downloading[content.path] === true}
+                onClick={() => download(content.path)}
+              >
+                <DownloadIcon />
+              </button>
+            </div>
+            <pre className="workspace-content" data-testid="workspace-content">
+              {content.binary ? "(binary file)" : content.content}
+            </pre>
+          </div>
         )}
       </details>
     </section>

@@ -296,6 +296,13 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
         "revising a plan on an existing task; 0 omits the history.",
     ),
     FieldSpec(
+        "llm_agent_plan_summary", "Plan summary", "bool", "Planning & review",
+        common=True,
+        help="After the final plan is written (including any interactive refinement), "
+        "ask the planner model for a short summary of the plan and show it in the chat "
+        "and CLI. Costs one extra model call on the planner config.",
+    ),
+    FieldSpec(
         "llm_agent_task_reviewer_max_loop", "Review max turns", "int",
         "Planning & review", common=True, min=1,
         help="Assistant turns the task reviewer may take while auditing.",
@@ -874,6 +881,7 @@ SETTINGS_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "llm_agent_plan_max_questions",
                 "llm_agent_plan_answer_timeout",
                 "llm_agent_plan_history_chars",
+                "llm_agent_plan_summary",
             ),
         ),
         (

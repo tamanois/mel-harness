@@ -36,6 +36,9 @@ const TRANSCRIPT = {
       { role: "assistant", content: "I'll start by inspecting the workspace.", tool_calls: [{ id: "c1", function: { name: "list_files", arguments: "{}" } }], run_id: "demo-run-a" },
       { role: "tool", tool_call_id: "c1", content: "3 files found", run_id: "demo-run-a" },
       { role: "user", content: "you were working on the workspace summary; the plan has 1 of 3 steps ticked.", run_id: "demo-run-b", meta: { kind: "orientation" } },
+      { role: "assistant", content: "# Draft plan\n\n## Steps\n1. list the documents\n", run_id: "demo-run-b", meta: { kind: "plan", attempt: "draft" } },
+      { role: "assistant", content: "# Demo plan\n\n## Steps\n1. list the documents\n2. inspect the workspace\n3. write the summary\n", run_id: "demo-run-b", meta: { kind: "plan", attempt: "draft", final: true } },
+      { role: "assistant", content: "**Plan ready**: three steps covering the listing, the inspection and the summary.", run_id: "demo-run-b", meta: { kind: "plan_summary", plan_file: "plans/plan-demo.md" } },
       { role: "assistant", content: "Workspace summarized: 3 documents.", run_id: "demo-run-b" },
     ],
     runs: [
@@ -92,8 +95,15 @@ const DEMO_FILES = {
   truncated: false,
   entries: [
     { path: "notes.txt", type: "file", size_bytes: 42 },
+    { path: "plot.bin", type: "file", size_bytes: 12 },
     { path: "docs", type: "directory" },
   ],
+};
+
+/** Byte-for-byte download fixtures (the real endpoint serves octet-stream). */
+const DOWNLOADS = {
+  "notes.txt": Buffer.from("demo workspace notes\n"),
+  "plot.bin": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]),
 };
 
 const DEMO_FILE_CONTENT = {
@@ -546,6 +556,24 @@ const server = createServer(async (request, response) => {
       });
     }
     return json(response, 400, { detail: "unknown file" });
+  }
+
+  const downloadMatch = path.match(/^\/api\/tasks\/([^/]+)\/download$/);
+  if (downloadMatch && request.method === "GET") {
+    const taskId = decodeURIComponent(downloadMatch[1]);
+    if (taskId !== DEMO_TASK) return json(response, 404, { detail: "unknown task" });
+    const rel = decodeURIComponent(url.searchParams.get("path") || "");
+    const fixture = DOWNLOADS[rel];
+    if (!fixture) return json(response, 400, { detail: `file not found: ${rel}` });
+    const name = rel.split("/").pop() || "download";
+    response.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-disposition": `attachment; filename="${name}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      "x-content-type-options": "nosniff",
+      "content-length": String(fixture.length),
+    });
+    response.end(fixture);
+    return;
   }
 
   if (path === "/api/logs/tail") {

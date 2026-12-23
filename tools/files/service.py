@@ -136,6 +136,10 @@ class FileTools:
         """Read a bounded UTF-8 line window from a file."""
         return operations.read_file(self.sandbox, path, start_line, max_lines)
 
+    def read_bytes(self, path: str) -> dict[str, Any]:
+        """Read a regular file byte-for-byte (the download endpoint's source)."""
+        return operations.read_file_bytes(self.sandbox, path)
+
     def write_file(
         self, path: str, content: str, append: bool = False, overwrite: bool = False
     ) -> dict[str, Any]:

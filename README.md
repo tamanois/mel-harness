@@ -341,17 +341,23 @@ What the UI does with the run:
   task's plan in place from the prior conversation and the new goal. Interactive planning shows a
   **plan-questions card** in the chat (`plan_questions` events + `POST /api/runs/{worker}/plan-answers`)
   so the planner can ask clarifying questions before the plan is final.
-- **Planning summary** — once the final plan exists (after any interactive refinement), the planner
-  model is asked in a fresh tool-less call for a concise summary of the planning (all steps, key
-  decisions, limits and risks); the result is journaled and shown as a **planning summary** card in
-  the chat (and printed by the CLI). A failed or empty summary is logged and skipped.
+- **Planning summary** — opt-in with `LLM_AGENT_PLAN_SUMMARY=true` (off by default). Once the final
+  plan exists (after any interactive refinement — never for the draft before the questions), the
+  planner model is asked in a fresh tool-less call for a concise summary of the planning (all steps,
+  key decisions, limits and risks); the result is journaled and printed by the CLI. A failed or
+  empty summary is logged and skipped.
+- **One merged plan card** — the chat renders each run's planning outcome as a single card: the
+  summary leads when it exists, the full plan stays collapsed behind a *full plan* disclosure, and
+  superseded drafts are hidden (journal entries carry `meta.attempt` and `meta.final` so drafts and
+  refinements resolve to one card). A summary without a plan document falls back to the standalone
+  planning-summary card.
 - **Internal notices** — tool-loop guards and other internal system prompts render as a centered
   warning card rather than a right-aligned user bubble.
 
 While a run is watched the console also shows:
 
-- **Plan panel** — the task's plan document with its step checklist (`GET /api/tasks/{id}/plan`),
-  refreshed whenever a tick or phase moves.
+- **Plan panel** — the task's plan document rendered as Markdown with its step checklist
+  (`GET /api/tasks/{id}/plan`), refreshed whenever a tick or phase moves.
 - **Approval card** — when a run pauses for a command approval, the card shows risk, purpose,
   narration and the reviewer's justification; **Approve** / **Deny** post to
   `POST /api/runs/{worker}/approvals` and the card closes on the resolved marker event.
@@ -364,7 +370,8 @@ While a run is watched the console also shows:
 - **Context panel** — the provider-measured context usage bar (tokens / limit, `provider` vs
   `estimate`) and the last compaction's before → after detail.
 - **Workspace panel** — a read-only browser over the shared workspace and `.task/` evidence
-  (`GET /api/tasks/{id}/files`, `GET /api/tasks/{id}/file`).
+  (`GET /api/tasks/{id}/files`, `GET /api/tasks/{id}/file`), with a download action per file
+  (`GET /api/tasks/{id}/download`) that serves any file — binary included — byte-for-byte.
 
 The start panel carries **per-run autonomy overrides** (exec mode, plan mode, task reviewer mode,
 replan, review-only) that are validated server-side and applied to that one worker without

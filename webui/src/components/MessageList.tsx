@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Markdown } from "./Markdown";
+import { PlanCard, type PlanCardPayload } from "./PlanCard";
 import { ToolActivityCard, type ToolCallLike } from "./ToolActivityCard";
 
 export interface ChatMessage {
@@ -15,9 +16,80 @@ export interface ChatMessage {
   tool_call_id?: string;
   meta?: Record<string, unknown>;
   runId: string;
+  /** Merged planning card payload: supersedes the plain bubble for plan docs. */
+  plan?: PlanCardPayload;
 }
 
 const TOOL_NAME_KEY = "__tool_name__";
+
+function metaKind(message: { meta?: Record<string, unknown> }): string {
+  return typeof message.meta?.kind === "string" ? message.meta.kind : "";
+}
+
+function metaString(message: { meta?: Record<string, unknown> }, key: string): string {
+  const value = message.meta?.[key];
+  return typeof value === "string" ? value : "";
+}
+
+/** Merge the planner's plan documents with their summary entries into plan cards.
+ *
+ *  - each later plan document in a run supersedes the earlier ones (drafts, chatter
+ *    and legacy pre-marker transcripts alike), so every run shows exactly one plan
+ *    card — the newest one, its `meta.final` mirror of the planner's answer;
+ *  - each `plan_summary` entry is merged onto the nearest preceding visible plan
+ *    document of its run (fallback: any preceding document) and drops out of the
+ *    list; a summary with no matching document stays for the standalone card.
+ */
+export function planMerge(messages: Array<Omit<ChatMessage, "key">>): {
+  hidden: Set<number>;
+  payloads: Map<number, PlanCardPayload>;
+} {
+  const hidden = new Set<number>();
+  const payloads = new Map<number, PlanCardPayload>();
+  type Doc = { index: number; runId: string; content: string };
+  const docs: Doc[] = [];
+  messages.forEach((message, index) => {
+    if (
+      message.role === "assistant" &&
+      metaKind(message) === "plan" &&
+      !message.tool_calls?.length &&
+      message.content
+    ) {
+      docs.push({ index, runId: message.runId, content: message.content });
+    }
+  });
+  const visibleDocs: Doc[] = [];
+  for (const doc of docs) {
+    const superseded = docs.some(
+      (other) => other.index > doc.index && other.runId === doc.runId,
+    );
+    if (superseded) {
+      hidden.add(doc.index);
+      continue;
+    }
+    visibleDocs.push(doc);
+  }
+  const latest = visibleDocs.length ? visibleDocs[visibleDocs.length - 1].index : -1;
+  for (const doc of visibleDocs) {
+    payloads.set(doc.index, { text: doc.content, latest: doc.index === latest });
+  }
+  messages.forEach((message, index) => {
+    if (metaKind(message) !== "plan_summary") return;
+    const preceding = visibleDocs.filter((doc) => doc.index < index);
+    const doc =
+      [...preceding].reverse().find((doc) => doc.runId === message.runId) ??
+      [...preceding].reverse()[0];
+    if (!doc) return; // standalone summary: the plan_summary branch renders it
+    const payload = payloads.get(doc.index)!;
+    payload.summary = message.content;
+    const revised = message.meta?.revised;
+    if (typeof revised === "boolean") payload.revised = revised;
+    const planFile = metaString(message, "plan_file");
+    if (planFile) payload.planFile = planFile;
+    hidden.add(index);
+  });
+  return { hidden, payloads };
+}
 
 /** Resume orientation is model/journal context, never a visible chat message. */
 function isOrientation(message: Omit<ChatMessage, "key">): boolean {
@@ -31,6 +103,7 @@ function isOrientation(message: Omit<ChatMessage, "key">): boolean {
 /** Flatten messages into bubbles, pairing tool results into their calls. */
 export function buildChatMessages(messages: Array<Omit<ChatMessage, "key">>): ChatMessage[] {
   const visible = messages.filter((message) => !isOrientation(message));
+  const { hidden, payloads } = planMerge(visible);
   const results = new Map<string, string>();
   for (const message of visible) {
     if (message.role === "tool" && message.tool_call_id) {
@@ -41,6 +114,7 @@ export function buildChatMessages(messages: Array<Omit<ChatMessage, "key">>): Ch
   const consumed = new Set<string>();
   let lastRun = "";
   visible.forEach((message, index) => {
+    if (hidden.has(index)) return;
     const runChanged = message.runId && message.runId !== lastRun;
     if (runChanged) {
       // No divider before the very first message — only between runs.
@@ -60,7 +134,7 @@ export function buildChatMessages(messages: Array<Omit<ChatMessage, "key">>): Ch
       });
       return;
     }
-    rendered.push({ ...message, key: `msg-${index}` });
+    rendered.push({ ...message, key: `msg-${index}`, plan: payloads.get(index) });
   });
   return rendered;
 }
@@ -78,6 +152,10 @@ function resultsFor(
 
 function Bubble({ message, results }: { message: ChatMessage; results: Map<string, string | undefined> }) {
   const kind = typeof message.meta?.kind === "string" ? message.meta.kind : "";
+  if (message.plan) {
+    // The merged plan card: summary lead + collapsed full plan (one per plan).
+    return <PlanCard plan={message.plan} />;
+  }
   if (kind === "plan_summary") {
     return (
       <section

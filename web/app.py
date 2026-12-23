@@ -37,11 +37,12 @@ from datetime import date, datetime
 from itertools import islice
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -679,6 +680,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return tools.read_file(path=path, start_line=start_line, max_lines=max_lines)
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/tasks/{task_id}/download")
+    async def download_task_file(task_id: str, path: str) -> Response:
+        """Serve one file byte-for-byte as an attachment (binary included).
+
+        The path resolves through the same ``FileTools``/``RoutedSandbox`` routing as
+        the sibling file endpoints, so ``limited`` mode rejects absolute paths, ``..``
+        and symlink escapes exactly as they do (``full`` mode, the default, resolves
+        the host filesystem). The response is always ``application/octet-stream`` with
+        ``nosniff`` so nothing is ever rendered inline.
+        """
+        _, task_dir, manifest = _task_dir(settings, task_id)
+        tools = _task_file_tools(settings, task_dir, manifest)
+        try:
+            result = tools.read_bytes(path=path)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        name = str(result["path"]).rsplit("/", 1)[-1] or "download"
+        # A quote or backslash would end the quoted ``filename=`` value early, and a
+        # control character cannot ride in a header at all: drop both from both forms.
+        clean = "".join(
+            ch for ch in name if ch not in '"\\' and ord(ch) >= 32 and ord(ch) != 127
+        )
+        ascii_name = clean.encode("ascii", "ignore").decode("ascii").strip() or "download"
+        return Response(
+            content=bytes(result["data"]),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean)}'
+                ),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/api/tasks/{task_id}/transcript")
     async def task_transcript(task_id: str, limit: int = 2000) -> dict[str, Any]:

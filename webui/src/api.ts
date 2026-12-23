@@ -175,27 +175,33 @@ export function setAuthToken(token: string): void {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+function authHeaders(init?: RequestInit): Headers {
   const headers = new Headers(init?.headers);
   if (init?.body) headers.set("Content-Type", "application/json");
   const token = getAuthToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(path, { ...init, headers });
-  if (!response.ok) {
-    let message = `request failed (${response.status})`;
-    let payload: Record<string, unknown> | null = null;
-    try {
-      const body = (await response.json()) as { detail?: unknown; error?: string };
-      if (typeof body.detail === "string") message = body.detail || message;
-      else if (body.detail && typeof body.detail === "object") {
-        payload = body.detail as Record<string, unknown>;
-        if (typeof payload.message === "string") message = payload.message;
-      } else if (body.error) message = body.error;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new ApiError(response.status, message, payload);
+  return headers;
+}
+
+async function errorFromResponse(response: Response): Promise<ApiError> {
+  let message = `request failed (${response.status})`;
+  let payload: Record<string, unknown> | null = null;
+  try {
+    const body = (await response.json()) as { detail?: unknown; error?: string };
+    if (typeof body.detail === "string") message = body.detail || message;
+    else if (body.detail && typeof body.detail === "object") {
+      payload = body.detail as Record<string, unknown>;
+      if (typeof payload.message === "string") message = payload.message;
+    } else if (body.error) message = body.error;
+  } catch {
+    /* non-JSON error body */
   }
+  return new ApiError(response.status, message, payload);
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, { ...init, headers: authHeaders(init) });
+  if (!response.ok) throw await errorFromResponse(response);
   return (await response.json()) as T;
 }
 
@@ -294,6 +300,41 @@ export const readFile = (taskId: string, path: string, startLine = 1, maxLines =
   apiFetch<FileContent>(
     `/api/tasks/${encodeURIComponent(taskId)}/file?path=${encodeURIComponent(path)}&start_line=${startLine}&max_lines=${maxLines}`,
   );
+
+/** A downloaded file: its exact bytes and the filename the server proposed. */
+export interface DownloadResult {
+  blob: Blob;
+  filename: string;
+}
+
+/** The filename from a `Content-Disposition` header, with sensible fallbacks. */
+export function filenameFromDisposition(header: string | null, fallbackPath: string): string {
+  const fallback = fallbackPath.split("/").pop() || "download";
+  if (header) {
+    const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(header);
+    if (utf8?.[1]) {
+      try {
+        return decodeURIComponent(utf8[1].trim());
+      } catch {
+        /* malformed escape: fall through to the plain name */
+      }
+    }
+    const quoted = /filename="([^"]*)"/i.exec(header);
+    if (quoted?.[1]) return quoted[1];
+  }
+  return fallback;
+}
+
+/** `GET /api/tasks/{id}/download`: raw bytes; the JSON-only apiFetch cannot carry them. */
+export async function downloadFile(taskId: string, path: string): Promise<DownloadResult> {
+  const url = `/api/tasks/${encodeURIComponent(taskId)}/download?path=${encodeURIComponent(path)}`;
+  const response = await fetch(url, { headers: authHeaders() });
+  if (!response.ok) throw await errorFromResponse(response);
+  return {
+    blob: await response.blob(),
+    filename: filenameFromDisposition(response.headers.get("Content-Disposition"), path),
+  };
+}
 export const getSettingsSurface = () => apiFetch<SettingsSurface>("/api/settings");
 export const patchSettings = (values: Record<string, unknown>) =>
   apiFetch<{ ok: boolean; fields: SettingsField[] }>("/api/settings", {

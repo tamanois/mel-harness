@@ -112,7 +112,9 @@ run/resume/review commands lives in `commands.md`.
 | `scripts/memory_cli.py` | Manual global-memory browser CLI (`list` / `get` / `recall` / `add` / `update` / `delete`); reads the same settings as the agent |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
-| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list + `DELETE /api/tasks/{id}`, merged transcript, plan/files, context snapshot (`GET /api/tasks/{id}/context`), latest-run status summary (`GET /api/tasks/{id}/status`), run list + per-run log tail (`GET /api/tasks/{id}/runs`, `…/runs/<run>/log`), approvals + plan answers, settings GET/PATCH, dependencies probe + whitelisted install actions (`/api/dependencies…`), logs tail, health incl. `name`/`model_configured`/`spa_built`), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples; binds `0.0.0.0` by default (warns when open without a token) |
+| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list + `DELETE /api/tasks/{id}`, merged transcript, plan/files, byte-for-byte file download (`GET /api/tasks/{id}/download`,
+octet-stream attachment via `FileTools.read_bytes`/`operations.read_file_bytes`, capped at
+`MAX_DOWNLOAD_BYTES`), context snapshot (`GET /api/tasks/{id}/context`), latest-run status summary (`GET /api/tasks/{id}/status`), run list + per-run log tail (`GET /api/tasks/{id}/runs`, `…/runs/<run>/log`), approvals + plan answers, settings GET/PATCH, dependencies probe + whitelisted install actions (`/api/dependencies…`), logs tail, health incl. `name`/`model_configured`/`spa_built`), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples; binds `0.0.0.0` by default (warns when open without a token) |
 | `web/worker.py` | One run per subprocess: JSON-RPC on stdin, versioned events on stdout (real stdout is redirected to the logger); `_apply_overrides` re-copies `Settings` for the run's exec/plan/reviewer modes |
 | `web/workers.py` | Server-side spawner: one worker per run, `build_worker_env(settings)` re-materializes every Settings field as an uppercase env var (None pops a stale var, `SecretStr` unwrapped, containers JSON-dumped) so the subprocess reads the server's live config |
 | `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer, and review-only runs journal the reviewer's assessment |
@@ -466,15 +468,26 @@ accepts the recommended options on timeout): the CLI prompts on stdin (non-TTY s
 web runner asks through `web/plan_questions.py::PlanQuestioner` (`plan_questions` event +
 `POST /api/runs/{worker}/plan-answers`), rendered as the `PlanQuestionsCard` in the chat; the
 questionnaire and the answers never enter the planner's transcript or executor payload. After the
-final plan (including interactive refinement), `_generate_plan_summary` makes a fresh, tool-less
+final plan (including interactive refinement — never for the draft before the questions),
+`_generate_plan_summary` makes a fresh, tool-less
 call on `planner_settings` using `planner.summary_prompt(goal, plan, plan_path=…, revised=…,
 history=…, previous_plan=…)`: the planner model receives the full plan, the user goal/request, the
 capped prior conversation and — for a revision/update — the previous plan and a revision hint, and
 returns a concise Markdown summary covering all steps, key decisions, constraints/limits and risks
-without restating the whole plan. The CLI prints it and journals a `plan_summary` entry; the web
-runner emits the same `plan_summary` transcript entry (`meta.kind="plan_summary"`), which the chat
-renders as a planning-summary card. The summary is optional: a failed or empty model response logs
-at WARNING and is skipped, never failing the plan or run. The planner
+without replicating the full plan (the important elements lead). The CLI prints it and journals a
+`plan_summary` entry; the web runner emits the same `plan_summary` transcript entry
+(`meta.kind="plan_summary"`). Planner journal entries carry `meta.attempt`
+(`draft`/`revise`/`refine`, via `planner.tag_plan_entries(sink, attempt=…)`) and the mirrored final
+answer carries `meta.final` (`_plan_phase`). The chat (`webui/src/components/MessageList.tsx`'s
+`planMerge` + `PlanCard`) renders each run's planning outcome as **one merged plan card**: the
+summary leads when it exists, the full plan sits collapsed inside a *full plan* disclosure, and
+earlier plan documents in the same run (drafts, chatter, legacy pre-marker entries) are hidden, so
+a plan appears exactly once in the timeline; a `plan_summary` entry with no plan document keeps the
+standalone planning-summary card as a fallback. The Plan drawer renders the plan document as
+Markdown (`PlanPanel` → `Markdown`). The summary is opt-in (`llm_agent_plan_summary`, default
+`False`): `_record_plan_summary` (CLI) and `Runner._emit_plan_summary` (web) return without a model
+call when it is off, and when it is on a failed or empty model response logs at WARNING and is
+skipped, never failing the plan or run. The planner
 is a plain `Agent` with
 purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `web_fetch`,
 `browser_fetch`, `describe_image`, `update_plan`, plus `browser_explore` when the caller injects

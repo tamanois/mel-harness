@@ -2,6 +2,9 @@
  *  transcript, live run (approval → completion), inject, stop, logs modal,
  *  settings overlay, health, delete — and the server-side contract itself. */
 
+import { readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
 const DEMO = "2026-12-22-1200-demo";
@@ -48,6 +51,52 @@ test("opens a task's merged transcript with divider and hides orientation", asyn
   await expect(page.getByTestId("tool-card-name").first()).toHaveText("list_files");
   // Tool args stay hidden until the user expands them.
   await expect(page.getByTestId("tool-card-args")).toHaveCount(0);
+});
+
+test("merges the plan into one chat card and renders the plan drawer as Markdown", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await openTask(page, DEMO);
+  // One merged plan card: the draft never shows, the summary leads, the full
+  // plan stays collapsed behind the disclosure.
+  await expect(page.getByTestId("plan-card")).toHaveCount(1);
+  await expect(page.getByTestId("message-list")).not.toContainText("Draft plan");
+  await expect(page.getByTestId("plan-card-summary")).toContainText("three steps");
+  await expect(page.getByTestId("plan-card-details")).not.toHaveAttribute("open");
+
+  await page.getByTestId("drawer-toggle").click();
+  const panel = page.getByTestId("plan-panel");
+  await expect(panel).toBeVisible();
+  await page.getByTestId("plan-summary").click();
+  await expect(panel.locator(".plan-text h2").first()).toHaveText("Steps");
+  await expect(panel.locator(".plan-text li")).toHaveCount(3);
+  await expect(panel).not.toContainText("## Steps");
+});
+
+test("downloads workspace files byte-for-byte from the Files drawer", async ({ page }) => {
+  await page.goto("/");
+  await openTask(page, DEMO);
+  await page.getByTestId("drawer-toggle").click();
+  await page.getByTestId("drawer-tab-files").click();
+  await page.locator(".workspace-panel summary").click();
+
+  const notesDownloaded = page.waitForEvent("download");
+  await page.getByTestId("workspace-download-notes.txt").click();
+  const notes = await notesDownloaded;
+  expect(notes.suggestedFilename()).toBe("notes.txt");
+
+  const binDownloaded = page.waitForEvent("download");
+  await page.getByTestId("workspace-download-plot.bin").click();
+  const bin = await binDownloaded;
+  const target = join(tmpdir(), `mel-e2e-${Date.now()}-plot.bin`);
+  try {
+    await bin.saveAs(target);
+    const bytes = readFileSync(target);
+    expect(Array.from(bytes.subarray(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+  } finally {
+    rmSync(target, { force: true });
+  }
 });
 
 test("runs a live run end to end: approval, completion, speed", async ({ page, request }) => {

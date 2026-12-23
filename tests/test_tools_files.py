@@ -722,6 +722,67 @@ class FileToolsTests(unittest.TestCase):
         self.assertTrue((self.files.root / "source.txt").exists())
 
 
+class ReadFileBytesTests(unittest.TestCase):
+    """``read_file_bytes`` / ``FileTools.read_bytes``: byte-for-byte downloads."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "agent_dir"
+        self.files = FileTools(self.root)
+
+    def test_returns_exact_bytes_for_binary_content(self) -> None:
+        data = b"\x00\x01\xff not-utf8 binary"
+        (self.files.root / "blob.bin").write_bytes(data)
+        result = self.files.read_bytes("blob.bin")
+        self.assertEqual(result["data"], data)
+        self.assertEqual(result["path"], "blob.bin")
+        self.assertEqual(result["size_bytes"], len(data))
+
+    def test_missing_dangling_and_directory_entries_are_refused(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            self.files.read_bytes("missing.bin")
+        # An internal dangling link reaches the dangling check; an outside target is
+        # already rejected by the resolver, so both refusals hold inside the sandbox.
+        os.symlink(self.files.root / "gone.bin", self.files.root / "dangling.bin")
+        with self.assertRaises(FileNotFoundError):
+            self.files.read_bytes("dangling.bin")
+        (self.files.root / "dir").mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.files.read_bytes("dir")
+
+    def test_escape_traversal_absolute_and_outside_symlinks_are_refused(self) -> None:
+        outside = self.base / "outside.bin"
+        outside.write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            self.files.read_bytes("../outside.bin")
+        with self.assertRaises(ValueError):
+            self.files.read_bytes(str(outside))
+        os.symlink(outside, self.files.root / "escape.bin")
+        with self.assertRaises(ValueError):
+            self.files.read_bytes("escape.bin")
+
+    def test_oversize_files_are_refused(self) -> None:
+        (self.files.root / "big.bin").write_bytes(b"x" * 10)
+        with self.assertRaises(ValueError) as ctx:
+            files_operations.read_file_bytes(self.files.sandbox, "big.bin", max_bytes=4)
+        self.assertIn("too large to download", str(ctx.exception))
+        with mock.patch.object(files_operations, "MAX_DOWNLOAD_BYTES", 8):
+            with self.assertRaises(ValueError):
+                self.files.read_bytes("big.bin")
+
+    def test_task_storage_routes_through_the_routed_sandbox(self) -> None:
+        task_root = self.base / "task"
+        evidence = task_root / "evidence"
+        evidence.mkdir(parents=True)
+        data = b"\x89PNG task evidence"
+        (evidence / "shot.bin").write_bytes(data)
+        tools = FileTools(self.root / "shared", task_root=task_root)
+        result = tools.read_bytes(".task/evidence/shot.bin")
+        self.assertEqual(result["data"], data)
+
+
 class ChecklistToolTests(unittest.TestCase):
     """The deterministic checklist tick used to keep a plan's status current."""
 

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { getPlan, type PlanInfo } from "../api";
+import { Markdown } from "./Markdown";
 
 export function PlanPanel({
   taskId,
@@ -65,9 +66,15 @@ export function PlanPanel({
             ))}
           </ul>
         )}
-        <pre className="plan-text" data-testid="plan-text">
-          {plan.text.content}
-        </pre>
+        <div className="plan-text plan-document" data-testid="plan-text">
+          <Markdown text={plan.text.content} />
+        </div>
+        {plan.text.truncated && (
+          <p className="plan-truncated" data-testid="plan-truncated">
+            showing lines {plan.text.start_line}–{plan.text.end_line} of{" "}
+            {plan.text.total_lines}
+          </p>
+        )}
       </details>
     </section>
   );

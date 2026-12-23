@@ -894,6 +894,40 @@ class SummaryPromptTests(unittest.TestCase):
         self.assertIn("Markdown only", preamble)
         self.assertIn("Do not call tools", preamble)
 
+    def test_prompt_wants_emphasis_instead_of_a_full_replication(self) -> None:
+        preamble = planner.SUMMARY_PREAMBLE
+
+        self.assertIn("emphasize the important elements", preamble)
+        self.assertIn("do not replicate the full plan", preamble)
+        self.assertIn("rewrite every step in detail", preamble)
+
+
+class TagPlanEntriesTests(unittest.TestCase):
+    def test_attempt_and_final_are_recorded_alongside_the_kind(self) -> None:
+        captured: list[dict[str, Any]] = []
+        append = planner.tag_plan_entries(captured.append, attempt="revise")
+
+        append({"role": "assistant", "content": "final plan", "meta": {"final": True}})
+
+        self.assertEqual(
+            captured[-1]["meta"], {"kind": "plan", "attempt": "revise", "final": True}
+        )
+
+    def test_no_attempt_adds_no_key_and_existing_meta_keeps_its_own(self) -> None:
+        captured: list[dict[str, Any]] = []
+        append = planner.tag_plan_entries(captured.append, attempt="draft")
+
+        append({"role": "assistant", "content": "x"})
+        append(
+            {"role": "assistant", "content": "y", "meta": {"kind": "notice", "attempt": "revise"}}
+        )
+
+        self.assertEqual(captured[-2]["meta"], {"kind": "plan", "attempt": "draft"})
+        self.assertEqual(captured[-1]["meta"], {"kind": "notice", "attempt": "revise"})
+
+    def test_a_missing_sink_stays_a_noop(self) -> None:
+        self.assertIsNone(planner.tag_plan_entries(None, attempt="draft"))
+
     def test_prompt_without_context_or_revision_omits_optional_sections(self) -> None:
         text = planner.summary_prompt("", "## Steps\n1. one\n")
 

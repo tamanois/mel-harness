@@ -586,6 +586,8 @@ class TaskArtifactTests(_AppTestCase):
         workspace = Path(self._tmp.name) / "workspace"
         workspace.mkdir()
         (workspace / "notes.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        (workspace / "plot.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\xff\xfe binary")
+        (workspace / "nested").mkdir()
         storage = task_dir / "storage" / "plans"
         storage.mkdir(parents=True)
         body = "## Steps\n- [ ] first\n- [x] done one\n"
@@ -656,6 +658,66 @@ class TaskArtifactTests(_AppTestCase):
         self.assertEqual(
             client.get("/api/tasks/no-such/file", params={"path": "x"}).status_code, 404
         )
+
+    def test_download_serves_exact_bytes_with_attachment_headers(self):
+        task_id = self._seed()
+        client = self._client(_settings(self.agent_dir, llm_agent_access_mode="limited"))
+        response = client.get(f"/api/tasks/{task_id}/download", params={"path": "notes.txt"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"alpha\nbeta\ngamma\n")
+        self.assertEqual(response.headers["content-type"], "application/octet-stream")
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        disposition = response.headers["content-disposition"]
+        self.assertTrue(disposition.startswith("attachment;"))
+        self.assertIn('filename="notes.txt"', disposition)
+        self.assertIn("filename*=UTF-8''notes.txt", disposition)
+
+    def test_download_serves_binary_and_task_storage_files_byte_for_byte(self):
+        task_id = self._seed()
+        client = self._client(_settings(self.agent_dir, llm_agent_access_mode="limited"))
+        blob = client.get(f"/api/tasks/{task_id}/download", params={"path": "plot.bin"})
+        self.assertEqual(blob.status_code, 200)
+        self.assertEqual(blob.content, b"\x89PNG\r\n\x1a\n\x00\xff\xfe binary")
+        evidence = client.get(
+            f"/api/tasks/{task_id}/download", params={"path": ".task/evidence/page.txt"}
+        )
+        self.assertEqual(evidence.status_code, 200)
+        self.assertEqual(evidence.content, b"the fetched page\n")
+
+    def test_download_sanitizes_quotes_and_control_characters_in_the_filename(self):
+        task_id = self._seed()
+        workspace = Path(self._tmp.name) / "workspace"
+        (workspace / 'quote"name.txt').write_bytes(b"payload\n")
+        client = self._client(_settings(self.agent_dir, llm_agent_access_mode="limited"))
+        response = client.get(
+            f"/api/tasks/{task_id}/download", params={"path": 'quote"name.txt'}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"payload\n")
+        disposition = response.headers["content-disposition"]
+        self.assertIn('filename="quotename.txt"', disposition)
+        self.assertIn("filename*=UTF-8''quotename.txt", disposition)
+        self.assertEqual(disposition.count('"'), 2)
+
+    def test_download_refuses_unsafe_paths_directories_and_oversize(self):
+        task_id = self._seed()
+        client = self._client(_settings(self.agent_dir, llm_agent_access_mode="limited"))
+        base = f"/api/tasks/{task_id}/download"
+        self.assertEqual(client.get(base, params={"path": "/etc/passwd"}).status_code, 400)
+        self.assertEqual(client.get(base, params={"path": "../escape"}).status_code, 400)
+        self.assertEqual(client.get(base, params={"path": "nested"}).status_code, 400)
+        with mock.patch("tools.files.operations.MAX_DOWNLOAD_BYTES", 8):
+            response = client.get(base, params={"path": "notes.txt"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("too large to download", response.json()["detail"])
+
+    def test_download_rejects_unknown_tasks_and_requires_auth(self):
+        client = self._client(_settings(self.agent_dir))
+        self.assertEqual(
+            client.get("/api/tasks/no-such/download", params={"path": "x"}).status_code, 404
+        )
+        guarded = self._client(_settings(self.agent_dir, web_auth_token="secret"))
+        self.assertEqual(guarded.get("/api/tasks/x/download", params={"path": "x"}).status_code, 401)
 
 
 class SseTests(_AppTestCase):

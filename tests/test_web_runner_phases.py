@@ -55,6 +55,7 @@ class _PhaseRunnerCase(unittest.TestCase):
         self.addCleanup(summary.stop)
 
     def _runner(self, **settings_overrides: Any) -> runner_module.Runner:
+        settings_overrides.setdefault("llm_agent_plan_summary", True)
         return runner_module.Runner(
             _settings(self.agent_dir, **settings_overrides), self.emitter
         )
@@ -188,16 +189,43 @@ class PlanDispatchTests(_PhaseRunnerCase):
         self.assertFalse(kwargs["revised"])
         self.assertEqual(kwargs["previous_plan"], "")
 
+    def test_plan_summary_is_skipped_when_disabled(self):
+        body = "## Steps\n1. first step\n"
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            return RunResult(status=RunStatus.COMPLETED, text="planned"), Plan(
+                path=PLAN_PATH, text=body
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only",
+            llm_agent_plan_interactive=False,
+            llm_agent_plan_summary=False,
+        )
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase):
+            status = runner.run("plan the thing")
+
+        self.assertEqual(status, "completed")
+        summaries = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan_summary"
+        ]
+        self.assertEqual(summaries, [])
+        self.generate_summary.assert_not_called()
+
     def test_plan_only_streams_tagged_planner_entries_and_persists_the_phase(self):
         def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
             journal = kwargs["journal"]
             self.assertIsNotNone(journal)
             assert journal is not None
-            tagged = planner.tag_plan_entries(journal)
+            tagged = planner.tag_plan_entries(journal, attempt="draft")
             assert tagged is not None
             tagged({"role": "assistant", "content": "drafting the plan"})
             tagged({"role": "tool", "content": "plan written", "tool_call_id": "c1"})
-            tagged({"role": "assistant", "content": "## Steps\n1. first step"})
+            tagged(
+                {"role": "assistant", "content": "## Steps\n1. first step", "meta": {"final": True}}
+            )
             return RunResult(status=RunStatus.COMPLETED, text="planned"), Plan(
                 path=PLAN_PATH, text="## Steps\n1. first step\n"
             )
@@ -218,6 +246,10 @@ class PlanDispatchTests(_PhaseRunnerCase):
             [entry["content"] for entry in plan_entries],
             ["drafting the plan", "plan written", "## Steps\n1. first step"],
         )
+        # The attempt and the final marker ride the SSE transcript so the UI can
+        # hide drafts and render exactly one merged plan card.
+        self.assertEqual(plan_entries[-1]["meta"]["attempt"], "draft")
+        self.assertIs(plan_entries[-1]["meta"]["final"], True)
         # The journal file carries the same entries so a reload/task switch shows them.
         journal_dir = Path(self.agent_dir) / "tasks" / runner.task_id / "runtime" / "journal"
         content = "\n".join(
@@ -508,6 +540,14 @@ class InteractivePlanTests(_PhaseRunnerCase):
             self.addCleanup(thread.join, 15)
             card = self._wait_for_event(events.KIND_PLAN_QUESTIONS)
             self.assertEqual(card["questions"][0]["question"], "Which output format?")
+            # The draft is not summarized while its questions are still open.
+            self.generate_summary.assert_not_called()
+            self.assertFalse(
+                any(
+                    (payload.get("meta") or {}).get("kind") == "plan_summary"
+                    for payload in self._events(events.KIND_TRANSCRIPT)
+                )
+            )
             self.assertTrue(
                 runner.resolve_plan_answers(
                     card["nonce"],

@@ -1602,10 +1602,43 @@ class PlanPhaseTests(unittest.TestCase):
 
         # Every planner turn is tagged as a plan entry; an existing kind survives.
         self.assertEqual(captured[0]["meta"]["kind"], "plan")
+        self.assertEqual(captured[0]["meta"]["attempt"], "draft")
         self.assertEqual(captured[1]["meta"]["kind"], "notice")
         # The planner's final answer (its plan) is mirrored as a tagged entry too.
         self.assertEqual(captured[-1]["content"], "# Plan\n")
         self.assertEqual(captured[-1]["meta"]["kind"], "plan")
+        self.assertEqual(captured[-1]["meta"]["attempt"], "draft")
+        self.assertIs(captured[-1]["meta"]["final"], True)
+
+    def test_plan_phase_names_refine_and_revise_attempts(self) -> None:
+        base = planner.Plan(path="plans/p.md", text="# base", state="plans/p.state.md")
+        revise_captured: list[dict[str, Any]] = []
+        session = self._session(file_text="# revised\n", answer="# revised\n")
+        with self._patched(session), redirect_stdout(io.StringIO()):
+            run_agent._plan_phase(
+                self._settings(),
+                "goal",
+                report_text=False,
+                target=base.path,
+                base=base,
+                journal=revise_captured.append,
+            )
+        self.assertEqual(revise_captured[-1]["meta"]["attempt"], "revise")
+
+        refine_captured: list[dict[str, Any]] = []
+        answers = [planner.PlanAnswer("q", "JSON", "option", True)]
+        session = self._session(file_text="# refined\n", answer="# refined\n")
+        with self._patched(session), redirect_stdout(io.StringIO()):
+            run_agent._plan_phase(
+                self._settings(),
+                "goal",
+                report_text=False,
+                target=base.path,
+                base=base,
+                answers=answers,
+                journal=refine_captured.append,
+            )
+        self.assertEqual(refine_captured[-1]["meta"]["attempt"], "refine")
 
     def test_plan_status_comes_from_the_state_file(self) -> None:
         path = self.agent_dir / "plans" / "p.state.md"
@@ -2002,7 +2035,7 @@ class PlanSummaryTests(unittest.TestCase):
             run_agent, "_generate_plan_summary", return_value="**Model summary**"
         ) as generate, redirect_stdout(out):
             run_agent._record_plan_summary(
-                _settings(),
+                _settings(llm_agent_plan_summary=True),
                 seen.append,
                 "ship it",
                 plan,
@@ -2033,7 +2066,9 @@ class PlanSummaryTests(unittest.TestCase):
         with mock.patch.object(
             run_agent, "_generate_plan_summary", side_effect=RuntimeError("planner down")
         ), redirect_stdout(out), self.assertLogs(run_agent.LOGGER.name, level="WARNING") as logs:
-            run_agent._record_plan_summary(_settings(), seen.append, "goal", self._plan())
+            run_agent._record_plan_summary(
+                _settings(llm_agent_plan_summary=True), seen.append, "goal", self._plan()
+            )
 
         self.assertIn("planning summary unavailable", "\n".join(logs.output))
         self.assertNotIn("planning summary", out.getvalue())
@@ -2044,9 +2079,22 @@ class PlanSummaryTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(run_agent, "_generate_plan_summary", return_value="  "), \
                 redirect_stdout(out), self.assertLogs(run_agent.LOGGER.name, level="WARNING") as logs:
-            run_agent._record_plan_summary(_settings(), seen.append, "goal", self._plan())
+            run_agent._record_plan_summary(
+                _settings(llm_agent_plan_summary=True), seen.append, "goal", self._plan()
+            )
 
         self.assertIn("returned no summary", "\n".join(logs.output))
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(seen, [])
+
+    def test_summary_is_skipped_when_disabled(self) -> None:
+        seen: list[dict[str, Any]] = []
+        out = io.StringIO()
+        with mock.patch.object(run_agent, "_generate_plan_summary") as generate, \
+                redirect_stdout(out), self.assertNoLogs(run_agent.LOGGER.name, level="WARNING"):
+            run_agent._record_plan_summary(_settings(), seen.append, "goal", self._plan())
+
+        generate.assert_not_called()
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(seen, [])
 
@@ -2307,7 +2355,12 @@ class PlanModeDispatchTests(unittest.TestCase):
                 ) as refine, \
                 redirect_stdout(io.StringIO()):
             code = run_agent._run_goal(
-                self._settings("auto", llm_agent_plan_interactive=True), {}
+                self._settings(
+                    "auto",
+                    llm_agent_plan_interactive=True,
+                    llm_agent_plan_summary=True,
+                ),
+                {},
             )
 
         self.assertEqual(code, 0)
@@ -2323,6 +2376,57 @@ class PlanModeDispatchTests(unittest.TestCase):
         summary_kwargs = self.summary_generate.call_args.kwargs
         self.assertTrue(summary_kwargs["revised"])
         self.assertEqual(summary_kwargs["previous_plan"], draft.text)
+
+    def test_auto_mode_summarizes_only_the_refined_plan_after_the_questions(self) -> None:
+        draft = planner.Plan(
+            path=".task/plans/plan-x.md", text="# draft\n\n## Steps\n1. old\n"
+        )
+        refined = planner.Plan(
+            path=draft.path, text="# refined\n\n## Steps\n1. new\n"
+        )
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# plan", elapsed_ms=500.0)
+        calls_at_questions: list[int] = []
+
+        def refine(settings: Any, goal: str, plan: Any, **kwargs: Any) -> planner.Plan:
+            calls_at_questions.append(self.summary_generate.call_count)
+            return refined
+
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, draft)
+                ), \
+                mock.patch.object(
+                    run_agent, "_interactive_plan_refinement", side_effect=refine
+                ), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings(
+                    "auto",
+                    llm_agent_plan_interactive=True,
+                    llm_agent_plan_summary=True,
+                ),
+                {},
+            )
+
+        self.assertEqual(code, 0)
+        # No summary exists while the clarifying questions are still open.
+        self.assertEqual(calls_at_questions, [0])
+        self.summary_generate.assert_called_once()
+        self.assertIs(self.summary_generate.call_args.args[2], refined)
+        summary_kwargs = self.summary_generate.call_args.kwargs
+        self.assertTrue(summary_kwargs["revised"])
+        self.assertEqual(summary_kwargs["previous_plan"], draft.text)
+
+    def test_plan_summary_is_not_generated_by_default(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("only"), {})
+
+        self.assertEqual(code, 0)
+        self.summary_generate.assert_not_called()
 
     def test_auto_mode_reconciles_the_open_plan_after_the_goal(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
@@ -2502,6 +2606,7 @@ class ResumeDispatchTests(unittest.TestCase):
                     llm_agent_plan_mode="auto",
                     llm_agent_goal="fold in the new requirement",
                     llm_agent_plan_interactive=False,
+                    llm_agent_plan_summary=True,
                 ),
                 {},
             )

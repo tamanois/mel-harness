@@ -417,6 +417,12 @@ class Settings(BaseSettings):
         description="How many characters of prior conversation (most recent kept, oldest "
         "dropped) the planner sees when revising a plan on an existing task; 0 omits it.",
     )
+    llm_agent_plan_summary: bool = Field(
+        default=False,
+        description="After the final plan (including any interactive refinement), ask the "
+        "planner model for a concise summary of the planning and show it in the chat; "
+        "off by default because it costs one extra model call on the planner config.",
+    )
     llm_agent_plan_dir: str = Field(
         default="plans",
         description="Directory (relative to this task's .task/ storage) the planner writes plan "
