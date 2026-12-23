@@ -60,10 +60,17 @@ export interface SettingsField {
   label: string;
   kind: "text" | "int" | "float" | "bool" | "choice" | "secret";
   group: string;
+  /** Sub-heading inside the group (grouped by purpose). */
+  section: string;
   options: string[];
+  option_help: Record<string, string>;
   help: string;
   common: boolean;
   restart: boolean;
+  nullable: boolean;
+  min: number | null;
+  max: number | null;
+  step: number | null;
   source: "overlay" | "env" | "default";
   value: unknown;
   value_set: boolean;
@@ -79,9 +86,13 @@ export interface SettingsSurface {
 /** The `GET /api/health` payload. */
 export interface HealthInfo {
   ok: boolean;
+  name: string;
   model: string;
   api_base: string;
   api_key_set: boolean;
+  /** False when no model endpoint looks configured yet (fresh default setup). */
+  model_configured?: boolean;
+  spa_built?: boolean;
   auth_required: boolean;
   workspace: string;
   agent_dir: string;
@@ -197,10 +208,55 @@ export const deleteTask = (taskId: string) =>
   );
 export const getTaskTranscript = (taskId: string) =>
   apiFetch<TaskTranscript>(`/api/tasks/${encodeURIComponent(taskId)}/transcript`);
-export const getRunLog = (taskId: string, runId: string, tail = 400) =>
-  apiFetch<{ task_id: string; run_id: string; lines: string[] }>(
+/** One structured line of a persisted run log (`GET /api/tasks/{id}/runs/{run}/log`). */
+export interface RunLogEntry {
+  clock: string;
+  level: string;
+  logger: string;
+  text: string;
+}
+
+/** A completed run's persisted log; `truncated` says more lines exist in the file. */
+export interface RunLog {
+  task_id: string;
+  run_id: string;
+  entries: RunLogEntry[];
+  truncated: boolean;
+}
+
+export const getRunLog = (taskId: string, runId: string, tail = 2000) =>
+  apiFetch<RunLog>(
     `/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/log?tail=${tail}`,
   );
+
+/** One invocation record of a task (`GET /api/tasks/{id}/runs`, oldest first). */
+export interface TaskRunInfo {
+  run_id: string;
+  status: string;
+  started_at: string;
+  elapsed_ms: number | null;
+  has_log: boolean;
+}
+
+export const getTaskRuns = (taskId: string) =>
+  apiFetch<TaskRunInfo[]>(`/api/tasks/${encodeURIComponent(taskId)}/runs`);
+
+/** The latest run's persisted summary (`GET /api/tasks/{id}/status`). */
+export interface TaskStatusSummary {
+  task_id: string;
+  run_id: string;
+  status: string;
+  elapsed_ms: number | null;
+  iteration: number;
+  cumulative_usage: Record<string, number>;
+  steps_done: number;
+  steps_total: number;
+  plan_file: string;
+  phase?: { label: string; status: string; text?: string } | null;
+}
+
+export const getTaskStatus = (taskId: string) =>
+  apiFetch<TaskStatusSummary>(`/api/tasks/${encodeURIComponent(taskId)}/status`);
 export const getPlan = (taskId: string) =>
   apiFetch<PlanInfo>(`/api/tasks/${encodeURIComponent(taskId)}/plan`);
 
@@ -248,6 +304,58 @@ export const getHealth = () => apiFetch<HealthInfo>("/api/health");
 export const tailLogs = (lines = 100) =>
   apiFetch<{ path: string; lines: string[] }>(`/api/logs/tail?lines=${lines}`);
 
+/** One probed dependency (`GET /api/dependencies` → `probe.items[]`). */
+export interface DependencyItem {
+  id: string;
+  label: string;
+  category: string;
+  needed_for: string;
+  status: string;
+  detail: string;
+  version: string;
+  path: string;
+  setting: string;
+  actions: string[];
+  install_hint: string;
+}
+
+/** One whitelisted install action; `available` false means `reason` says why. */
+export interface DependencyAction {
+  id: string;
+  label: string;
+  description: string;
+  available: boolean;
+  reason: string;
+}
+
+/** One whitelisted install job; `output` is the bounded tail of its lines. */
+export interface DependencyJob {
+  job_id: string;
+  action_id: string;
+  status: string;
+  exit_code: number | null;
+  started_at: number;
+  finished_at: number | null;
+  output: string[];
+}
+
+export interface DependencyProbe {
+  checked_at: number;
+  summary: { ok: number; attention: number; optional: number; total: number };
+  items: DependencyItem[];
+}
+
+export const getDependencies = () =>
+  apiFetch<{ probe: DependencyProbe; actions: DependencyAction[]; job: DependencyJob | null }>(
+    "/api/dependencies",
+  );
+export const startDependencyInstall = (actionId: string) =>
+  apiFetch<DependencyJob>(`/api/dependencies/actions/${encodeURIComponent(actionId)}`, {
+    method: "POST",
+  });
+export const getDependencyJob = (jobId: string) =>
+  apiFetch<DependencyJob>(`/api/dependencies/actions/${encodeURIComponent(jobId)}`);
+
 /** One live worker for a task, or `null` when nothing is running. */
 export interface LiveRun {
   worker_id: string;
@@ -271,6 +379,21 @@ export const resolveApproval = (workerId: string, nonce: string, decision: strin
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/approvals`, {
     method: "POST",
     body: JSON.stringify({ nonce, decision }),
+  });
+/** One answer to a planner clarifying question. */
+export interface PlanAnswerPayload {
+  question: string;
+  answer: string;
+  source?: string;
+}
+export const resolvePlanAnswers = (
+  workerId: string,
+  nonce: string,
+  answers: PlanAnswerPayload[],
+) =>
+  apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/plan-answers`, {
+    method: "POST",
+    body: JSON.stringify({ nonce, answers }),
   });
 export const injectMessage = (workerId: string, text: string) =>
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/messages`, {

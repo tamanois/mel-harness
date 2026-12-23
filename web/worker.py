@@ -4,7 +4,7 @@ The server (``web/workers.py``) spawns one of these per run so a crash or a hard
 stop can never take the web app down. Wire protocol (JSON lines, one object per line):
 
 - command (server → worker):
-  ``{"jsonrpc": "2.0", "id": 1, "method": "run"|"pause"|"resume"|"stop"|"inject"|"resolve_approval", "params": {...}}``
+  ``{"jsonrpc": "2.0", "id": 1, "method": "run"|"pause"|"resume"|"stop"|"inject"|"resolve_approval"|"resolve_plan_answers", "params": {...}}``
 - reply (worker → server):
   ``{"jsonrpc": "2.0", "id": 1, "result": {...}}`` or ``{"jsonrpc": "2.0", "id": 1, "error": "..."}``
 - event (worker → server):
@@ -207,6 +207,21 @@ def main() -> int:
                 reply = {"error": str(exc)}
             else:
                 reply = {"result": {"ok": landed}} if landed else {"error": "unknown approval nonce"}
+        elif method == "resolve_plan_answers":
+            answers = params.get("answers")
+            try:
+                landed = runner.resolve_plan_answers(
+                    str(params.get("nonce", "")),
+                    answers if isinstance(answers, list) else [],
+                )
+            except ValueError as exc:
+                reply = {"error": str(exc)}
+            else:
+                reply = (
+                    {"result": {"ok": landed}}
+                    if landed
+                    else {"error": "unknown plan questions nonce"}
+                )
         else:
             reply = {"error": f"unknown method {method!r}"}
         if request_id is not None:

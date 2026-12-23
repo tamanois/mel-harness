@@ -282,6 +282,16 @@ class ReplanPromptTests(unittest.TestCase):
         self.assertIn("goal is unchanged", prompt)
         self.assertIn("# plan", prompt)
 
+    def test_includes_the_prior_conversation_as_base(self) -> None:
+        prompt = planner.replan_prompt(
+            "new direction", "# plan", history="[user] we discussed option B"
+        )
+
+        self.assertIn("Prior conversation", prompt)
+        self.assertIn("we discussed option B", prompt)
+        self.assertIn("new direction", prompt)
+        self.assertIn("Use the new goal and prior conversation as base", prompt)
+
 
 class QuestionPromptTests(unittest.TestCase):
     def test_frames_the_goal_as_planning_input(self) -> None:
@@ -843,6 +853,91 @@ class PlannerPromptTests(unittest.TestCase):
     def test_frame_says_the_instructions_are_not_for_the_planner(self) -> None:
         self.assertIn("ONLY make a plan", planner.PLANNER_PROMPT_PREAMBLE)
         self.assertIn("Do not start executing it", planner.PLANNER_PROMPT_PREAMBLE)
+
+    def test_planner_prompt_can_carry_the_prior_conversation(self) -> None:
+        text = planner.planner_prompt("revise it", history="[user] earlier context")
+
+        self.assertTrue(text.startswith(planner.PLANNER_PROMPT_PREAMBLE))
+        self.assertIn("Prior conversation", text)
+        self.assertIn("earlier context", text)
+
+
+class SummaryPromptTests(unittest.TestCase):
+    def test_prompt_provides_the_goal_full_plan_and_relevant_context(self) -> None:
+        text = planner.summary_prompt(
+            "ship the welcome note",
+            "## Goal\n\nShip it.\n\n## Steps\n1. one\n2. two\n",
+            plan_path=".task/plans/plan-x.md",
+            history="[user] earlier discussion",
+            previous_plan="# Old plan\n\n## Steps\n1. old\n",
+            revised=True,
+        )
+
+        self.assertTrue(text.startswith(planner.SUMMARY_PREAMBLE))
+        self.assertIn("ship the welcome note", text)
+        self.assertIn(".task/plans/plan-x.md", text)
+        self.assertIn("## Final plan", text)
+        self.assertIn("1. one", text)
+        self.assertIn("2. two", text)
+        self.assertIn("earlier discussion", text)
+        self.assertIn("## Previous plan (for comparison)", text)
+        self.assertIn("1. old", text)
+        self.assertIn("Revision note", text)
+
+    def test_prompt_requires_all_steps_decisions_limits_and_no_execution(self) -> None:
+        preamble = planner.SUMMARY_PREAMBLE
+
+        self.assertIn("ALL steps", preamble)
+        self.assertIn("decisions", preamble)
+        self.assertIn("constraints/limits", preamble)
+        self.assertIn("not restate", preamble)
+        self.assertIn("Markdown only", preamble)
+        self.assertIn("Do not call tools", preamble)
+
+    def test_prompt_without_context_or_revision_omits_optional_sections(self) -> None:
+        text = planner.summary_prompt("", "## Steps\n1. one\n")
+
+        self.assertIn("(no goal text)", text)
+        self.assertNotIn("Prior conversation", text)
+        self.assertNotIn("Revision note", text)
+        self.assertNotIn("Previous plan", text)
+        self.assertNotIn("## Plan file", text)
+
+
+class ConversationDigestTests(unittest.TestCase):
+    def test_keeps_the_tail_within_the_budget(self) -> None:
+        messages = [
+            {"role": "system", "content": "instructions"},
+            {"role": "user", "content": "early discussion " * 20},
+            {"role": "user", "content": "internal notice", "meta": {"kind": "notice"}},
+            {"role": "assistant", "content": "late decision"},
+        ]
+
+        text = planner.conversation_digest(messages, total_chars=160)
+
+        self.assertIn("late decision", text)
+        self.assertIn("earlier conversation omitted", text)
+        self.assertNotIn("instructions", text)
+        self.assertNotIn("internal notice", text)
+
+    def test_zero_budget_omits_the_history(self) -> None:
+        self.assertEqual(
+            planner.conversation_digest(
+                [{"role": "user", "content": "hello"}], total_chars=0
+            ),
+            "",
+        )
+
+    def test_short_conversation_is_kept_verbatim(self) -> None:
+        text = planner.conversation_digest(
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "tool", "content": "skip me"},
+            ],
+            total_chars=1000,
+        )
+
+        self.assertEqual(text, "[user] hello")
 
 
 if __name__ == "__main__":

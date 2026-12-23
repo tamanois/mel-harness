@@ -14,7 +14,7 @@ against a local `llama.cpp` server here, but any provider litellm supports will 
 
 ## Requirements
 
-Python 3.10+. Any litellm provider. Node 20+ only if you want the browser tools.
+Python 3.10+. Any litellm provider. Node 20+ for the browser tools and the web UI build.
 
 ## Getting started
 
@@ -25,7 +25,10 @@ python -m venv .venv
 cp .env.example .env        # set MODEL_NAME, plus API_BASE / API_KEY for a local server
 ```
 
-`make setup` is the one-command install path for everything above, plus the browser engines and the Cua Driver.
+`make setup` is the one-command install path for everything above: it also copies `.env.example` to
+`.env` when missing, builds the web UI, and installs the browser engines and the Cua Driver. Then
+`make web` starts the web interface (building the SPA first if it is missing). A fresh install shows
+a short "Finish setting up" banner in the UI that links to Settings and the Dependencies page.
 
 The test suite is mocked end to end, so you can check the wiring before trusting an endpoint:
 
@@ -60,7 +63,9 @@ The ones you will actually touch:
 | `LLM_AGENT_ACCESS_MODE` | `full` | `full` reaches the whole filesystem, `limited` sandboxes the file tools |
 | `LLM_AGENT_WORKSPACE` | mode default | `~/mel-workspace`, or `.agent-dir/shared-workspace` in limited mode |
 | `LLM_AGENT_EXEC_MODE` | `review` | `disabled`, `manual`, `review`, `permissive`, `dangerous` |
-| `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto`, `existing` |
+| `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto` (plus `existing` via env/CLI); `only`/`auto` also revise an existing task's plan from the conversation and new goal |
+| `LLM_AGENT_PLAN_INTERACTIVE` | `true` | ask clarifying questions after the planner drafts/revises a plan (web card or TTY prompt) and replan once with the answers |
+| `LLM_AGENT_PLAN_HISTORY_CHARS` | `24000` | prior conversation characters shown to the planner when revising a plan on an existing task |
 | `LLM_AGENT_TOOL_DISABLED` | empty | comma-separated tools disabled on every run (`job`, `browser_explore`, …); not built, not offered, no prompt text |
 | `LLM_AGENT_TOOL_DENY` | empty | comma-separated tools removed for this run only |
 | `LLM_AGENT_TOOL_ONLY` | empty | comma-separated allow-list for this run; can only narrow, never widen |
@@ -290,15 +295,21 @@ commands are collected in [`commands.md`](commands.md).
 
 ## Web interface
 
-A FastAPI + SSE web app (`web/`) and a React SPA (`webui/`) wrap the agent run: start a run,
-watch its live status and transcript, pause / resume / stop it, inject messages mid-run, resume
-past tasks, delete them, and read back any task's full merged conversation across runs with
-markdown rendering and collapsible tool cards (args/results hidden by default, toggles persisted).
-Light and dark themes; a paginated task sidebar; a live log modal; an editable full-page Settings
-backed by a `.web-settings.json` overlay; a health page reporting the resolved server config.
+The web app is called **Mel-harness**. A FastAPI + SSE web app (`web/`) and a React SPA
+(`webui/`) wrap the agent run: start a run, watch its live status and transcript, pause /
+resume / stop it, inject messages mid-run, resume past tasks, delete them, and read back any
+task's full merged conversation across runs with markdown rendering and collapsible tool cards
+(args/results hidden by default, toggles persisted). Light and dark themes; a paginated task
+sidebar; a logs modal that streams the live run and keeps every past run's persisted log behind a
+run picker (`GET /api/tasks/{id}/runs`); an editable full-page Settings (category nav, Essential /
+Advanced toggle, search, deep links, per-field help and option explanations) backed by a
+`.web-settings.json` overlay; a Dependencies page (`GET /api/dependencies`) reporting an offline
+probe of runtimes, packages and endpoints with a few whitelisted one-click installs; and a health
+page reporting the resolved server config.
 
 ```bash
-.venv/bin/python -m web.app          # serves the API + the built SPA at http://127.0.0.1:8300
+make web                             # build the SPA if missing, then run the server
+.venv/bin/python -m web.app          # serves the API + the built SPA on http://0.0.0.0:8300
 npm --prefix webui install           # first time only
 npm --prefix webui run build         # build the SPA into webui/dist
 npm --prefix webui run dev           # Vite dev server with /api proxied to :8300
@@ -306,12 +317,36 @@ npm --prefix webui test              # Vitest unit tests
 npm --prefix webui run test:e2e      # Playwright e2e against a mock server (no live model)
 ```
 
-Each run executes in its own subprocess worker and streams a versioned event schema (v2, parity
+The server binds **all interfaces** by default (`WEB_HOST=0.0.0.0`), so the UI is reachable from
+other machines on the network; set `WEB_AUTH_TOKEN` when doing so (the server logs a warning while
+it is open), or `WEB_HOST=127.0.0.1` for localhost only.
+
+Each run executes in its own subprocess worker and streams a versioned event schema (v3, parity
 enforced by `tests/test_web_events_parity.py`) over SSE; the worker exits when the run finishes,
 so no process outlives its run. Settings are editable in the UI (`GET`/`PATCH /api/settings`) and
 persist in a `.web-settings.json` overlay in the agent dir (gitignored); secrets are never sent
 back to the browser and appear as "(set)". `GET /api/health` reports the resolved server
-configuration. Configure the server with `WEB_HOST`, `WEB_PORT` and `WEB_AUTH_TOKEN`.
+configuration plus whether a model endpoint looks configured. The Dependencies page runs nothing
+you type: `POST /api/dependencies/actions/{id}` starts one of a fixed server-side whitelist (a pip
+install, two browser installs, nothing else), one job at a time with a bounded output tail.
+Configure the server with `WEB_HOST`, `WEB_PORT` and `WEB_AUTH_TOKEN`.
+
+What the UI does with the run:
+
+- **Immediate user messages** — a sent message renders at once as an optimistic bubble; it is
+  replaced when the server transcript carries it.
+- **Status strip** — survives switching tasks: with no live worker it is hydrated from
+  `GET /api/tasks/{id}/status` (latest run status, elapsed, turns, tokens, plan steps).
+- **Plan mode** — the mode chip offers `off | only | auto`; `only`/`auto` also revise an existing
+  task's plan in place from the prior conversation and the new goal. Interactive planning shows a
+  **plan-questions card** in the chat (`plan_questions` events + `POST /api/runs/{worker}/plan-answers`)
+  so the planner can ask clarifying questions before the plan is final.
+- **Planning summary** — once the final plan exists (after any interactive refinement), the planner
+  model is asked in a fresh tool-less call for a concise summary of the planning (all steps, key
+  decisions, limits and risks); the result is journaled and shown as a **planning summary** card in
+  the chat (and printed by the CLI). A failed or empty summary is logged and skipped.
+- **Internal notices** — tool-loop guards and other internal system prompts render as a centered
+  warning card rather than a right-aligned user bubble.
 
 While a run is watched the console also shows:
 
@@ -320,6 +355,12 @@ While a run is watched the console also shows:
 - **Approval card** — when a run pauses for a command approval, the card shows risk, purpose,
   narration and the reviewer's justification; **Approve** / **Deny** post to
   `POST /api/runs/{worker}/approvals` and the card closes on the resolved marker event.
+- **Plan questions card** — the planner's clarifying questions with proposed (recommended)
+  answers and an optional custom answer; submitting refines the plan and closes the card on the
+  resolved marker event. A timeout accepts the recommended answers.
+- **Task reviewer** — with `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` the post-run audit works
+  whether or not the task has a plan: with a plan it verifies the checklist, without one it reviews
+  the work against the goal and the transcript.
 - **Context panel** — the provider-measured context usage bar (tokens / limit, `provider` vs
   `estimate`) and the last compaction's before → after detail.
 - **Workspace panel** — a read-only browser over the shared workspace and `.task/` evidence

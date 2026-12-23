@@ -751,6 +751,45 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(result.text, "Done.")
         self.assertIn("max_seconds=1", str(result.messages))
 
+    def test_guard_notices_are_journaled_as_notices_without_meta_in_the_payload(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _response("Done."),
+        ]
+        journal: list[dict[str, object]] = []
+        calls: list[dict[str, object]] = []
+
+        def fake_completion(**kwargs: object) -> object:
+            calls.append(kwargs)
+            return responses[len(calls) - 1]
+
+        with mock.patch.object(
+            llm_client_module.time, "monotonic", side_effect=[0.0, 0.0, 2.0]
+        ):
+            with mock.patch.object(
+                llm_client_module, "completion", side_effect=fake_completion
+            ):
+                _client(max_stagnant_rounds=10).complete(
+                    [{"role": "user", "content": "loop"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_seconds=1,
+                    journal=journal.append,
+                )
+
+        notices = [
+            entry for entry in journal if "tool-loop guard" in str(entry.get("content"))
+        ]
+        self.assertTrue(notices)
+        self.assertEqual(
+            notices[0]["meta"],
+            {"kind": "notice", "subtype": "guard", "label": "guard"},
+        )
+        # The provider conversation never carries the journal-only metadata.
+        for call in calls:
+            for message in call["messages"]:  # type: ignore[union-attr]
+                self.assertNotIn("meta", message)
+
     def test_stagnation_guard_aborts_repeated_round(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
@@ -1499,7 +1538,12 @@ class LoopHookTests(unittest.TestCase):
             )
 
         self.assertIn(
-            {"role": "user", "content": "Budget spent; answer now."}, journal
+            {
+                "role": "user",
+                "content": "Budget spent; answer now.",
+                "meta": {"kind": "notice", "subtype": "final_turn", "label": "final turn"},
+            },
+            journal,
         )
 
     def test_final_turn_tool_calls_are_not_executed(self) -> None:

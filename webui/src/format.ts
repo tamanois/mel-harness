@@ -14,7 +14,7 @@ export function formatDuration(seconds: number): string {
 }
 
 export function formatElapsed(ms: number | null): string {
-  if (ms === null || ms === undefined || ms <= 0) return "?";
+  if (ms === null || ms === undefined || ms <= 0) return "";
   return formatDuration(ms / 1000);
 }
 

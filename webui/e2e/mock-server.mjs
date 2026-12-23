@@ -1,5 +1,5 @@
 /** Mock API + static server for Playwright e2e: no model, no network.
- *  Speaks the real v2 contract: paged tasks, merged transcript, live-run SSE
+ *  Speaks the real v3 contract: paged tasks, merged transcript, live-run SSE
  *  with server-stamped `id:`/seq, settings overlay, run log, health, delete. */
 
 import { createReadStream, existsSync, readFileSync } from "node:fs";
@@ -54,12 +54,15 @@ const TRANSCRIPT = {
   },
 };
 
-const RUN_LOG_LINES = [
-  "2026-12-22 12:05:01 INFO runner run demo-run-b started",
-  "2026-12-22 12:05:02 INFO tool list_files -> 3 files found",
-  "2026-12-22 12:05:03 WARNING context above 50% budget",
-  "2026-12-22 12:05:04 INFO runner finished status=completed",
+const RUN_LOG_ENTRIES = [
+  { clock: "12:05:01", level: "info", logger: "runner", text: "run demo-run-b started" },
+  { clock: "12:05:02", level: "info", logger: "tool", text: "list_files -> 3 files found" },
+  { clock: "12:05:03", level: "warning", logger: "context", text: "context above 50% budget" },
+  { clock: "12:05:04", level: "info", logger: "runner", text: "finished status=completed" },
 ];
+const RUN_LOG_LINES = RUN_LOG_ENTRIES.map(
+  (entry) => `${entry.clock} ${entry.level.toUpperCase().padEnd(7)} ${entry.logger} ${entry.text}`,
+);
 
 const DEMO_PLAN = {
   task_id: DEMO_TASK,
@@ -105,11 +108,64 @@ const DEMO_FILE_CONTENT = {
 };
 
 const EXEC_MODES = ["disabled", "manual", "review", "permissive", "dangerous"];
-const PLAN_MODES = ["off", "only", "auto", "existing"];
+const PLAN_MODES = ["off", "only", "auto"];
 const REVIEWER_MODES = ["off", "review", "fix"];
 
 /** In-memory settings overlay, mutated by PATCH /api/settings. */
 const settingsOverlay = {};
+
+/** Fixed dependency probe fixtures (mirrors what the real server reports). */
+const DEPENDENCY_ACTIONS = [
+  {
+    id: "install-python-deps",
+    label: "Install Python dependencies",
+    description: "Runs: pip install -r requirements.txt into this server's environment.",
+    available: true,
+    reason: "",
+  },
+  {
+    id: "install-mcp-browser",
+    label: "Install MCP browser",
+    description: "Runs: npx @playwright/mcp install-browser chrome-for-testing.",
+    available: false,
+    reason: "npx is not installed",
+  },
+];
+
+const DEPENDENCY_ITEMS = [
+  {
+    id: "python", label: "Python", category: "Runtime", needed_for: "the whole harness",
+    status: "ok", detail: "3.10.12", version: "3.10", path: ".venv/bin/python",
+    setting: "", actions: [], install_hint: "",
+  },
+  {
+    id: "pip-fastapi", label: "fastapi", category: "Runtime", needed_for: "the whole harness",
+    status: "ok", detail: "version 0.115.0", version: "0.115.0", path: "",
+    setting: "", actions: [], install_hint: "",
+  },
+  {
+    id: "pip-tenacity", label: "tenacity", category: "Runtime", needed_for: "the whole harness",
+    status: "missing", detail: "not installed in this environment", version: "", path: "",
+    setting: "", actions: ["install-python-deps"],
+    install_hint: ".venv/bin/python -m pip install -r requirements.txt",
+  },
+  {
+    id: "browser-mcp", label: "Browser MCP + Chromium", category: "Browsing", needed_for: "browser_explore",
+    status: "missing", detail: "browser_mcp_command is set but npx is not on PATH",
+    version: "", path: "", setting: "browser_mcp_command",
+    actions: ["install-mcp-browser"],
+    install_hint: "npx --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing",
+  },
+  {
+    id: "model-endpoint", label: "Model endpoint", category: "Model", needed_for: "every run",
+    status: "ok", detail: "openai/mock-model via http://mock", version: "", path: "",
+    setting: "model_name", actions: [], install_hint: "",
+  },
+];
+
+/** The single mock install job slot (POST starts it, it "finishes" after 1.2s). */
+let DEPS_JOB = null;
+let DEPS_JOB_SEQ = 0;
 
 const FIELD_VALUES = {
   model_name: "openai/mock-model",
@@ -124,24 +180,31 @@ const FIELD_VALUES = {
 
 function fieldDescriptors() {
   const specs = [
-    { name: "model_name", label: "Model", kind: "text", group: "Model", common: true, restart: false, secret: false },
-    { name: "default_temperature", label: "Temperature", kind: "float", group: "Model", common: false, restart: false, secret: false },
-    { name: "api_key", label: "API key", kind: "secret", group: "Model", common: false, restart: false, secret: true },
-    { name: "max_agent_loop", label: "Max agent turns", kind: "int", group: "Agent loop", common: true, restart: false, secret: false },
-    { name: "llm_agent_exec_mode", label: "Execution mode", kind: "choice", group: "Agent loop", options: EXEC_MODES, common: true, restart: false, secret: false },
-    { name: "llm_agent_plan_mode", label: "Plan mode", kind: "choice", group: "Agent loop", options: PLAN_MODES, common: true, restart: false, secret: false },
-    { name: "llm_agent_task_reviewer_mode", label: "Task reviewer", kind: "choice", group: "Agent loop", options: REVIEWER_MODES, common: true, restart: false, secret: false },
-    { name: "llm_context_tokens", label: "Context window (tokens)", kind: "int", group: "Context", common: true, restart: false, secret: false },
-    { name: "web_port", label: "Port", kind: "int", group: "Server", common: false, restart: true, secret: false },
-    { name: "web_auth_token", label: "Access token", kind: "secret", group: "Server", common: false, restart: true, secret: true },
+    { name: "model_name", label: "Model", kind: "text", group: "Model", section: "Connection", common: true, restart: false, secret: false, help: "Which model to use, with a provider prefix." },
+    { name: "default_temperature", label: "Temperature", kind: "float", group: "Model", section: "Generation", common: false, restart: false, secret: false, help: "Sampling temperature.", min: 0, max: 2, step: 0.1 },
+    { name: "api_key", label: "API key", kind: "secret", group: "Model", section: "Connection", common: false, restart: false, secret: true, help: "Key for the API endpoint." },
+    { name: "max_agent_loop", label: "Max agent turns", kind: "int", group: "Agent", section: "Loop limits", common: true, restart: false, secret: false, help: "How many assistant turns a run may take.", min: 1 },
+    { name: "llm_agent_exec_timeout", label: "Command timeout (s)", kind: "int", group: "Agent", section: "Execution", common: true, restart: false, secret: false, help: "Maximum seconds one shell command may run.", min: 1 },
+    { name: "llm_agent_exec_mode", label: "Execution mode", kind: "choice", group: "Agent", section: "Autonomy", options: EXEC_MODES, common: true, restart: false, secret: false, help: "How shell commands are authorised.", option_help: { disabled: "The agent never gets a command tool.", manual: "Every command asks you first.", review: "A reviewer approves safe ones, asks for medium, rejects risky.", permissive: "Safe and medium run on their own.", dangerous: "Everything runs. Sandbox only." } },
+    { name: "llm_agent_plan_mode", label: "Plan mode", kind: "choice", group: "Agent", section: "Autonomy", options: PLAN_MODES, common: true, restart: false, secret: false, help: "Whether the agent writes a plan first.", option_help: { off: "No plan.", only: "Write or revise a plan, then stop.", auto: "Write a plan, then execute it." } },
+    { name: "llm_agent_task_reviewer_mode", label: "Task reviewer", kind: "choice", group: "Agent", section: "Autonomy", options: REVIEWER_MODES, common: true, restart: false, secret: false, help: "Audit the work against the plan or goal.", option_help: { off: "No audit.", review: "Read-only review.", fix: "Review, then feed back and re-verify." } },
+    { name: "llm_context_tokens", label: "Context window (tokens)", kind: "int", group: "Context", section: "Window & compaction", common: true, restart: false, secret: false, help: "The model's maximum context length.", min: 1 },
+    { name: "browser_mcp_command", label: "Browser MCP command", kind: "text", group: "Tools", section: "Browser", common: true, restart: false, secret: false, help: "Command starting the browser MCP server; empty disables it." },
+    { name: "web_port", label: "Port", kind: "int", group: "Server", section: "Binding", common: false, restart: true, secret: false, help: "TCP port for the web UI.", min: 1, max: 65535 },
+    { name: "web_auth_token", label: "Access token", kind: "secret", group: "Server", section: "Security", common: false, restart: true, secret: true, help: "Bearer token clients must send." },
   ];
   return specs.map((spec) => {
     const entry = {
       options: [],
+      option_help: {},
       help: "",
       common: spec.common,
       restart: spec.restart,
       secret: spec.secret,
+      nullable: false,
+      min: null,
+      max: null,
+      step: null,
       source: spec.name in settingsOverlay ? "overlay" : "default",
       value: spec.name in settingsOverlay ? settingsOverlay[spec.name] : FIELD_VALUES[spec.name] ?? "",
       value_set: false,
@@ -166,25 +229,25 @@ function scriptFor(goal) {
   let seq = 0;
   const at = (delay, event, end = false) =>
     items.push({ delay, seq: ++seq, event, end, sent: false });
-  at(0, { v: 2, type: "run_started", goal });
-  at(100, { v: 2, type: "log", level: "INFO", text: "2026 run started", logger: "agent.runner" });
-  at(200, { v: 2, type: "transcript", role: "user", content: goal });
-  at(400, { v: 2, type: "message", text: "I'll start by inspecting the workspace.", tool_names: ["list_files"] });
-  at(500, { v: 2, type: "transcript", role: "assistant", content: "I'll start by inspecting the workspace.", tool_calls: [{ id: "lc1", function: { name: "list_files", arguments: "{}" } }] });
-  at(700, { v: 2, type: "loop", iteration: 1, limit: 20, cumulative_usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 }, total_elapsed_ms: 700, text: "", tool_names: ["list_files"] });
-  at(800, { v: 2, type: "transcript", role: "tool", tool_call_id: "lc1", content: "3 files found" });
-  at(1000, { v: 2, type: "checklist_tick", steps_total: 3, steps_done: 1, next_text: "inspect the workspace" });
-  at(1200, { v: 2, type: "approval_required", nonce: "demo-nonce", command: "rm -rf /tmp/scratch", purpose: "remove the scratch build directory", cwd: "/tmp", narration: "Cleaning up before the rebuild.", risk: "RISKY", justification: "Deletes a directory tree permanently.", on_timeout: "deny", timeout_seconds: 300 });
-  at(1300, { v: 2, type: "run_paused" });
-  at(2000, { v: 2, type: "approval_required", nonce: "demo-nonce", decision: "approved", resolved: true });
-  at(2100, { v: 2, type: "log", level: "WARNING", text: "2026 retrying after transient error", logger: "litellm" });
-  at(2200, { v: 2, type: "loop", iteration: 2, limit: 20, cumulative_usage: { prompt_tokens: 118000, completion_tokens: 120, total_tokens: 118120 }, total_elapsed_ms: 2200, text: "", tool_names: ["read_file"], context_tokens: 118000, context_limit: 200000, context_source: "provider" });
-  at(2400, { v: 2, type: "checklist_tick", steps_total: 3, steps_done: 2, next_text: "write the summary" });
-  at(2600, { v: 2, type: "compaction_start", before: 118000, source: "provider", limit: 200000, ratio: 0.59 });
-  at(2700, { v: 2, type: "compaction_finish", before: 118000, after: 42000, source: "provider", limit: 200000, ratio: 0.59, elapsed_ms: 12300, checkpoint: "progress: 2 of 3 steps done" });
-  at(2900, { v: 2, type: "loop", iteration: 3, limit: 20, cumulative_usage: { prompt_tokens: 130000, completion_tokens: 190, total_tokens: 130190 }, total_elapsed_ms: 2900, text: "", tool_names: [], context_tokens: 42000, context_limit: 200000, context_source: "provider" });
-  at(3200, { v: 2, type: "transcript", role: "assistant", content: "**Workspace summarized**: 3 documents." });
-  at(3400, { v: 2, type: "run_finished", status: "completed", text: "Workspace summarized: 3 documents.", iterations: 3, tool_calls_made: 2, elapsed_ms: 3400, usage: { prompt_tokens: 130000, completion_tokens: 190, total_tokens: 130190 }, prefill_tokens_per_second: 120.5, decode_tokens_per_second: 30.2 }, true);
+  at(0, { v: 3, type: "run_started", goal });
+  at(100, { v: 3, type: "log", level: "INFO", text: "2026 run started", logger: "agent.runner" });
+  at(200, { v: 3, type: "transcript", role: "user", content: goal });
+  at(400, { v: 3, type: "message", text: "I'll start by inspecting the workspace.", tool_names: ["list_files"] });
+  at(500, { v: 3, type: "transcript", role: "assistant", content: "I'll start by inspecting the workspace.", tool_calls: [{ id: "lc1", function: { name: "list_files", arguments: "{}" } }] });
+  at(700, { v: 3, type: "loop", iteration: 1, limit: 20, cumulative_usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 }, total_elapsed_ms: 700, text: "", tool_names: ["list_files"] });
+  at(800, { v: 3, type: "transcript", role: "tool", tool_call_id: "lc1", content: "3 files found" });
+  at(1000, { v: 3, type: "checklist_tick", steps_total: 3, steps_done: 1, next_text: "inspect the workspace" });
+  at(1200, { v: 3, type: "approval_required", nonce: "demo-nonce", command: "rm -rf /tmp/scratch", purpose: "remove the scratch build directory", cwd: "/tmp", narration: "Cleaning up before the rebuild.", risk: "RISKY", justification: "Deletes a directory tree permanently.", on_timeout: "deny", timeout_seconds: 300 });
+  at(1300, { v: 3, type: "run_paused" });
+  at(2000, { v: 3, type: "approval_required", nonce: "demo-nonce", decision: "approved", resolved: true });
+  at(2100, { v: 3, type: "log", level: "WARNING", text: "2026 retrying after transient error", logger: "litellm" });
+  at(2200, { v: 3, type: "loop", iteration: 2, limit: 20, cumulative_usage: { prompt_tokens: 118000, completion_tokens: 120, total_tokens: 118120 }, total_elapsed_ms: 2200, text: "", tool_names: ["read_file"], context_tokens: 118000, context_limit: 200000, context_source: "provider" });
+  at(2400, { v: 3, type: "checklist_tick", steps_total: 3, steps_done: 2, next_text: "write the summary" });
+  at(2600, { v: 3, type: "compaction_start", before: 118000, source: "provider", limit: 200000, ratio: 0.59 });
+  at(2700, { v: 3, type: "compaction_finish", before: 118000, after: 42000, source: "provider", limit: 200000, ratio: 0.59, elapsed_ms: 12300, checkpoint: "progress: 2 of 3 steps done" });
+  at(2900, { v: 3, type: "loop", iteration: 3, limit: 20, cumulative_usage: { prompt_tokens: 130000, completion_tokens: 190, total_tokens: 130190 }, total_elapsed_ms: 2900, text: "", tool_names: [], context_tokens: 42000, context_limit: 200000, context_source: "provider" });
+  at(3200, { v: 3, type: "transcript", role: "assistant", content: "**Workspace summarized**: 3 documents." });
+  at(3400, { v: 3, type: "run_finished", status: "completed", text: "Workspace summarized: 3 documents.", iterations: 3, tool_calls_made: 2, elapsed_ms: 3400, usage: { prompt_tokens: 130000, completion_tokens: 190, total_tokens: 130190 }, prefill_tokens_per_second: 120.5, decode_tokens_per_second: 30.2 }, true);
   return items;
 }
 
@@ -255,16 +318,19 @@ const server = createServer(async (request, response) => {
   if (path === "/api/health") {
     return json(response, 200, {
       ok: true,
+      name: "Mel-harness",
       model: settingsOverlay.model_name ?? FIELD_VALUES.model_name,
       api_base: "http://mock",
       api_key_set: true,
+      model_configured: true,
+      spa_built: true,
       auth_required: false,
       workspace: ".agent-dir/shared-workspace",
       agent_dir: ".agent-dir",
       tasks_dir: ".agent-dir/tasks",
       log_path: "logs/agent-2026-12-22.log",
       overlay_active: Object.keys(settingsOverlay).length > 0,
-      schema_version: 2,
+      schema_version: 3,
     });
   }
 
@@ -294,10 +360,58 @@ const server = createServer(async (request, response) => {
     }
     return json(response, 200, {
       fields: fieldDescriptors(),
-      groups: ["Model", "Agent loop", "Context", "Tasks", "Tools", "Server"],
+      groups: ["Model", "Agent", "Context", "Tools", "Server"],
       overlay_path: ".web-settings.json",
       overlay_active: Object.keys(settingsOverlay).length > 0,
     });
+  }
+
+  if (path === "/api/dependencies") {
+    return json(response, 200, {
+      probe: {
+        checked_at: Date.now() / 1000,
+        summary: {
+          ok: DEPENDENCY_ITEMS.filter((item) => item.status === "ok").length,
+          attention: DEPENDENCY_ITEMS.filter((item) => ["missing", "misconfigured"].includes(item.status)).length,
+          optional: DEPENDENCY_ITEMS.filter((item) => ["optional", "disabled"].includes(item.status)).length,
+          total: DEPENDENCY_ITEMS.length,
+        },
+        items: DEPENDENCY_ITEMS,
+      },
+      actions: DEPENDENCY_ACTIONS,
+      job: DEPS_JOB,
+    });
+  }
+
+  const depActionMatch = path.match(/^\/api\/dependencies\/actions\/([^/]+)$/);
+  if (depActionMatch) {
+    const id = decodeURIComponent(depActionMatch[1]);
+    if (request.method === "GET") {
+      if (!DEPS_JOB || DEPS_JOB.job_id !== id) return json(response, 404, { detail: "unknown install job" });
+      return json(response, 200, DEPS_JOB);
+    }
+    if (!DEPENDENCY_ACTIONS.some((action) => action.id === id)) {
+      return json(response, 404, { detail: "unknown dependency action" });
+    }
+    if (DEPS_JOB && DEPS_JOB.status === "running") {
+      return json(response, 409, { detail: "an install is already running" });
+    }
+    DEPS_JOB = {
+      job_id: `job-${++DEPS_JOB_SEQ}`,
+      action_id: id,
+      status: "running",
+      exit_code: null,
+      started_at: Date.now() / 1000,
+      finished_at: null,
+      output: ["Collecting requirements…"],
+    };
+    setTimeout(() => {
+      DEPS_JOB.status = "ok";
+      DEPS_JOB.exit_code = 0;
+      DEPS_JOB.finished_at = Date.now() / 1000;
+      DEPS_JOB.output.push("Successfully installed everything");
+    }, 1200);
+    return json(response, 200, DEPS_JOB);
   }
 
   if (path === "/api/tasks") {
@@ -333,6 +447,25 @@ const server = createServer(async (request, response) => {
     return json(response, 200, { ok: true, task_id: taskId, stopped_runs: stopped });
   }
 
+  const statusMatch = path.match(/^\/api\/tasks\/([^/]+)\/status$/);
+  if (statusMatch && request.method === "GET") {
+    const taskId = decodeURIComponent(statusMatch[1]);
+    const base = TRANSCRIPT[taskId];
+    if (!base) return json(response, 404, { detail: `no such task: ${taskId}` });
+    const latest = base.runs[base.runs.length - 1];
+    return json(response, 200, {
+      task_id: taskId,
+      run_id: latest?.run_id ?? "",
+      status: latest?.status ?? "idle",
+      elapsed_ms: 42000,
+      iteration: 2,
+      cumulative_usage: { prompt_tokens: 1200, completion_tokens: 300, total_tokens: 1500 },
+      steps_done: 1,
+      steps_total: 3,
+      plan_file: taskId === DEMO_TASK ? ".task/plans/plan-demo.md" : "",
+    });
+  }
+
   const transcriptMatch = path.match(/^\/api\/tasks\/([^/]+)\/transcript$/);
   if (transcriptMatch && request.method === "GET") {
     const taskId = decodeURIComponent(transcriptMatch[1]);
@@ -341,13 +474,36 @@ const server = createServer(async (request, response) => {
     return json(response, 200, base);
   }
 
+  const taskRunsMatch = path.match(/^\/api\/tasks\/([^/]+)\/runs$/);
+  if (taskRunsMatch && request.method === "GET") {
+    const taskId = decodeURIComponent(taskRunsMatch[1]);
+    const base = TRANSCRIPT[taskId];
+    if (!base) return json(response, 404, { detail: `no such task: ${taskId}` });
+    return json(
+      response,
+      200,
+      base.runs.map((run) => ({
+        run_id: run.run_id,
+        status: run.status,
+        started_at: run.started_at,
+        elapsed_ms: 42000,
+        has_log: run.status !== "stopped" || run.run_id !== "demo-run-a",
+      })),
+    );
+  }
+
   const runLogMatch = path.match(/^\/api\/tasks\/([^/]+)\/runs\/([^/]+)\/log$/);
   if (runLogMatch && request.method === "GET") {
     const tail = Math.max(1, Math.min(Number(url.searchParams.get("tail") || 400), 2000));
+    const lines = RUN_LOG_ENTRIES.slice(-tail);
+    if (decodeURIComponent(runLogMatch[2]) === "ghost-run") {
+      return json(response, 404, { detail: "no log for this run" });
+    }
     return json(response, 200, {
       task_id: decodeURIComponent(runLogMatch[1]),
       run_id: decodeURIComponent(runLogMatch[2]),
-      lines: RUN_LOG_LINES.slice(-tail),
+      entries: lines,
+      truncated: false,
     });
   }
 
@@ -450,6 +606,13 @@ const server = createServer(async (request, response) => {
     return json(response, 200, { ok: true });
   }
 
+  const planAnswersMatch = path.match(/^\/api\/runs\/([^/]+)\/plan-answers$/);
+  if (planAnswersMatch && request.method === "POST") {
+    const body = await readBody(request);
+    if (!body.nonce?.trim()) return json(response, 400, { detail: "nonce must not be empty" });
+    return json(response, 200, { ok: true });
+  }
+
   const commandMatch = path.match(/^\/api\/runs\/([^/]+)\/(messages|pause|resume|stop)$/);
   if (commandMatch && request.method === "POST") {
     const worker = WORKERS.get(decodeURIComponent(commandMatch[1]));
@@ -464,7 +627,7 @@ const server = createServer(async (request, response) => {
         seq: ++worker.seq,
         sent: false,
         end: false,
-        event: { v: 2, type: "transcript", role: "user", content: body.text },
+        event: { v: 3, type: "transcript", role: "user", content: body.text },
       });
     }
     if (commandMatch[2] === "stop") {
@@ -474,7 +637,7 @@ const server = createServer(async (request, response) => {
         seq: ++worker.seq,
         sent: false,
         end: true,
-        event: { v: 2, type: "run_stopped", task_id: worker.taskId },
+        event: { v: 3, type: "run_stopped", task_id: worker.taskId },
       });
     }
     return json(response, 200, { ok: true });

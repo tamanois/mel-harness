@@ -1,6 +1,6 @@
 /** Mirror of `web/events.py` — the versioned SSE schema both sides share. */
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const ALL_KINDS = [
   "run_started",
@@ -12,6 +12,7 @@ export const ALL_KINDS = [
   "compaction_start",
   "compaction_finish",
   "approval_required",
+  "plan_questions",
   "run_paused",
   "run_stopped",
   "run_finished",

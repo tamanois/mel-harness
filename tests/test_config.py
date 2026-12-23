@@ -189,6 +189,13 @@ class DemoFlagTests(unittest.TestCase):
         self.assertEqual(settings.web_fetch_url, "")
         self.assertEqual(settings.web_timeout, 30.0)
 
+    def test_web_interface_binds_all_interfaces_by_default(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.web_host, "0.0.0.0")
+        self.assertEqual(settings.web_port, 8300)
+
     def test_web_settings_parse_from_env_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"
@@ -297,12 +304,13 @@ class PlanningSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_plan_max_loop, 20)
         self.assertEqual(settings.llm_agent_plan_max_calls, 20)
 
-    def test_interactive_plan_defaults_to_off(self) -> None:
+    def test_interactive_plan_defaults_to_on(self) -> None:
         settings = self._settings()
 
-        self.assertFalse(settings.llm_agent_plan_interactive)
+        self.assertTrue(settings.llm_agent_plan_interactive)
         self.assertEqual(settings.llm_agent_plan_max_questions, 5)
         self.assertEqual(settings.llm_agent_plan_answer_timeout, 120)
+        self.assertEqual(settings.llm_agent_plan_history_chars, 24_000)
 
     def test_plan_answer_timeout_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):

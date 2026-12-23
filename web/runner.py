@@ -24,7 +24,7 @@ import logging
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,8 @@ from cli.run_agent import (  # noqa: E402
     CONTINUE_PROMPT,
     _checkpoint_observer,
     _first_turn,
+    _generate_plan_questions,
+    _generate_plan_summary,
     _global_memory,
     _load_existing_plan,
     _plan_phase,
@@ -67,6 +69,7 @@ from tools.files.checklist import checklist_progress  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from web import events  # noqa: E402
 from web.approvals import WebApprover, normalize_decision  # noqa: E402
+from web.plan_questions import PlanQuestioner  # noqa: E402
 
 LOGGER = logging.getLogger("web.runner")
 
@@ -79,6 +82,14 @@ _PLANNING_MODES = ("only", "auto")
 #: Content cap for a single ``transcript`` event's text; the full message stays in
 #: the journal and the merged task transcript serves it.
 TRANSCRIPT_EVENT_MAX_CHARS = 20_000
+
+#: The wire log vocabulary mapped to logging levels for :meth:`Runner._log`.
+_LOG_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
 
 
 class Runner:
@@ -101,6 +112,7 @@ class Runner:
         self._stop = False
         self._resumed = threading.Event()
         self._approvals = WebApprover(emit)
+        self._plan_questions = PlanQuestioner(emit)
         #: The sandbox and state target that read this run's plan checklist.
         self._plan_sandbox: Any = None
         self._plan_state = ""
@@ -112,6 +124,8 @@ class Runner:
         # True when this run's first user turn carries the resume orientation prefix
         # (the legacy fallback), so the journal entry is tagged for the UI to fold.
         self._orientation_tag = False
+        #: The current run record's fields (updated by phase events for hydration).
+        self._record_fields: dict[str, Any] = {}
         self.task_id = ""
         self.run_id = ""
 
@@ -135,6 +149,7 @@ class Runner:
         self._resumed.set()
         # A stop is an explicit no: never leave a card waiting on a stopping run.
         self._approvals.cancel_all()
+        self._plan_questions.cancel_all()
 
     def inject(self, text: str) -> None:
         """Queue user direction; it lands as a user turn at the next boundary.
@@ -153,6 +168,12 @@ class Runner:
     def resolve_approval(self, nonce: str, decision: str) -> bool:
         """Land one approval decision on a waiting card; ``False`` when unknown."""
         return self._approvals.resolve(nonce, normalize_decision(decision))
+
+    def resolve_plan_answers(
+        self, nonce: str, answers: Sequence[Mapping[str, Any]]
+    ) -> bool:
+        """Land the user's answers on a waiting plan-question card."""
+        return self._plan_questions.resolve(nonce, answers)
 
     def _control(self) -> TurnControl | None:
         """One control poll, made at every assistant-turn boundary by the loop."""
@@ -266,6 +287,7 @@ class Runner:
         )
         self.run_id = record.run_id
         self._approvals.run_id = record.run_id
+        self._plan_questions.run_id = record.run_id
         self._emit(
             events.event(
                 events.KIND_RUN_STARTED,
@@ -337,6 +359,7 @@ class Runner:
                 record_fields=record_fields,
                 first_turn=first_turn,
                 notes=notes,
+                prior_messages=prior_messages,
             )
             if status == "failed" and not error and self._run is not None:
                 # The loop reported a failed turn instead of raising: surface its
@@ -405,17 +428,34 @@ class Runner:
         memory_store: MemoryStore | None,
         global_memory: Any,
         skills: Any,
-        compaction: Callable[[str], None],
+        compaction: Callable[[str], None] | None,
         run_checkpoint: Any,
         record_fields: dict[str, Any],
         first_turn: str,
         notes: list[str],
+        prior_messages: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """The CLI's phase sequence, web-shaped; returns the run status."""
+        append_entry = self._journal_sink(journal)
+        self._record_fields = record_fields
+        # The user's goal is journaled before planning so the transcript renders the
+        # request first, then the planner's activity, the summary and the execution.
+        if append_entry is not None and not review_only:
+            entry: dict[str, Any] = {"role": "user", "content": first_turn}
+            if self._orientation_tag:
+                entry["meta"] = {"kind": "orientation"}
+            append_entry(entry)
         mode = str(settings.llm_agent_plan_mode)
         plan: planner.Plan | None = None
+        plan_run: RunResult | None = None
+        plan_history = planner.conversation_digest(
+            prior_messages or [],
+            total_chars=settings.llm_agent_plan_history_chars,
+        )
 
-        # --- plan resolution (resume and review-only reuse the task's plan, never invent one)
+        # --- plan resolution: resume/review-only load the task's plan. A resume picks
+        # only/auto (or --replan): the existing plan is revised in place from the plan,
+        # the prior conversation and the new goal; otherwise the plan is reused as-is.
         if resume or review_only:
             plan = _load_existing_plan(
                 settings,
@@ -424,24 +464,45 @@ class Runner:
             )
             if plan is not None:
                 plan.state = planner.plan_state_path(plan.path)
-                if resume and replan:
+                if resume and (replan or mode in _PLANNING_MODES):
                     base = plan
-                    _, plan = self._run_plan_phase(
+                    plan_run, revised = self._run_plan_phase(
                         settings,
                         goal,
                         task_root=layout.storage,
                         target=base.path,
                         base=base,
+                        history=plan_history,
                         global_memory=global_memory,
                         skills=skills,
+                        append_entry=append_entry,
                     )
-                    if plan is None:
-                        LOGGER.warning("replan failed; continuing with the existing plan")
+                    if self._stop:
+                        return self._stopped(layout, "plan")
+                    if revised is None:
+                        LOGGER.warning("plan revision failed; continuing with the existing plan")
                         plan = base
-                elif resume and mode in _PLANNING_MODES:
-                    LOGGER.warning(
-                        "plan mode %s ignored while resuming: reusing the existing plan", mode
-                    )
+                    else:
+                        plan, _refined = self._interactive_refine(
+                            settings,
+                            goal,
+                            revised,
+                            task_root=layout.storage,
+                            global_memory=global_memory,
+                            skills=skills,
+                            append_entry=append_entry,
+                        )
+                        if self._stop:
+                            return self._stopped(layout, "plan")
+                        self._emit_plan_summary(
+                            settings,
+                            goal,
+                            plan,
+                            append_entry,
+                            revised=True,
+                            history=plan_history,
+                            previous_plan=base.text,
+                        )
             elif mode == "existing" and resume:
                 self._fail("this task has no plan to continue")
                 return "failed"
@@ -454,28 +515,59 @@ class Runner:
             if plan is None:
                 self._fail("no plan file found; start with plan mode auto or only")
                 return "failed"
-        plan_run: RunResult | None = None
-        if plan is None and not (resume or review_only) and mode in _PLANNING_MODES and goal.strip():
+        if plan is None and not review_only and mode in _PLANNING_MODES and goal.strip():
             plan_run, plan = self._run_plan_phase(
                 settings,
                 goal,
                 task_root=layout.storage,
+                history=plan_history,
                 global_memory=global_memory,
                 skills=skills,
+                append_entry=append_entry,
             )
+            if self._stop:
+                return self._stopped(layout, "plan")
             if plan is None and mode == "only":
                 self._fail("the plan phase produced no usable plan")
                 return "failed"
+            if plan is not None:
+                draft_plan = plan
+                plan, refined = self._interactive_refine(
+                    settings,
+                    goal,
+                    plan,
+                    task_root=layout.storage,
+                    global_memory=global_memory,
+                    skills=skills,
+                    append_entry=append_entry,
+                )
+                if self._stop:
+                    return self._stopped(layout, "plan")
+                self._emit_plan_summary(
+                    settings,
+                    goal,
+                    plan,
+                    append_entry,
+                    revised=refined,
+                    history=plan_history,
+                    previous_plan=draft_plan.text if refined else "",
+                )
+
+        # A stop that landed during the summary call must still end the run here,
+        # before the executor (or a plan-only completion) starts more work.
+        if self._stop:
+            return self._stopped(layout, "plan" if plan is None else None)
 
         # --- plan-only run: the plan is the whole job (parity with mode=only)
-        if plan is not None and mode == "only" and not (resume or review_only):
+        if plan is not None and mode == "only" and not review_only:
             # Seed the progress file here too: the manifest binds its path, so the
             # plan panel reads real steps instead of a missing state file.
             self._bind_plan_state(settings, layout, plan)
             bind_plan_to_manifest(layout, plan.path, plan.state)
             record_fields.update(plan_file=plan.path, plan_state=plan.state)
             # The planner's own run is what the finished event reports.
-            self._run = plan_run
+            if plan_run is not None:
+                self._run = plan_run
             return "completed"
 
         if plan is not None:
@@ -486,16 +578,9 @@ class Runner:
         # --- review-only: the audit is the whole job, without a goal turn
         if review_only:
             if plan is None:
-                self._fail("nothing to review: this task has no plan")
-                return "failed"
-            self._emit(
-                events.event(
-                    events.KIND_LOG,
-                    self.run_id,
-                    level="info",
-                    text="review-only run: verifying the plan without a new goal turn",
-                )
-            )
+                self._log("info", "review-only run: no plan found; reviewing against the goal")
+            else:
+                self._log("info", "review-only run: verifying the plan without a new goal turn")
             review_session: ChatSession | None = None
             if str(settings.llm_agent_task_reviewer_mode) == "fix":
                 # Fix mode needs an executor to continue the work: build one without the
@@ -530,7 +615,6 @@ class Runner:
             )
 
         # --- executor session (the pausable, injectable core)
-        append_entry = self._journal_sink(journal)
         session = self._executor_session(
             settings,
             layout,
@@ -547,11 +631,6 @@ class Runner:
         if resume_checkpoint is not None:
             self._restore_context(session, settings, resume_checkpoint, notes=notes)
         run_checkpoint.save(session, "running")
-        if append_entry is not None:
-            entry: dict[str, Any] = {"role": "user", "content": first_turn}
-            if self._orientation_tag:
-                entry["meta"] = {"kind": "orientation"}
-            append_entry(entry)
         self._emit_phase("goal", "started")
         run = session.send(first_turn)
         self._run = run
@@ -590,7 +669,7 @@ class Runner:
                     "meta": {"kind": "run_error"},
                 }
             )
-        if interrupted or run.stop_reason == "cancelled":
+        if interrupted or run.stop_reason == "cancelled" or self._stop:
             self._emit_phase("goal", "stopped")
             status = "stopped"
             self._emit(
@@ -625,8 +704,10 @@ class Runner:
         task_root: Any,
         target: str | None = None,
         base: planner.Plan | None = None,
+        history: str = "",
         global_memory: Any = None,
         skills: Any = None,
+        append_entry: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> tuple[RunResult | None, planner.Plan | None]:
         """One ``phase``-branded planner run, streaming its turns as events."""
         self._emit_phase("plan", "started")
@@ -638,10 +719,12 @@ class Runner:
                 task_root=task_root,
                 target=target,
                 base=base,
+                history=history,
                 global_memory=global_memory,
                 skills=skills,
                 on_loop=self._on_loop,
                 on_message=self._on_message,
+                journal=append_entry,
             )
         except Exception as exc:  # noqa: BLE001 - a broken plan phase degrades, never fails
             LOGGER.exception("plan phase crashed")
@@ -654,6 +737,127 @@ class Runner:
         )
         return result, plan
 
+    def _interactive_refine(
+        self,
+        settings: Settings,
+        goal: str,
+        plan: planner.Plan,
+        *,
+        task_root: Any,
+        global_memory: Any = None,
+        skills: Any = None,
+        append_entry: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> tuple[planner.Plan, bool]:
+        """Ask the planner's clarifying questions through the web card, then revise.
+
+        Returns ``(plan, refined)`` where ``refined`` is true only when the planner
+        actually rewrote the draft. The questionnaire is client-side: the JSON batch
+        and the answers never enter the planner's transcript or the executor's payload.
+        Any failure (no questions, no answers, a stopped run, a failed refinement) keeps
+        the draft, so interactive mode can never fail an otherwise viable plan.
+        """
+        if not settings.llm_agent_plan_interactive:
+            return plan, False
+        try:
+            questions = _generate_plan_questions(settings, goal, plan)
+        except Exception as exc:  # noqa: BLE001 - the questionnaire never fails the plan
+            LOGGER.warning(
+                "interactive plan: no questions generated (%s); keeping the draft", exc
+            )
+            return plan, False
+        if not questions:
+            LOGGER.info("interactive plan: no questions; draft is final")
+            return plan, False
+        LOGGER.info(
+            "interactive plan: asking up to %d questions",
+            settings.llm_agent_plan_max_questions,
+        )
+        self._emit_phase("plan", "started", text="waiting for your answers")
+        answers = self._plan_questions.ask(
+            questions, settings.llm_agent_plan_answer_timeout
+        )
+        if not answers:
+            LOGGER.info("interactive plan: no answers collected; draft is final")
+            if not self._stop:
+                self._emit_phase("plan", "completed", text="keeping the draft plan")
+            return plan, False
+        LOGGER.info(
+            "interactive plan: refining the draft with %d answers (%d non-recommended)",
+            len(answers),
+            sum(1 for answer in answers if answer.changed),
+        )
+        self._emit_phase("plan", "started", text="refining the plan with your answers")
+        try:
+            _run, refined = _plan_phase(
+                settings,
+                goal,
+                report_text=False,
+                task_root=task_root,
+                target=plan.path,
+                base=plan,
+                answers=answers,
+                global_memory=global_memory,
+                skills=skills,
+                on_loop=self._on_loop,
+                on_message=self._on_message,
+                journal=append_entry,
+            )
+        except Exception as exc:  # noqa: BLE001 - refinement never fails the plan
+            LOGGER.warning("interactive plan: plan refinement failed (%s); keeping the draft", exc)
+            refined = None
+        self._emit_phase(
+            "plan",
+            "completed" if refined is not None else "failed",
+            text=(refined.text or "") if refined is not None else "",
+        )
+        if refined is None:
+            LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
+            return plan, False
+        return refined, True
+
+    def _emit_plan_summary(
+        self,
+        settings: Settings,
+        goal: str,
+        plan: planner.Plan,
+        append_entry: Callable[[Mapping[str, Any]], None] | None,
+        *,
+        revised: bool = False,
+        history: str = "",
+        previous_plan: str = "",
+    ) -> None:
+        """Ask the planner model for a summary and journal/stream it as a card entry."""
+        if append_entry is None:
+            return
+        try:
+            text = _generate_plan_summary(
+                settings,
+                goal,
+                plan,
+                revised=revised,
+                history=history,
+                previous_plan=previous_plan,
+            )
+        except Exception as exc:  # noqa: BLE001 - the summary must never fail the run
+            LOGGER.warning("planning summary unavailable: %s", exc)
+            return
+        text = text.strip()
+        if not text:
+            LOGGER.warning("planning summary unavailable: the planner returned no summary")
+            return
+        append_entry(
+            {
+                "role": "assistant",
+                "content": text,
+                "meta": {
+                    "kind": "plan_summary",
+                    "label": "planning summary",
+                    "plan_file": plan.path,
+                    "revised": revised,
+                },
+            }
+        )
+
     def _closing_audit(
         self,
         session: ChatSession | None,
@@ -665,8 +869,8 @@ class Runner:
         memory_store: MemoryStore | None = None,
         global_memory: Any = None,
         skills: Any = None,
-        evidence_messages: list[Mapping[str, Any]] | None = None,
-        journal_append: Callable[[dict[str, Any]], None] | None = None,
+        evidence_messages: Sequence[Mapping[str, Any]] | None = None,
+        journal_append: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> str:
         """Reconcile or task-review a completed plan run; never changes ``completed``.
 
@@ -674,9 +878,11 @@ class Runner:
         reviewer falls back to the deterministic reconciliation exactly like the
         CLI, so the status the goal turn earned is the status the run reports.
         """
-        if plan is None:
-            return "completed"
         reviewer_mode = str(settings.llm_agent_task_reviewer_mode)
+        if plan is None and reviewer_mode == "off":
+            if session is not None:
+                self._log("warning", "closing audit skipped: the task reviewer is off")
+            return "completed"
         fields = {
             "task_id": self.task_id,
             "tools": True,
@@ -685,15 +891,8 @@ class Runner:
         }
         try:
             if reviewer_mode == "off":
-                if session is None:
-                    self._emit(
-                        events.event(
-                            events.KIND_LOG,
-                            self.run_id,
-                            level="warning",
-                            text="closing audit skipped: the task reviewer is off",
-                        )
-                    )
+                if session is None or plan is None:
+                    self._log("warning", "closing audit skipped: the task reviewer is off")
                     return "completed"
                 self._emit_phase("reconcile", "started")
                 reconciled = _reconcile(
@@ -728,7 +927,7 @@ class Runner:
                     on_message=self._on_message,
                 )
                 self._emit_phase("task-review", "completed")
-                for review_label, review in audit_runs:
+                for review_label, review in audit_runs or []:
                     self._journal_audit(
                         journal_append, review, kind="task_review", label=review_label
                     )
@@ -736,15 +935,9 @@ class Runner:
                     # A review-only audit is the whole run: report its own accounting.
                     self._run = audit_runs[-1][1]
         except Exception as exc:  # noqa: BLE001 - the audit reports, never fails the run
-            LOGGER.exception("closing audit failed")
-            self._emit(
-                events.event(
-                    events.KIND_LOG,
-                    self.run_id,
-                    level="warning",
-                    text=f"closing audit failed: {exc}",
-                )
-            )
+            # One recovered-path channel: the record is the live event AND the
+            # tee'd file line, with the exception text on the message itself.
+            LOGGER.warning("closing audit failed: %s", exc, exc_info=True)
         self._emit_checklist_tick(force=True)
         return "completed"
 
@@ -752,7 +945,7 @@ class Runner:
 
     def _journal_sink(
         self, journal: Journal | None
-    ) -> Callable[[dict[str, Any]], None] | None:
+    ) -> Callable[[Mapping[str, Any]], None] | None:
         """The journal's append, plus a live ``transcript`` event per entry.
 
         The journal stays the durable record; the event is what the chat view
@@ -762,7 +955,7 @@ class Runner:
         if journal is None:
             return None
 
-        def append(entry: dict[str, Any]) -> None:
+        def append(entry: Mapping[str, Any]) -> None:
             journal.append(entry)
             content = str(entry.get("content") or "")
             truncated = len(content) > TRANSCRIPT_EVENT_MAX_CHARS
@@ -785,7 +978,7 @@ class Runner:
 
     def _journal_audit(
         self,
-        journal_append: Callable[[dict[str, Any]], None] | None,
+        journal_append: Callable[[Mapping[str, Any]], None] | None,
         run: RunResult | None,
         *,
         kind: str,
@@ -828,28 +1021,16 @@ class Runner:
                 notes=tuple(notes),
             )
         except Exception as exc:  # noqa: BLE001 - a broken snapshot must never fail the run
-            LOGGER.exception("cold resume: checkpoint rebuild failed")
-            self._emit(
-                events.event(
-                    events.KIND_LOG,
-                    self.run_id,
-                    level="warning",
-                    text=f"cold resume failed, starting fresh: {exc}",
-                )
+            LOGGER.warning(
+                "cold resume failed, starting fresh: %s", exc, exc_info=True
             )
             return
         session.replace_history(result.messages, usage=result.prompt_usage)
-        self._emit(
-            events.event(
-                events.KIND_LOG,
-                self.run_id,
-                level="info",
-                text=(
-                    f"restored conversation from checkpoint run={stored.run_id} "
-                    f"({len(result.messages)} messages"
-                    f"{', compacted' if result.compacted else ''})"
-                ),
-            )
+        self._log(
+            "info",
+            f"restored conversation from checkpoint run={stored.run_id} "
+            f"({len(result.messages)} messages"
+            f"{', compacted' if result.compacted else ''})",
         )
 
     def _bind_plan_state(self, settings: Settings, layout: Any, plan: planner.Plan) -> None:
@@ -871,8 +1052,8 @@ class Runner:
         memory_store: MemoryStore | None,
         global_memory: Any,
         skills: Any,
-        journal_append: Callable[[dict[str, Any]], None] | None,
-        compaction: Callable[[str], None],
+        journal_append: Callable[[Mapping[str, Any]], None] | None,
+        compaction: Callable[[str], None] | None,
     ) -> ChatSession:
         """Build the executor's session, with the plan addendum when a plan exists."""
         protected: tuple[str, ...] = ()
@@ -914,17 +1095,28 @@ class Runner:
 
     def _fail(self, message: str) -> None:
         """Report one failure reason; the single run_finished event closes the run."""
-        LOGGER.warning("web run failed: %s", message)
+        self._log("warning", message)
+
+    def _stopped(self, layout: Any, phase: str | None = None) -> str:
+        """Close a run that was stopped between phases (before the goal loop)."""
+        if phase:
+            self._emit_phase(phase, "stopped")
         self._emit(
-            events.event(
-                events.KIND_LOG,
-                self.run_id,
-                level="warning",
-                text=message,
-            )
+            events.event(events.KIND_RUN_STOPPED, self.run_id, task_id=layout.task_id)
         )
+        return "stopped"
 
     # ---------------------------------------------------------------- observers
+
+    def _log(self, level: str, text: str) -> None:
+        """One run-level log line: a logging record, not a direct event.
+
+        The worker's :class:`web.log_stream.RunLogBridge` sits on the root
+        logger, so this single record becomes the live ``log`` event AND tees
+        the identical formatted line into the run's ``runtime/runs/<run_id>.log``
+        — exactly one channel per message (never emitted twice, never event-only).
+        """
+        LOGGER.log(_LOG_LEVELS.get(level, logging.INFO), "%s", text)
 
     def _emit_phase(self, label: str, status: str, **fields: Any) -> None:
         self._emit(
@@ -936,6 +1128,11 @@ class Runner:
                 **fields,
             )
         )
+        if self._record_fields is not None:
+            phase: dict[str, Any] = {"label": label, "status": status}
+            if status == "started" and fields.get("text"):
+                phase["text"] = str(fields["text"])[:200]
+            self._record_fields["phase"] = phase
 
     def _emit_checklist_tick(self, *, force: bool = False) -> bool:
         """Re-read the plan state file and emit one tick event when it changed."""

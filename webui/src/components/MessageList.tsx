@@ -1,6 +1,7 @@
 /** The chat timeline: user and assistant bubbles, tool activity cards paired
- *  by tool_call_id, run dividers, review/orientation blocks, compaction
- *  notices. One source: merged-journal fetch + live transcript events. */
+ *  by tool_call_id, run dividers, review/plan-summary blocks and notices.
+ *  Resume orientation entries stay in the journal/model but are not rendered.
+ *  One source: merged-journal fetch + live transcript events. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Markdown } from "./Markdown";
@@ -18,10 +19,20 @@ export interface ChatMessage {
 
 const TOOL_NAME_KEY = "__tool_name__";
 
+/** Resume orientation is model/journal context, never a visible chat message. */
+function isOrientation(message: Omit<ChatMessage, "key">): boolean {
+  const kind = typeof message.meta?.kind === "string" ? message.meta.kind : "";
+  if (kind === "orientation") return true;
+  return (
+    !kind && message.role === "user" && message.content.startsWith("You are resuming task `")
+  );
+}
+
 /** Flatten messages into bubbles, pairing tool results into their calls. */
 export function buildChatMessages(messages: Array<Omit<ChatMessage, "key">>): ChatMessage[] {
+  const visible = messages.filter((message) => !isOrientation(message));
   const results = new Map<string, string>();
-  for (const message of messages) {
+  for (const message of visible) {
     if (message.role === "tool" && message.tool_call_id) {
       results.set(message.tool_call_id, message.content);
     }
@@ -29,7 +40,7 @@ export function buildChatMessages(messages: Array<Omit<ChatMessage, "key">>): Ch
   const rendered: ChatMessage[] = [];
   const consumed = new Set<string>();
   let lastRun = "";
-  messages.forEach((message, index) => {
+  visible.forEach((message, index) => {
     const runChanged = message.runId && message.runId !== lastRun;
     if (runChanged) {
       // No divider before the very first message — only between runs.
@@ -67,16 +78,16 @@ function resultsFor(
 
 function Bubble({ message, results }: { message: ChatMessage; results: Map<string, string | undefined> }) {
   const kind = typeof message.meta?.kind === "string" ? message.meta.kind : "";
-  // Journals written before the orientation metadata existed carry the same
-  // text without a meta tag: fold them too rather than show the whole blob.
-  const legacyOrientation =
-    !kind && message.role === "user" && message.content.startsWith("You are resuming task `");
-  if (kind === "orientation" || legacyOrientation) {
+  if (kind === "plan_summary") {
     return (
-      <details className="orientation-block" data-testid="orientation-block">
-        <summary>context restored from the previous session</summary>
-        <div className="orientation-text">{message.content}</div>
-      </details>
+      <section
+        className="review-block plan-summary-block"
+        data-testid="plan-summary-block"
+        data-kind="plan_summary"
+      >
+        <header className="review-head">planning summary</header>
+        <Markdown text={message.content} />
+      </section>
     );
   }
   if (kind === "task_review" || kind === "reconcile") {
@@ -93,6 +104,31 @@ function Bubble({ message, results }: { message: ChatMessage; results: Map<strin
         <header className="review-head">run failed</header>
         <div className="run-error-text" data-testid="run-error-text">
           {message.content}
+        </div>
+      </section>
+    );
+  }
+  // Internal system notices (tool-loop guards, forced final turns, legacy
+  // compaction markers) are not the user's words: center them in a warning card.
+  const legacyNotice =
+    !kind &&
+    message.role === "user" &&
+    (message.content.startsWith("[tool-loop guard]") ||
+      message.content.startsWith("[context compacted:"));
+  if (kind === "notice" || legacyNotice) {
+    const subtype = typeof message.meta?.subtype === "string" ? message.meta.subtype : "";
+    return (
+      <section
+        className="notice-block"
+        data-testid="notice-block"
+        data-notice={subtype || (legacyNotice ? "guard" : "")}
+        role="note"
+      >
+        <span className="notice-icon" aria-hidden>
+          ⚠
+        </span>
+        <div className="notice-text">
+          <Markdown text={message.content} />
         </div>
       </section>
     );
@@ -140,7 +176,7 @@ export function MessageList({ messages }: { messages: Omit<ChatMessage, "key">[]
   const chat = buildChatMessages(messages);
   const results = new Map<string, string>();
   for (const message of messages) {
-    if (message.role === "tool" && message.tool_call_id) {
+    if (!isOrientation(message) && message.role === "tool" && message.tool_call_id) {
       results.set(message.tool_call_id, message.content);
     }
   }

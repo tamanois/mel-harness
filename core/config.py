@@ -259,8 +259,9 @@ class Settings(BaseSettings):
 
     # --- Web interface (web/) ---------------------------------------------
     web_host: str = Field(
-        default="127.0.0.1",
-        description="Host the web interface binds to (web/app.py).",
+        default="0.0.0.0",
+        description="Host the web interface binds to (web/app.py); 0.0.0.0 accepts "
+        "connections on every interface. Set web_auth_token when exposed beyond localhost.",
     )
     web_port: int = Field(
         default=8300,
@@ -392,11 +393,11 @@ class Settings(BaseSettings):
         "review-only mode.",
     )
     llm_agent_plan_interactive: bool = Field(
-        default=False,
+        default=True,
         description="After the planner drafts or revises a plan, ask the user up to "
         "llm_agent_plan_max_questions clarifying questions and replan once with the answers. "
-        "Only applies when a planning phase runs (plan mode only/auto or --replan); skipped "
-        "when stdin is not a TTY.",
+        "In the web UI the questions are a card in the chat; on the CLI stdin prompts are "
+        "used and a non-TTY stdin skips the questionnaire.",
     )
     llm_agent_plan_max_questions: int = Field(
         default=5,
@@ -409,6 +410,12 @@ class Settings(BaseSettings):
         ge=0,
         description="Seconds to wait for one answer to an interactive plan question before "
         "accepting the recommended option; 0 waits indefinitely.",
+    )
+    llm_agent_plan_history_chars: int = Field(
+        default=24_000,
+        ge=0,
+        description="How many characters of prior conversation (most recent kept, oldest "
+        "dropped) the planner sees when revising a plan on an existing task; 0 omits it.",
     )
     llm_agent_plan_dir: str = Field(
         default="plans",

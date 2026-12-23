@@ -37,14 +37,14 @@ test("the sidebar pages tasks with See more", async ({ page }) => {
   await expect(page.getByTestId("see-more")).toBeHidden();
 });
 
-test("opens a task's merged transcript with divider and folded orientation", async ({ page }) => {
+test("opens a task's merged transcript with divider and hides orientation", async ({ page }) => {
   await page.goto("/");
   await openTask(page, DEMO);
   await expect(page.getByTestId("chat-title")).toHaveText("summarize the workspace");
   await expect(page.getByTestId("run-divider")).toHaveCount(1);
-  const orientation = page.getByTestId("orientation-block");
-  await expect(orientation).toBeVisible();
-  await expect(orientation).not.toHaveAttribute("open");
+  await expect(page.getByTestId("orientation-block")).toHaveCount(0);
+  await expect(page.getByText("context restored from the previous session")).toHaveCount(0);
+  await expect(page.getByText(/you were working on/)).toHaveCount(0);
   await expect(page.getByTestId("tool-card-name").first()).toHaveText("list_files");
   // Tool args stay hidden until the user expands them.
   await expect(page.getByTestId("tool-card-args")).toHaveCount(0);
@@ -73,7 +73,7 @@ test("runs a live run end to end: approval, completion, speed", async ({ page, r
   await expect(page.getByTestId("status-chip")).toBeVisible();
 });
 
-test("injects into a running run and shows the queued chip", async ({ page }) => {
+test("injects into a running run and shows the message immediately", async ({ page }) => {
   await page.goto("/");
   await openTask(page, OLD);
   await startRun(page, "continue please");
@@ -82,8 +82,9 @@ test("injects into a running run and shows the queued chip", async ({ page }) =>
   );
   await page.getByLabel("Message").fill("extra context");
   await page.getByTestId("composer-submit").click();
+  // The optimistic user bubble renders before the injected transcript event.
+  await expect(page.getByTestId("message-list")).toContainText("extra context");
   expect((await injected).status()).toBe(200);
-  await expect(page.getByTestId("queued-chip")).toContainText("extra context");
   // Let the run reach its terminal state so the next test finds the task idle.
   await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
 });
@@ -152,6 +153,13 @@ test("edits settings through the overlay page", async ({ page }) => {
   expect((await saved).status()).toBe(200);
   await expect(page.getByTestId("settings-saved")).toBeVisible();
 
+  // Category nav switches groups; the help tip expands, option help follows.
+  await page.getByTestId("settings-nav-Agent").click();
+  await expect(page.getByTestId("settings-input-llm_agent_exec_mode")).toBeVisible();
+  await page.getByTestId("settings-help-llm_agent_exec_mode").click();
+  await expect(page.getByTestId("settings-help-body-llm_agent_exec_mode")).toBeVisible();
+  await expect(page.getByTestId("settings-option-help-llm_agent_exec_mode")).toContainText("reviewer");
+
   // A rejected value surfaces the server's message inline.
   const rejected = page.waitForResponse(
     (response) => response.url().endsWith("/api/settings") && response.request().method() === "PATCH",
@@ -162,6 +170,17 @@ test("edits settings through the overlay page", async ({ page }) => {
   await expect(page.getByTestId("settings-error")).toContainText("max_agent_loop");
 });
 
+test("a settings deep link focuses the field and enables advanced", async ({ page }) => {
+  await page.goto("/#/settings?field=web_port");
+  await expect(page.getByTestId("settings-page")).toBeVisible();
+  // Advanced off by default; the deep link turns it on for a non-common field.
+  await expect(page.getByTestId("settings-input-web_port")).toBeFocused();
+  await expect(page.getByTestId("settings-input-web_port")).toHaveAttribute("min", "1");
+  await expect(page.getByTestId("settings-input-web_port")).toHaveAttribute("max", "65535");
+  // The one-shot query is dropped, so reloading does not re-steal focus.
+  await expect.poll(() => page.url()).toContain("#/settings");
+});
+
 test("shows the health page with its facts and log tail", async ({ page }) => {
   await page.goto("/");
   await page.getByTestId("side-menu-trigger").click();
@@ -169,8 +188,37 @@ test("shows the health page with its facts and log tail", async ({ page }) => {
   await expect(page.getByTestId("health-page")).toBeVisible();
   await expect(page.getByTestId("health-badge")).toBeVisible();
   await expect(page.getByTestId("health-facts")).toContainText(".agent-dir");
+  await expect(page.getByTestId("health-facts")).toContainText("Mel-harness");
+  await expect(page).toHaveTitle("Mel-harness");
   await page.getByTestId("health-log-refresh").click();
   await expect(page.getByTestId("health-log-body")).toContainText("context above 50%");
+});
+
+test("the dependencies page probes and runs a whitelisted install", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTestId("side-menu-trigger").click();
+  await page.getByTestId("menu-item-Dependencies").click();
+  await expect(page.getByTestId("deps-page")).toBeVisible();
+  await expect(page.getByTestId("deps-summary")).toContainText("ready");
+  await expect(page.getByTestId("deps-item-python")).toContainText("the whole harness");
+  await expect(page.getByTestId("deps-item-pip-tenacity")).toContainText("missing");
+  // Unavailable actions render disabled with their reason as the title.
+  const unavailable = page.getByTestId("deps-install-install-mcp-browser");
+  await expect(unavailable).toBeDisabled();
+  await expect(unavailable).toHaveAttribute("title", "npx is not installed");
+  // The whitelisted install runs against the mock and settles.
+  await page.getByTestId("deps-install-install-python-deps").click();
+  await expect(page.getByTestId("deps-job")).toBeVisible();
+  await expect(page.getByTestId("deps-job-status")).toContainText("finished", { timeout: 8000 });
+  await expect(page.getByTestId("deps-job-output")).toContainText("Successfully installed everything");
+  expect(page.url()).toContain("#/dependencies");
+});
+
+test("the server enforces the dependency contract", async ({ request }) => {
+  const unknown = await request.post("/api/dependencies/actions/nope");
+  expect(unknown.status()).toBe(404);
+  const unknownJob = await request.get("/api/dependencies/actions/nope");
+  expect(unknownJob.status()).toBe(404);
 });
 
 test("sends the per-send mode chip overrides with the run request", async ({ page }) => {

@@ -15,10 +15,10 @@ describe("formatDuration", () => {
 });
 
 describe("formatElapsed", () => {
-  it("maps ms to a duration and ? for nothing", () => {
+  it("maps ms to a duration and an empty string for nothing", () => {
     expect(formatElapsed(4700)).toBe("4.7s");
-    expect(formatElapsed(null)).toBe("?");
-    expect(formatElapsed(0)).toBe("?");
+    expect(formatElapsed(null)).toBe("");
+    expect(formatElapsed(0)).toBe("");
   });
 });
 

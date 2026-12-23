@@ -51,13 +51,15 @@ from core import run_log
 from core.config import Settings
 from tools.files.checklist import checklist_progress
 from tools.files.service import FileTools
-from web import events, settings_store
+from web import dependencies, events, log_stream, settings_store
 from web.workers import AgentWorker, WorkerError, build_worker_env
 
 LOGGER = logging.getLogger("web.app")
 
-#: How long a graceful stop may take before SIGTERM escalates.
-STOP_GRACE_SECONDS = 10.0
+#: How long a graceful stop may take before SIGTERM escalates. A stop is honored
+#: at the next turn boundary, so it must outlast a synchronous model call
+#: (``llm_timeout`` defaults to 90 s).
+STOP_GRACE_SECONDS = 120.0
 #: Events one run keeps buffered for late or reconnecting subscribers.
 EVENT_BUFFER = 1000
 #: Seconds a quiet SSE stream waits before a keep-alive comment.
@@ -87,6 +89,11 @@ class MessageRequest(BaseModel):
 class ApprovalRequest(BaseModel):
     nonce: str = ""
     decision: str = ""
+
+
+class PlanAnswersRequest(BaseModel):
+    nonce: str = ""
+    answers: list[dict[str, Any]] = []
 
 
 class SettingsRequest(BaseModel):
@@ -250,10 +257,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # The UI's overlay wins over ``.env``/shell defaults when settings is not supplied.
     if settings is None:
         settings = settings_store.apply_overlay(Settings())
-    app = FastAPI(title="litellm agent web", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Mel-harness", docs_url=None, redoc_url=None)
     app.state.settings = settings
     app.state.workers = {}
     app.state.lock = threading.Lock()
+    app.state.deps = dependencies.build_manager(cwd=Path(__file__).resolve().parent.parent)
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next: Any) -> Any:  # type: ignore[no-untyped-def]
@@ -282,11 +290,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, Any]:
         """What the app believes it is: the page that answers 'is it configured right?'."""
         current = app.state.settings
+        key = current.api_key.get_secret_value()
+        api_key_set = bool(key) and key != "none"
+        model_configured = bool(
+            str(current.api_base or "").strip()
+            or api_key_set
+            or (
+                current.model_name.strip()
+                and current.model_name.strip() != "gpt-4"
+            )
+        )
         return {
             "ok": True,
+            "name": "Mel-harness",
             "model": current.model_name,
             "api_base": str(current.api_base or current.llm_host or ""),
-            "api_key_set": bool(current.api_key.get_secret_value()),
+            "api_key_set": api_key_set,
+            "model_configured": model_configured,
+            "spa_built": SPA_DIST.is_dir(),
             "auth_required": bool(current.web_auth_token),
             "workspace": str(current.llm_agent_workspace or ""),
             "agent_dir": str(current.llm_agent_dir),
@@ -329,6 +350,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "web settings updated: %s", ", ".join(sorted(updates)) or "(no changes)"
         )
         return {"ok": True, "fields": settings_store.field_descriptors(settings)}
+
+    @app.get("/api/dependencies")
+    async def dependency_view() -> dict[str, Any]:
+        """The offline probe plus the actions this server is willing to run."""
+        current = app.state.settings
+        return {
+            "probe": dependencies.probe(current),
+            "actions": app.state.deps.actions(current),
+            "job": app.state.deps.job(),
+        }
+
+    @app.post("/api/dependencies/actions/{action_id}")
+    async def dependency_install(action_id: str) -> dict[str, Any]:
+        job, error = app.state.deps.start(app.state.settings, action_id)
+        if job is None:
+            if error == "unknown action":
+                raise HTTPException(status_code=404, detail="unknown dependency action")
+            if error == "already-running":
+                raise HTTPException(status_code=409, detail="an install is already running")
+            raise HTTPException(status_code=409, detail=error or "install unavailable")
+        LOGGER.info("dependency install started: %s (job %s)", action_id, job.id)
+        return job.snapshot()
+
+    @app.get("/api/dependencies/actions/{job_id}")
+    async def dependency_job(job_id: str) -> dict[str, Any]:
+        job = app.state.deps.job()
+        if job is None or job["job_id"] != job_id:
+            raise HTTPException(status_code=404, detail="unknown install job")
+        return job
 
     @app.get("/api/tasks")
     async def list_tasks(limit: int = 8, offset: int = 0) -> dict[str, Any]:
@@ -428,14 +478,130 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return sessions
 
     @app.get("/api/tasks/{task_id}/runs/{run_id}/log")
-    async def run_log_tail(task_id: str, run_id: str, tail: int = 400) -> dict[str, Any]:
-        """A finished run's tee'd log file (the same lines the live modal showed)."""
+    async def run_log_tail(task_id: str, run_id: str, tail: int = LOG_TAIL_MAX_LINES) -> dict[str, Any]:
+        """A finished run's tee'd log file as structured entries.
+
+        Each tee line is parsed back into ``{clock, level, logger, text}`` so the
+        modal renders the same columns live and persisted; ``truncated`` says the
+        file holds more lines than ``tail``.
+        """
         runtime = _task_runtime(app.state.settings, task_id)
         guarded = (runtime / RUNS_DIR / f"{run_id}.log").resolve()
         if not str(guarded).startswith(str(runtime)) or not guarded.is_file():
             raise HTTPException(status_code=404, detail="no log for this run")
         count = max(1, min(int(tail), LOG_TAIL_MAX_LINES))
-        return {"task_id": task_id, "run_id": run_id, "lines": _tail_lines(guarded, count)}
+        # Read one extra line to detect truncation without counting the whole file.
+        raw = _tail_lines(guarded, count + 1)
+        truncated = len(raw) > count
+        lines = raw[-count:] if truncated else raw
+        return {
+            "task_id": task_id,
+            "run_id": run_id,
+            "entries": [log_stream.parse_record_line(line) for line in lines],
+            "truncated": truncated,
+        }
+
+    @app.get("/api/tasks/{task_id}/runs")
+    async def task_runs(task_id: str) -> list[dict[str, Any]]:
+        """Every invocation record of one task, oldest first, tagged with its log.
+
+        ``has_log`` says whether a ``<run_id>.log`` file exists, so the UI can
+        show the run picker without probing each run's log. A record left
+        ``running`` is reported as ``aborted`` (the two-tier stop killed the
+        worker before it closed its record).
+        """
+        runtime = _task_runtime(app.state.settings, task_id)
+        runs_root = runtime / RUNS_DIR
+        runs: list[dict[str, Any]] = []
+        if runs_root.is_dir():
+            for record_path in sorted(runs_root.glob("*.json")):
+                data = run_log.read_record(record_path)
+                if not data:
+                    continue
+                run_id = str(data.get("run_id", record_path.stem))
+                status = str(data.get("status", "unknown"))
+                if status == "running":
+                    status = "aborted"
+                guarded = (runs_root / f"{run_id}.log").resolve()
+                runs.append(
+                    {
+                        "run_id": run_id,
+                        "status": status,
+                        "started_at": str(data.get("started_at", "")),
+                        "elapsed_ms": data.get("elapsed_ms"),
+                        "has_log": guarded.is_file()
+                        and str(guarded).startswith(str(runs_root)),
+                    }
+                )
+        runs.sort(key=lambda run: str(run["started_at"]))
+        return runs
+
+    @app.get("/api/tasks/{task_id}/status")
+    async def task_status(task_id: str) -> dict[str, Any]:
+        """The latest run's persisted summary for the status strip after a task switch.
+
+        Composes existing on-disk records only — the run record (status, elapsed),
+        the task-context checkpoint (iterations, token totals) and the bound plan
+        state (step progress) — so no live worker is needed.
+        """
+        current = app.state.settings
+        _, task_dir, manifest = _task_dir(current, task_id)
+        runtime = _task_runtime(current, task_id)
+        latest = run_log.latest_record(runtime / RUNS_DIR) or {}
+        pointer = checkpoint.read_task_context(runtime) or {}
+        run_id = str(latest.get("run_id") or pointer.get("run_id") or "")
+        loaded = None
+        for candidate in (run_id, str(pointer.get("run_id") or "")):
+            if candidate:
+                loaded = checkpoint.load_checkpoint(runtime, candidate)
+                if loaded is not None:
+                    break
+        status = str(
+            latest.get("status")
+            or (loaded.status if loaded is not None else "")
+            or pointer.get("status")
+            or ""
+        )
+        fields = latest.get("fields") if isinstance(latest.get("fields"), dict) else {}
+        phase = fields.get("phase") if isinstance(fields.get("phase"), dict) else None
+        if phase is None:
+            phases = latest.get("phases")
+            if isinstance(phases, list) and phases and isinstance(phases[-1], dict):
+                phase = {
+                    "label": phases[-1].get("name", ""),
+                    "status": phases[-1].get("status", ""),
+                }
+        if isinstance(phase, dict) and phase.get("label"):
+            phase = {
+                key: str(phase[key])
+                for key in ("label", "status", "text")
+                if phase.get(key)
+            }
+        else:
+            phase = None
+        steps_done = 0
+        steps_total = 0
+        plan_state = str(manifest.get("plan_state") or "")
+        if plan_state:
+            try:
+                tools = _task_file_tools(current, task_dir, manifest)
+                progress = checklist_progress(tools.sandbox, plan_state)
+                steps_done = int(progress["checked"])
+                steps_total = int(progress["items"])
+            except (ValueError, OSError):
+                pass
+        return {
+            "task_id": task_id,
+            "run_id": run_id,
+            "status": status or "idle",
+            "elapsed_ms": latest.get("elapsed_ms"),
+            "iteration": int(loaded.iterations) if loaded is not None else 0,
+            "cumulative_usage": dict(loaded.cumulative_usage) if loaded is not None else {},
+            "steps_done": steps_done,
+            "steps_total": steps_total,
+            "plan_file": str(manifest.get("plan_file") or ""),
+            "phase": phase,
+        }
 
     @app.get("/api/tasks/{task_id}/plan")
     async def task_plan(task_id: str) -> dict[str, Any]:
@@ -734,6 +900,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {"ok": True}
 
+    @app.post("/api/runs/{worker_id}/plan-answers")
+    async def resolve_plan_answers(worker_id: str, body: PlanAnswersRequest) -> dict[str, Any]:
+        record = record_for(worker_id)
+        if not body.nonce.strip():
+            raise HTTPException(status_code=400, detail="nonce must not be empty")
+        if not record.worker.alive:
+            raise HTTPException(status_code=409, detail="this run has already ended")
+        try:
+            response = record.worker.request(
+                "resolve_plan_answers",
+                {"nonce": body.nonce, "answers": body.answers},
+                timeout=10.0,
+            )
+        except WorkerError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        error = str(response.get("error", ""))
+        if error:
+            raise HTTPException(
+                status_code=404 if "nonce" in error else 400, detail=error
+            )
+        return {"ok": True}
+
     @app.post("/api/runs/{worker_id}/pause")
     async def pause_run(worker_id: str) -> dict[str, Any]:
         return await _command(worker_id, "pause")
@@ -803,11 +991,21 @@ def serve(host: str = "", port: int = 0) -> None:
     import uvicorn
 
     settings = settings_store.apply_overlay(Settings())
-    uvicorn.run(
-        create_app(settings),
-        host=host or settings.web_host,
-        port=port or settings.web_port,
-    )
+    bind_host = host or settings.web_host
+    bind_port = port or settings.web_port
+    if not SPA_DIST.is_dir():
+        LOGGER.warning(
+            "the web UI is not built (%s is missing): the API runs alone until you run "
+            "`make webui` (or `npm --prefix webui install && npm --prefix webui run build`)",
+            SPA_DIST,
+        )
+    if bind_host not in {"127.0.0.1", "localhost", "::1"} and not settings.web_auth_token:
+        LOGGER.warning(
+            "web host %s accepts connections from other machines while WEB_AUTH_TOKEN is empty; "
+            "set WEB_AUTH_TOKEN (or bind WEB_HOST=127.0.0.1) to restrict access",
+            bind_host,
+        )
+    uvicorn.run(create_app(settings), host=bind_host, port=bind_port)
 
 
 if __name__ == "__main__":

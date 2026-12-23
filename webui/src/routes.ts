@@ -1,20 +1,28 @@
-/** Hash routes: `#/tasks/<id>`, `#/settings`, `#/health`; a bare `#/` is the
- *  new-task draft. Routes live in the hash so a reload (or a shared deep link)
- *  restores the view without any server-side routing. */
+/** Hash routes: `#/tasks/<id>`, `#/settings`, `#/settings?field=<name>`,
+ *  `#/health`, `#/dependencies`; a bare `#/` is the new-task draft. Routes live in
+ *  the hash so a reload (or a shared deep link) restores the view without any
+ *  server-side routing. */
 
 import { useEffect, useState } from "react";
 
 export type Route =
   | { name: "task"; taskId: string }
   | { name: "new" }
-  | { name: "settings" }
-  | { name: "health" };
+  | { name: "settings"; field: string }
+  | { name: "health" }
+  | { name: "dependencies" };
 
 export function parseHash(hash: string): Route {
   const clean = hash.replace(/^#\/?/, "");
-  const [head, ...rest] = clean.split("/");
-  if (head === "settings") return { name: "settings" };
+  const [headAndQuery] = clean.split("/");
+  const [head, query] = headAndQuery.split("?");
+  const params = new URLSearchParams(query ?? "");
+  const rest = clean.slice(headAndQuery.length).split("/").filter(Boolean);
+  if (head === "settings") {
+    return { name: "settings", field: params.get("field") ?? "" };
+  }
   if (head === "health") return { name: "health" };
+  if (head === "dependencies") return { name: "dependencies" };
   if (head === "tasks" && rest.length > 0 && rest[0]) {
     return { name: "task", taskId: decodeURIComponent(rest[0]) };
   }
@@ -29,6 +37,8 @@ export function routeToHash(route: Route): string {
       return "#/settings";
     case "health":
       return "#/health";
+    case "dependencies":
+      return "#/dependencies";
     case "new":
       return "#/";
   }

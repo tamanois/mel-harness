@@ -112,15 +112,17 @@ run/resume/review commands lives in `commands.md`.
 | `scripts/memory_cli.py` | Manual global-memory browser CLI (`list` / `get` / `recall` / `add` / `update` / `delete`); reads the same settings as the agent |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
-| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list + `DELETE /api/tasks/{id}`, merged transcript, plan/files, context snapshot (`GET /api/tasks/{id}/context`), approvals, settings GET/PATCH, logs tail, health), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples |
+| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list + `DELETE /api/tasks/{id}`, merged transcript, plan/files, context snapshot (`GET /api/tasks/{id}/context`), latest-run status summary (`GET /api/tasks/{id}/status`), run list + per-run log tail (`GET /api/tasks/{id}/runs`, `…/runs/<run>/log`), approvals + plan answers, settings GET/PATCH, dependencies probe + whitelisted install actions (`/api/dependencies…`), logs tail, health incl. `name`/`model_configured`/`spa_built`), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples; binds `0.0.0.0` by default (warns when open without a token) |
 | `web/worker.py` | One run per subprocess: JSON-RPC on stdin, versioned events on stdout (real stdout is redirected to the logger); `_apply_overrides` re-copies `Settings` for the run's exec/plan/reviewer modes |
 | `web/workers.py` | Server-side spawner: one worker per run, `build_worker_env(settings)` re-materializes every Settings field as an uppercase env var (None pops a stale var, `SecretStr` unwrapped, containers JSON-dumped) so the subprocess reads the server's live config |
-| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer, and review-only runs journal the reviewer's assessment |
+| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer, and review-only runs journal the reviewer's assessment |
 | `web/approvals.py` | `WebApprover`: nonce cards with risk/purpose/narration, blocking `resolve`, `cancel_all` on stop; `normalize_decision` maps the wire vocabulary |
-| `web/events.py` | The versioned event schema (`SCHEMA_VERSION=2`) incl. the `log` kind; kind-for-kind parity with `webui/src/events.ts` is enforced by `tests/test_web_events_parity.py` |
-| `web/settings_store.py` | Editable settings overlay: `FieldSpec` descriptors (label/group/kind/options/restart/secret), `.web-settings.json` overlay in the agent dir, `overlay_active` detection; secrets never leave the server as values |
-| `web/log_stream.py` | `format_record` (`clock LEVEL logger text`, 4000-char cap) + `RunLogBridge` logging.Handler: emits `log` events for the run's worker and tees the same lines to `runtime/runs/<run>.log`; `install()` attaches it to the root logger |
-| `webui/` | React SPA: `src/api.ts` (REST + SSE client), `src/state.ts` (pure event reducer), `src/routes.ts` / `src/theme.ts` / `src/toolVisibility.ts` (routing, persisted light/dark theme, persisted tool args/results toggles), `src/components/`, Vitest unit tests, Playwright e2e (11 specs) against `e2e/mock-server.mjs`, which speaks the v2 contract end to end |
+| `web/plan_questions.py` | `PlanQuestioner`: the interactive-plan card channel — emits `plan_questions`, blocks on `resolve`, accepts the recommended answers on timeout, `cancel_all` on stop |
+| `web/events.py` | The versioned event schema (`SCHEMA_VERSION=3`) incl. the `log` and `plan_questions` kinds; kind-for-kind parity with `webui/src/events.ts` is enforced by `tests/test_web_events_parity.py` |
+| `web/settings_store.py` | Editable settings overlay: `FieldSpec` descriptors (label/group/section/kind/options/option_help/help/common/nullable/min/max/step/restart/secret), `SETTINGS_SECTIONS` sub-headings per group, curated ~141-field `EDITABLE_FIELDS` (parity with `Settings` is enforced by `tests/test_web_app.py`), `.web-settings.json` overlay (mode 0600) in the agent dir, `overlay_active` detection; secrets never leave the server as values |
+| `web/dependencies.py` | The read-only offline dependency probe (`probe`) and the whitelisted install actions: fixed server-side argv only, one `InstallJob` at a time with a bounded output tail, timeout kills the process group, secret env vars stripped; `command_binary` reads the real launcher past `env K=V` prefixes |
+| `web/log_stream.py` | `format_record` (`clock LEVEL logger text`, 4000-char cap), `parse_record_line` (the inverse, for the run-picker log view) + `RunLogBridge` logging.Handler: emits `log` events for the run's worker and tees the same lines to `runtime/runs/<run>.log`; `install()` attaches it to the root logger |
+| `webui/` | React SPA (the UI brand lives in `src/brand.ts`, `APP_NAME`): `src/api.ts` (REST + SSE client), `src/state.ts` (pure event reducer), `src/routes.ts` / `src/theme.ts` / `src/toolVisibility.ts` (routing, persisted light/dark theme, persisted tool args/results toggles), `src/components/` (incl. the settings page with section headings, the logs modal with its run picker, the dependencies page, the health page, the plan-questions card), Vitest unit tests, Playwright e2e against `e2e/mock-server.mjs`, which speaks the v3 contract end to end |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
 | `main.py` | Launcher only: delegates to `cli.demo.main()` |
 | `tests/` | `unittest`, fully mocked, no network |
@@ -392,7 +394,10 @@ sub-agents never get it (they build with `with_exec=False`).
   there is deliberately **no cap on the total for the run** (`max_agent_loop` bounds that).
   `max_consecutive_tool_errors`, `max_identical_tool_calls` and `max_seconds` are
   soft. They append a `[tool-loop guard]` user message and continue; blocked calls get tool error
-  messages. `tool_calls_made` counts executed calls across the whole run.
+  messages. The journal copy of a guard notice (and the forced final-turn prompt) carries
+  `meta={"kind": "notice", …}` so the UI renders it as a centered warning card; the provider
+  conversation keeps the plain role/content message (meta never enters the payload).
+  `tool_calls_made` counts executed calls across the whole run.
 - `max_identical_tool_calls` and `max_consecutive_tool_errors` are counted **per assistant turn** and
   restart on every turn, so the same call — or the same failure — in a later turn is a fresh
   decision. Only repeats or failures inside one turn trip them; the error counter also resets on any
@@ -436,10 +441,15 @@ sub-agents never get it (they build with `with_exec=False`).
   payload, and a raising validator is logged at `WARNING` and ignored.
 
 **Planning phase** (`LLM_AGENT_PLAN_MODE`, implemented in `agents/planner.py`, dispatched by
-`cli/run_agent.py`) — `off | only | auto | existing`. **Resume reuses the task's plan and state**:
-`--resume`/`--task-id` load the existing plan, reseed the same state (ticks kept) and ignore
-`llm_agent_plan_mode` (a warning is logged for `only`/`auto`); the goal is optional, and without one
-the executor gets `CONTINUE_PROMPT` while the plan addendum stays authoritative. Every resumed
+`cli/run_agent.py` and `web/runner.py`) — `off | only | auto | existing` (the settings UI and the
+mode chip offer only `off | only | auto`; `existing` stays env/CLI). **Resume** loads the task's plan
+and reseeds the same state (ticks kept). With plan mode `only`/`auto` (or `--replan`) the same plan
+file is revised in place: `_plan_phase` gets the existing plan as `base`, the prior conversation
+digest (`planner.conversation_digest`, bounded by `llm_agent_plan_history_chars`, default 24000
+chars) and the new goal — so everything discussed earlier shapes the revision; `only` stops after
+planning and `auto` continues execution. With `off` the existing plan is reused. The goal is
+optional on resume, and without one the executor gets `CONTINUE_PROMPT` while the plan addendum
+stays authoritative. Every resumed
 run's first turn is prefixed by a resume orientation (`_resume_intro`): it names the task, prints the
 goal recorded in the manifest and how the previous run ended, warns
 that the workspace may already contain work, tells the executor to check the plan/state,
@@ -449,7 +459,23 @@ explicitly **unverified** tail of the prior journals (`read_journal` + `_run_evi
 existing plan as `base` (its text and progress frame `planner.replan_prompt`) and the same path as
 `target`, so `update_plan` rewrites that plan in place and `capture_plan(stale_text=…)` refuses to
 accept a file the planner did not rewrite; a failed replan falls back to the existing plan. `--replan`
-is ignored on a fresh task and in review-only mode. The planner is a plain `Agent` with
+is ignored on a fresh task and in review-only mode. Interactive planning
+(`llm_agent_plan_interactive`, default `True`) asks up to `llm_agent_plan_max_questions` clarifying
+questions after a draft or revision and replans once with the answers (`llm_agent_plan_answer_timeout`
+accepts the recommended options on timeout): the CLI prompts on stdin (non-TTY skips at INFO), and the
+web runner asks through `web/plan_questions.py::PlanQuestioner` (`plan_questions` event +
+`POST /api/runs/{worker}/plan-answers`), rendered as the `PlanQuestionsCard` in the chat; the
+questionnaire and the answers never enter the planner's transcript or executor payload. After the
+final plan (including interactive refinement), `_generate_plan_summary` makes a fresh, tool-less
+call on `planner_settings` using `planner.summary_prompt(goal, plan, plan_path=…, revised=…,
+history=…, previous_plan=…)`: the planner model receives the full plan, the user goal/request, the
+capped prior conversation and — for a revision/update — the previous plan and a revision hint, and
+returns a concise Markdown summary covering all steps, key decisions, constraints/limits and risks
+without restating the whole plan. The CLI prints it and journals a `plan_summary` entry; the web
+runner emits the same `plan_summary` transcript entry (`meta.kind="plan_summary"`), which the chat
+renders as a planning-summary card. The summary is optional: a failed or empty model response logs
+at WARNING and is skipped, never failing the plan or run. The planner
+is a plain `Agent` with
 purpose-built instructions and a restricted toolset: `get_time`, `web_search`, `web_fetch`,
 `browser_fetch`, `describe_image`, `update_plan`, plus `browser_explore` when the caller injects
 it — `build_planner(delegation=…)` merges caller-built delegation tools (built by
@@ -488,7 +514,8 @@ replaced by a fresh, read-only **task reviewer** (`agents/task_reviewer.py`, run
 `cli/run_agent.py::_task_review`). It has its own model overrides (`llm_agent_task_reviewer_*`,
 layered by `task_reviewer_settings()`) and a restricted toolset: `list_files`/`search_names`/
 `search_content`/`read_file` over the shared workspace plus `.task/` storage, the bound
-`tick_checklist_item`/`checklist_status`, and the read-only `investigate` sub-agent. It is a **plain
+`tick_checklist_item`/`checklist_status` when a plan state has steps, and the read-only `investigate`
+sub-agent. It is a **plain
 agent**, not a verdict oracle: no `validate_turn`/`parse_*` and no `response_format`. It does install
 a `final_turn` whose `message` tells it, when its turn budget is spent, to answer from what it has
 already investigated; the loop then sends that one tools-withheld turn, so a long review still ends
@@ -509,15 +536,18 @@ turn falls back to the deterministic reconciliation turn, so a broken audit neve
 never fails the run. The reviewer session is wired with the same `on_loop`/`on_message` observers as
 the executor, so `LLM_AGENT_VERBOSE_LOOP` shows its turns. `llm_agent_task_reviewer_max_tokens=0`
 (default) sends no `max_tokens` at all. `off` (the default) is byte-for-byte the old behavior; the
-reviewer runs whenever a plan has steps (including an already-complete state, which it must verify)
-and the goal turn completed. `agents/task_reviewer.py::build_task_reviewer` accepts
+reviewer runs after every completed goal turn (with a plan it verifies the checklist, including an
+already-complete state). Without a plan (or with an empty state) the checklist tools are not
+offered, the prompt is `goal_review_prompt` (verify against the task goal/evidence) and the review is
+a single audit pass — there is no tick state to re-verify. `agents/task_reviewer.py::build_task_reviewer` accepts
 `extra_toolsets` and gates them through `TASK_REVIEWER_POLICY`, so adding a capability (e.g. exec
 later) is one policy name plus the caller-supplied toolset.
 
 A **review-only run** (`llm_agent_task_review_only`, `--review-only`) skips the goal turn entirely: it
-resumes the `--task-id` (or latest) task, loads its plan and state from disk, reads the task's
-journals through `agents/journal.py::read_journal` (every run it spans, oldest first, capped) for
-evidence, and runs the reviewer. `review` mode
+resumes the `--task-id` (or latest) task, loads its plan and state from disk when there is one, reads
+the task's journals through `agents/journal.py::read_journal` (every run it spans, oldest first,
+capped) for evidence, and runs the reviewer — without a plan it reviews against the manifest goal.
+`review` mode
 is a single audit pass with no executor session; `fix` mode builds an executor session (without the
 goal turn) and feeds the reviewer's findings back, re-verifying as usual. Its exit code follows the
 review turn rather than the task's completeness. Passing `--review-only` forces

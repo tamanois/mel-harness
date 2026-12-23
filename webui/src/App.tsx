@@ -8,13 +8,15 @@ import {
   createRun,
   deleteTask,
   getAuthToken,
-  getRunLog,
+  getHealth,
   getTaskRun,
+  getTaskStatus,
   getTaskTranscript,
   injectMessage,
   listTasks,
   pauseRun,
   resolveApproval,
+  resolvePlanAnswers,
   resumeRun,
   setAuthToken,
   stopRun,
@@ -22,10 +24,12 @@ import {
   type TaskInfo,
 } from "./api";
 import { ApprovalCard } from "./components/ApprovalCard";
+import { PlanQuestionsCard } from "./components/PlanQuestionsCard";
 import { Composer } from "./components/Composer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DisplayToggles } from "./components/DisplayToggles";
 import { HealthPage } from "./components/HealthPage";
+import { DependenciesPage } from "./components/DependenciesPage";
 import { LogsModal } from "./components/LogsModal";
 import { Menu } from "./components/Menu";
 import { MessageList, type ChatMessage } from "./components/MessageList";
@@ -35,26 +39,22 @@ import { TaskDrawer } from "./components/TaskDrawer";
 import { TaskSidebar } from "./components/TaskSidebar";
 import { WorkingIndicator } from "./components/WorkingIndicator";
 import { navigate, useRoute } from "./routes";
-import { applyEvent, initialRunState, withConnected, type LogLine, type RunState } from "./state";
+import { applyEvent, hydrateRunState, initialRunState, withConnected, type RunState } from "./state";
 import { useTheme } from "./theme";
+import { APP_NAME } from "./brand";
 
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
 const PAGE_SIZE = 8;
 
-/** Parse one raw log-file line into a ring entry (best-effort level guess). */
-function parseLogLine(line: string): LogLine {
-  const match = /^\S+\s+(INFO|WARNING|ERROR|DEBUG|CRITICAL)\s/.exec(line);
-  const level = match ? match[1] : "INFO";
-  return { level, text: line, logger: "", ts: 0 };
-}
-
 export default function App() {
   const [route] = useRoute();
+  useEffect(() => {
+    document.title = APP_NAME;
+  }, []);
   const [themeMode, setTheme] = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
-  const [staticLogs, setStaticLogs] = useState<LogLine[]>([]);
   const [sideMenuOpen, setSideMenuOpen] = useState(false);
   const [tokenPrompt, setTokenPrompt] = useState(false);
   const [tokenDraft, setTokenDraft] = useState("");
@@ -65,6 +65,10 @@ export default function App() {
   const [error, setError] = useState("");
 
   const [tasks, setTasks] = useState<TaskInfo[]>([]);
+  const [health, setHealth] = useState<{
+    model_configured?: boolean;
+    spa_built?: boolean;
+  } | null>(null);
   const [taskTotal, setTaskTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [tasksLoading, setTasksLoading] = useState(false);
@@ -82,7 +86,13 @@ export default function App() {
   const [baseMessages, setBaseMessages] = useState<Omit<ChatMessage, "key">[]>([]);
   const [state, setState] = useState<RunState | null>(null);
   const [workerId, setWorkerId] = useState("");
-  const [queuedChips, setQueuedChips] = useState<string[]>([]);
+  // Sent messages shown immediately, before the run's transcript event lands.
+  // `baseline` is how many matching user messages the server already had at
+  // submit time, so a repeated identical message is not cleared too early.
+  const [pendingMessages, setPendingMessages] = useState<
+    Array<{ id: number; text: string; baseline: number }>
+  >([]);
+  const pendingSeqRef = useRef(0);
   const [nextRunReplan, setNextRunReplan] = useState(false);
   const [nextRunReviewOnly, setNextRunReviewOnly] = useState(false);
   const streamRef = useRef<AbortController | null>(null);
@@ -124,6 +134,16 @@ export default function App() {
   useEffect(() => {
     void loadTasks(1);
   }, [loadTasks]);
+
+  // Refresh the setup state when a chat route opens, so the onboarding banner
+  // appears on a fresh install and clears after the user configures a model.
+  useEffect(() => {
+    if (route.name === "new" || route.name === "task") {
+      getHealth()
+        .then(setHealth)
+        .catch(() => undefined);
+    }
+  }, [route.name, taskId]);
 
   // ---- transcript -------------------------------------------------------------------
 
@@ -184,16 +204,30 @@ export default function App() {
     setState(null);
   }, []);
 
-  // On opening a task, attach to its live run if one exists.
+  // On opening a task, attach to its live run if one exists; otherwise rebuild
+  // the strip from the last run's persisted summary so it survives a switch.
   useEffect(() => {
     if (!taskId) return;
+    let active = true;
     getTaskRun(taskId)
       .then((run) => {
-        if (run) attach(run.worker_id);
-        else detach();
+        if (!active) return;
+        if (run) {
+          attach(run.worker_id);
+          return;
+        }
+        detach();
+        getTaskStatus(taskId)
+          .then((summary) => {
+            if (active) setState(hydrateRunState(taskId, summary));
+          })
+          .catch(() => undefined);
       })
       .catch(() => undefined);
-    return () => streamRef.current?.abort();
+    return () => {
+      active = false;
+      streamRef.current?.abort();
+    };
   }, [taskId, attach, detach]);
 
   useEffect(() => {
@@ -221,15 +255,6 @@ export default function App() {
     setState((current) => (current === null ? initialRunState() : withConnected(current, true)));
     return () => controller.abort();
   }, [workerId, loadTasks]);
-
-  // Queued chips clear as soon as the transcript carries the text.
-  useEffect(() => {
-    if (!state || queuedChips.length === 0) return;
-    const carried = new Set(
-      state.messages.filter((message) => message.role === "user").map((message) => message.content),
-    );
-    setQueuedChips((current) => current.filter((text) => !carried.has(text)));
-  }, [state, queuedChips]);
 
   const terminal = state !== null && TERMINAL.has(state.status);
   const watchedTaskId = state?.taskId || "";
@@ -276,8 +301,26 @@ export default function App() {
     setError(err instanceof Error ? err.message : String(err));
   }
 
+  function addPending(text: string): number {
+    const id = ++pendingSeqRef.current;
+    setPendingMessages((current) => {
+      const existing = current.filter((pending) => pending.text === text).length;
+      let serverMatches = 0;
+      for (const message of liveMessages) {
+        if (message.role === "user" && message.content === text) serverMatches += 1;
+      }
+      return [...current, { id, text, baseline: serverMatches + existing }];
+    });
+    return id;
+  }
+
+  function removePending(id: number) {
+    setPendingMessages((current) => current.filter((pending) => pending.id !== id));
+  }
+
   async function handleCreate(goal: string, options: { exec_mode?: string; plan_mode?: string; task_reviewer_mode?: string }) {
     setError("");
+    const pendingId = addPending(goal);
     const overrides = {
       ...options,
       replan: nextRunReplan || undefined,
@@ -289,7 +332,6 @@ export default function App() {
       const run = await createRun(goal, taskId, Boolean(taskId), overrides);
       if (!taskId) draftWorkerRef.current = run.worker_id;
       attach(run.worker_id);
-      setQueuedChips([]);
       void loadTasks(1);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -298,21 +340,25 @@ export default function App() {
           // Another tab (or a just-started run) owns this task: follow it and
           // treat the message the way the composer would on a live run.
           attach(existing);
-          injectMessage(existing, goal)
-            .then(() => setQueuedChips((current) => [...current, goal]))
-            .catch(fail);
+          injectMessage(existing, goal).catch((injectError) => {
+            removePending(pendingId);
+            fail(injectError);
+          });
           return;
         }
       }
+      removePending(pendingId);
       fail(err);
     }
   }
 
   function handleInject(text: string) {
     if (!workerId) return;
-    injectMessage(workerId, text)
-      .then(() => setQueuedChips((current) => [...current, text]))
-      .catch(fail);
+    const pendingId = addPending(text);
+    injectMessage(workerId, text).catch((err) => {
+      removePending(pendingId);
+      fail(err);
+    });
   }
 
   function handleStop() {
@@ -339,22 +385,13 @@ export default function App() {
         // The server stopped any live run with the task: drop the attached
         // worker too, or the draft would still show the running composer.
         detach();
-        setQueuedChips([]);
+        setPendingMessages([]);
         setTasks((current) => current.filter((task) => task.task_id !== taskId));
         navigate({ name: "new" });
         void loadTasks(1);
       })
       .catch(fail)
       .finally(() => setDeleting(false));
-  }
-
-  function openLogs() {
-    if ((!running || !state) && taskId && currentTask?.latest_run) {
-      getRunLog(taskId, currentTask.latest_run, 400)
-        .then((result) => setStaticLogs(result.lines.map(parseLogLine)))
-        .catch(() => setStaticLogs([]));
-    }
-    setLogsOpen(true);
   }
 
   function exportTranscript() {
@@ -408,6 +445,30 @@ export default function App() {
           ]
         : baseMessages;
 
+  const pendingChat: Omit<ChatMessage, "key">[] = pendingMessages.map((pending) => ({
+    role: "user",
+    content: pending.text,
+    runId: "",
+  }));
+  const displayMessages: Omit<ChatMessage, "key">[] =
+    route.name === "new" ? pendingChat : [...liveMessages, ...pendingChat];
+
+  // A pending user bubble clears as soon as the server transcript carries it.
+  useEffect(() => {
+    if (pendingMessages.length === 0) return;
+    setPendingMessages((current) => {
+      const next = current.filter((pending) => {
+        let carried = 0;
+        for (const message of liveMessages) {
+          if (message.role === "user" && message.content === pending.text) carried += 1;
+        }
+        return carried <= pending.baseline;
+      });
+      return next.length === current.length ? current : next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state, baseMessages, pendingMessages.length]);
+
   const showChat = route.name === "task" || route.name === "new";
   const title =
     route.name === "task"
@@ -418,7 +479,7 @@ export default function App() {
     <div className={`app${sidebarOpen ? " sidebar-open" : ""}`}>
       <aside className="sidebar" data-testid="sidebar">
         <div className="sidebar-brand">
-          <span className="wordmark">agent</span>
+          <span className="wordmark">{APP_NAME}</span>
           <button
             type="button"
             className="sidebar-close"
@@ -436,10 +497,12 @@ export default function App() {
           loading={tasksLoading}
           activeTaskId={taskId}
           onSelect={(id) => {
+            setPendingMessages([]);
             navigate({ name: "task", taskId: id });
             setSidebarOpen(false);
           }}
           onNew={() => {
+            setPendingMessages([]);
             navigate({ name: "new" });
             setSidebarOpen(false);
           }}
@@ -451,7 +514,8 @@ export default function App() {
             testId="side-menu"
             placement="up"
             items={[
-              { label: "Settings", onSelect: () => navigate({ name: "settings" }) },
+              { label: "Settings", onSelect: () => navigate({ name: "settings", field: "" }) },
+              { label: "Dependencies", onSelect: () => navigate({ name: "dependencies" }) },
               { label: "Health", onSelect: () => navigate({ name: "health" }) },
               {
                 label: `Theme: ${themeMode}`,
@@ -498,7 +562,7 @@ export default function App() {
                   type="button"
                   className="header-btn"
                   data-testid="logs-button"
-                  onClick={openLogs}
+                  onClick={() => setLogsOpen(true)}
                 >
                   Logs{running ? <span className="logs-live-dot" aria-hidden /> : null}
                 </button>
@@ -535,24 +599,45 @@ export default function App() {
           </p>
         )}
 
+        {showChat && health?.model_configured === false && (
+          <div className="setup-banner" data-testid="setup-banner" role="status">
+            <div className="setup-banner-text">
+              <strong>Finish setting up</strong>
+              <span>
+                No model endpoint looks configured yet. Pick a model and API base in Settings,
+                and check Dependencies for anything missing.
+              </span>
+            </div>
+            <div className="setup-banner-actions">
+              <button
+                type="button"
+                className="primary"
+                data-testid="setup-open-settings"
+                onClick={() => navigate({ name: "settings", field: "model_name" })}
+              >
+                Set up model
+              </button>
+              <button
+                type="button"
+                data-testid="setup-open-dependencies"
+                onClick={() => navigate({ name: "dependencies" })}
+              >
+                Dependencies
+              </button>
+            </div>
+          </div>
+        )}
+
         {route.name === "settings" ? (
-          <SettingsPage onBack={backFromPage} />
+          <SettingsPage key={route.field} onBack={backFromPage} focusField={route.field} />
         ) : route.name === "health" ? (
           <HealthPage onBack={backFromPage} />
+        ) : route.name === "dependencies" ? (
+          <DependenciesPage onBack={backFromPage} />
         ) : (
           <>
             <div className="chat-body">
-              <MessageList messages={route.name === "task" ? liveMessages : []} />
-              {route.name === "task" && queuedChips.length > 0 && !terminal && (
-                <div className="queued-stack" data-testid="queued-stack">
-                  {queuedChips.map((text) => (
-                    <div className="queued-chip" data-testid="queued-chip" key={text}>
-                      ⏳ queued:{" "}
-                      {text.length > 80 ? `${text.slice(0, 80)}…` : text}
-                    </div>
-                  ))}
-                </div>
-              )}
+              <MessageList messages={showChat ? displayMessages : []} />
               {route.name === "task" && workerId && state && (
                 <>
                   <WorkingIndicator state={state} />
@@ -561,6 +646,15 @@ export default function App() {
                       card={state.approval}
                       onResolve={(nonce, decision) =>
                         resolveApproval(workerId, nonce, decision).then(() => undefined)
+                      }
+                    />
+                  )}
+                  {state.planQuestions && (
+                    <PlanQuestionsCard
+                      key={state.planQuestions.nonce}
+                      card={state.planQuestions}
+                      onResolve={(nonce, answers) =>
+                        resolvePlanAnswers(workerId, nonce, answers).then(() => undefined)
                       }
                     />
                   )}
@@ -599,11 +693,13 @@ export default function App() {
         />
       )}
 
-      {logsOpen && (
+      {logsOpen && taskId && (
         <LogsModal
-          lines={running && state ? state.logs : staticLogs}
-          runId={state?.runId || currentTask?.latest_run || ""}
+          key={taskId}
+          taskId={taskId}
           live={running}
+          liveRunId={state?.runId || currentTask?.latest_run || ""}
+          liveLines={state?.logs ?? []}
           onClose={() => setLogsOpen(false)}
         />
       )}
@@ -666,7 +762,7 @@ export default function App() {
             data-testid="about-dialog"
             onMouseDown={(event) => event.stopPropagation()}
           >
-            <h3>agent</h3>
+            <h3>{APP_NAME}</h3>
             <p>
               A local agent over litellm: plans, runs tools, reviews its own work. This UI is a
               FastAPI server with a React SPA.

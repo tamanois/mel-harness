@@ -10,6 +10,7 @@ logs (that would recurse).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -28,6 +29,34 @@ _LEVELS = {
     logging.ERROR: "error",
     logging.CRITICAL: "error",
 }
+
+_LEVEL_WORDS = {
+    "DEBUG": "debug",
+    "INFO": "info",
+    "WARNING": "warning",
+    "ERROR": "error",
+    "CRITICAL": "error",
+}
+
+#: One :func:`format_record` line: ``HH:MM:SS LEVEL  logger text`` — the padded
+#: level makes the whitespace around it variable, hence ``\\s+``.
+_RECORD_LINE = re.compile(r"^(\d{2}:\d{2}:\d{2})\s+(\S+)\s+(\S+)\s(.*)$")
+
+
+def parse_record_line(line: str) -> dict[str, str]:
+    """The inverse of :func:`format_record`: ``{clock, level, logger, text}``.
+
+    A line that does not parse (a traceback continuation, a wrapped message) is
+    returned whole as ``text`` with ``clock``/``logger`` empty, so the reader
+    never drops content and never guesses a prefix twice.
+    """
+    match = _RECORD_LINE.match(line)
+    if match is not None:
+        clock, level_word, logger, text = match.groups()
+        level = _LEVEL_WORDS.get(level_word)
+        if level is not None:
+            return {"clock": clock, "level": level, "logger": logger, "text": text}
+    return {"clock": "", "level": "info", "logger": "", "text": line}
 
 
 def format_record(record: logging.LogRecord) -> str:

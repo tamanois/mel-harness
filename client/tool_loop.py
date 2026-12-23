@@ -262,11 +262,15 @@ def run_tool_loop(
 
     conversation: list[dict[str, Any]] = [dict(message) for message in messages]
 
-    def append(message: dict[str, Any]) -> None:
-        """Append one context message and mirror it into the journal observer."""
+    def append(message: dict[str, Any], *, meta: dict[str, Any] | None = None) -> None:
+        """Append one context message and mirror it into the journal observer.
+
+        ``meta`` travels only to the journal (the UI's notice styling); the provider
+        conversation keeps the plain ``role``/``content`` message.
+        """
         conversation.append(message)
         if journal is not None:
-            journal(message)
+            journal({**message, "meta": meta} if meta else message)
 
     payload = {**payload, "tools": list(tools)}
     iterations = carry.iterations if carry is not None else 0
@@ -391,7 +395,10 @@ def run_tool_loop(
         if forced and final_turn is not None and final_turn.message:
             # Tell the model its budget is spent before the tools-withheld request, so a
             # forced answer is based on what it already investigated rather than silence.
-            append({"role": "user", "content": final_turn.message})
+            append(
+                {"role": "user", "content": final_turn.message},
+                meta={"kind": "notice", "subtype": "final_turn", "label": "final turn"},
+            )
 
         # Keep the context bounded before asking again. Elide only once the prompt
         # is near the budget: below it the conversation stays append-only so the
@@ -810,7 +817,13 @@ def _append_guard_notice(
     logger.warning("tool loop guard: %s", message)
     conversation.append({"role": "user", "content": message})
     if journal is not None:
-        journal({"role": "user", "content": message})
+        journal(
+            {
+                "role": "user",
+                "content": message,
+                "meta": {"kind": "notice", "subtype": "guard", "label": "guard"},
+            }
+        )
 
 
 def _context_error(

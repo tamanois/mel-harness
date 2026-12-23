@@ -3,7 +3,7 @@ PY    := .venv/bin/python
 PIP   := .venv/bin/pip
 VENV  := .venv
 
-.PHONY: venv install browser cua doctor setup test
+.PHONY: venv install browser cua doctor setup test env webui web
 
 venv:            ## Create the virtualenv (Python 3.10+)
 	python3 -m venv $(VENV)
@@ -24,7 +24,19 @@ doctor:          ## Verify the desktop the computer agent will drive
 	cua-driver doctor
 	cua-driver call list_apps
 
-setup: install browser cua   ## Install everything in one go
+env:             ## Create .env from the example when missing
+	@test -f .env || cp .env.example .env
+	@echo "env ready (.env)"
+
+webui:           ## Install and build the React SPA into webui/dist
+	npm --prefix webui install
+	npm --prefix webui run build
+
+web: env         ## Run the web UI + API (builds the SPA if missing)
+	@test -d webui/dist || $(MAKE) webui
+	$(PY) -m web.app
+
+setup: install browser cua webui env   ## Install everything in one go
 
 test:            ## Run the full unit suite (no network)
 	$(PY) -m unittest discover -s tests -v

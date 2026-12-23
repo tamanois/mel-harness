@@ -409,6 +409,11 @@ textarea {
   margin-bottom: 6px;
 }
 
+.plan-summary-block {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .run-error-block {
   border-left-color: var(--fail);
 }
@@ -421,6 +426,40 @@ textarea {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 0.86rem;
+}
+
+/* internal system notices: tool-loop guards, forced final turns, compaction */
+
+.notice-block {
+  align-self: center;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 85%;
+  min-width: 0;
+  padding: 8px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--hairline));
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--ink);
+  font-size: 0.88rem;
+}
+
+.notice-icon {
+  color: var(--warn);
+  flex: none;
+  line-height: 1.55;
+}
+
+.notice-text {
+  min-width: 0;
+}
+
+.notice-text p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---------------------------------------------------------- tool activity */
@@ -528,25 +567,6 @@ textarea {
 
 .working-offline {
   color: var(--warn);
-}
-
-.queued-stack {
-  max-width: var(--chat-width);
-  margin: 0 auto;
-  padding: 4px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.queued-chip {
-  align-self: flex-end;
-  background: var(--raised);
-  border: 1px dashed var(--hairline);
-  border-radius: var(--radius-sm);
-  padding: 6px 12px;
-  color: var(--muted);
-  font-size: 0.84rem;
 }
 
 /* ---------------------------------------------------------------- sidebar */
@@ -888,6 +908,38 @@ textarea {
   gap: 10px;
 }
 
+/* first-run setup guidance */
+
+.setup-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--base));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  font-size: 0.86rem;
+}
+
+.setup-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.setup-banner-text span {
+  color: var(--muted);
+}
+
+.setup-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* ---------------------------------------------------------------- dialogs */
 
 .dialog-backdrop {
@@ -985,6 +1037,13 @@ textarea {
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 0.76rem;
+}
+
+.logs-run-select {
+  max-width: 240px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 3px 6px;
 }
 
 .logs-filter {
@@ -1255,6 +1314,94 @@ textarea {
   margin-top: 10px;
 }
 
+/* interactive-plan questions card (same card language as an approval) */
+
+.plan-questions-card {
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 14px 16px;
+  margin: 8px auto;
+  max-width: var(--chat-width);
+  width: calc(100% - 40px);
+  box-shadow: var(--shadow);
+}
+
+.plan-question {
+  border: none;
+  margin: 12px 0 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.plan-question legend {
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 6px;
+}
+
+.plan-question-counter {
+  margin-left: auto;
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+
+.plan-option input[type="radio"] {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.plan-option-number {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 1.4em;
+}
+
+.plan-option-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.plan-questions-actions {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.plan-actions-spacer {
+  flex: 1;
+}
+
+.plan-custom {
+  width: 100%;
+  margin-top: 6px;
+}
+
+.plan-questions-error {
+  color: var(--fail);
+  font-size: 0.8rem;
+  margin: 8px 0 0;
+}
+
+@media (max-width: 600px) {
+  .approval-card,
+  .plan-questions-card {
+    width: calc(100% - 24px);
+    padding: 12px;
+  }
+}
+
 /* ------------------------------------------------------------ context panel */
 
 .context-panel {
@@ -1419,6 +1566,21 @@ textarea {
   margin: 0 0 10px;
 }
 
+.settings-section {
+  margin: 20px 0 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.settings-section-group:first-child .settings-section {
+  margin-top: 6px;
+}
+
 .settings-field {
   display: grid;
   grid-template-columns: 1fr 260px;
@@ -1438,6 +1600,11 @@ textarea {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 0.88rem;
+  /* Leave the end of the label cell to the info icon. */
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: start;
+  max-width: calc(100% - 26px);
 }
 
 .settings-label {
@@ -1475,6 +1642,157 @@ textarea {
   margin: 0;
   color: var(--muted);
   font-size: 0.78rem;
+}
+
+/* category nav + search + tips + option explanations ----------------------- */
+
+.settings-search {
+  min-width: 180px;
+  max-width: 260px;
+}
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 26px;
+  align-items: start;
+  max-width: 1076px;
+}
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  position: sticky;
+  top: 12px;
+}
+
+.settings-nav button {
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-size: 0.84rem;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.settings-nav button:hover {
+  color: var(--ink);
+}
+
+.settings-nav-active {
+  color: var(--ink) !important;
+  background: var(--raised);
+  border-color: var(--hairline) !important;
+}
+
+.settings-field > select,
+.settings-field > input,
+.settings-field > .settings-secret {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+/* The info icon sits at the end of the label cell, on the control's row; its
+   tooltip floats below it (right-aligned so it never leaves the viewport). */
+.settings-tip {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: end;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.settings-info {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  cursor: help;
+}
+
+.settings-info:hover,
+.settings-info:focus-visible,
+.settings-info[aria-expanded="true"] {
+  color: var(--accent);
+}
+
+.settings-info:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.settings-tooltip {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: max-content;
+  max-width: 320px;
+  padding: 7px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.settings-option-help {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.settings-option-help p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.settings-option-list {
+  grid-column: 1 / -1;
+  margin: 2px 0 0;
+  font-size: 0.78rem;
+}
+
+.settings-option-list dt {
+  font-weight: 600;
+  display: inline;
+}
+
+.settings-option-list dd {
+  display: inline;
+  margin: 0 0 0 6px;
+  color: var(--muted);
+}
+
+.settings-option-list > div { padding: 1px 0; }
+
+@media (max-width: 760px) {
+  .settings-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+  }
 }
 
 /* ------------------------------------------------------------ health page */
@@ -1527,6 +1845,130 @@ textarea {
   overflow: auto;
   font-size: 0.74rem;
 }
+
+/* ------------------------------------------------------- dependencies page */
+
+.deps-summary {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.deps-section {
+  max-width: 860px;
+  margin-bottom: 26px;
+}
+
+.deps-section h3 {
+  margin: 0 0 10px;
+  font-size: 0.82rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.deps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.deps-item {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+
+.deps-item[data-status="missing"],
+.deps-item[data-status="misconfigured"] {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--hairline));
+}
+
+.deps-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.deps-status {
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.deps-status-ok { color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 50%, transparent); }
+.deps-status-missing,
+.deps-status-misconfigured { color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent); }
+.deps-status-optional,
+.deps-status-disabled { color: var(--muted); border: 1px solid var(--hairline); }
+
+.deps-detail {
+  margin: 6px 0 2px;
+  font-size: 0.86rem;
+}
+
+.deps-meta {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.deps-item-actions {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.deps-setting-hint {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.deps-hint {
+  font-size: 0.72rem;
+  background: var(--sunken);
+  border-radius: var(--radius-sm);
+  padding: 2px 8px;
+  overflow-wrap: anywhere;
+}
+
+.deps-job {
+  max-width: 860px;
+  margin-bottom: 22px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 12px 14px;
+}
+
+.deps-job header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.deps-job-output {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0;
+  font-size: 0.72rem;
+  white-space: pre-wrap;
+}
+
+.deps-job-ok { color: var(--ok); }
+.deps-job-failed { color: var(--fail); }
+.deps-job-timeout { color: var(--warn); }
+.deps-job-running { color: var(--muted); }
 
 /* ---------------------------------------------------------------- motion */
 

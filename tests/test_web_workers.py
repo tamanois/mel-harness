@@ -27,7 +27,7 @@ for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method", "")
     params = message.get("params") or {}
-    event = {"v": 2, "type": "phase", "run_id": params.get("run_id", ""), "ts": 0.0}
+    event = {"v": 3, "type": "phase", "run_id": params.get("run_id", ""), "ts": 0.0}
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "event", "params": event}) + "\\n")
     if "id" in message:
         sys.stdout.write(

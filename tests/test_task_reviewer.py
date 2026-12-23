@@ -111,6 +111,13 @@ class TaskReviewerBuildTests(_SettingsCase):
         ):
             self.assertNotIn(forbidden, names)
 
+    def test_without_a_plan_the_reviewer_has_no_checklist_tools(self) -> None:
+        agent = build_task_reviewer(self._settings(llm_agent_tool_disabled=""))
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertEqual(names, {"list_files", "search_names", "search_content", "read_file"})
+        self.assertEqual(set(agent.handlers or {}), names)
+
     def test_a_caller_toolset_adds_investigate(self) -> None:
         agent = build_task_reviewer(
             self._settings(llm_agent_tool_disabled=""),
@@ -281,6 +288,14 @@ class TaskReviewerBuildTests(_SettingsCase):
 
 
 class TaskReviewPromptTests(unittest.TestCase):
+    def test_a_plan_less_prompt_reviews_against_the_goal(self) -> None:
+        prompt = task_review_prompt("", "", goal="ship the report", evidence="[user] did it")
+
+        self.assertIn("without a plan", prompt)
+        self.assertIn("Goal: ship the report", prompt)
+        self.assertIn("did it", prompt)
+        self.assertNotIn("checklist_status", prompt)
+        self.assertNotIn("Checklist:", prompt)
     def test_the_prompt_names_the_files_and_the_verification_rules(self) -> None:
         text = task_review_prompt(
             ".task/plans/plan.md",

@@ -15,7 +15,7 @@ const FIELDS: Array<{
   label: string;
   options: string[];
 }> = [
-  { key: "plan_mode", label: "plan", options: ["off", "only", "auto", "existing"] },
+  { key: "plan_mode", label: "plan", options: ["off", "only", "auto"] },
   { key: "exec_mode", label: "exec", options: ["disabled", "manual", "review", "permissive", "dangerous"] },
   {
     key: "task_reviewer_mode",

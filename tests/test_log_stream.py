@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,50 @@ class FormatRecordTests(unittest.TestCase):
 
     def test_critical_maps_to_error(self):
         self.assertEqual(log_stream._LEVELS[logging.CRITICAL], "error")
+
+
+class ParseRecordLineTests(unittest.TestCase):
+    def test_a_tee_line_parses_back_into_its_fields(self):
+        entry = log_stream.parse_record_line(
+            "01:02:03 WARNING agent.task_reviewer audit found a tick to untick"
+        )
+        self.assertEqual(
+            entry,
+            {
+                "clock": "01:02:03",
+                "level": "warning",
+                "logger": "agent.task_reviewer",
+                "text": "audit found a tick to untick",
+            },
+        )
+
+    def test_round_trips_the_formatted_tee_line(self):
+        formatted = log_stream.format_record(
+            _record("some message", logging.WARNING, name="web.runner")
+        )
+        self.assertEqual(
+            log_stream.parse_record_line(formatted),
+            {
+                "clock": time.strftime("%H:%M:%S"),
+                "level": "warning",
+                "logger": "web.runner",
+                "text": "some message",
+            },
+        )
+
+    def test_unparseable_lines_fall_back_to_a_plain_info_entry(self):
+        for line in ("freeform text", "no clock here INFO logger msg", ""):
+            entry = log_stream.parse_record_line(line)
+            self.assertEqual(
+                entry,
+                {"clock": "", "level": "info", "logger": "", "text": line},
+            )
+
+    def test_critical_maps_back_to_error(self):
+        entry = log_stream.parse_record_line("01:02:03 CRITICAL root boom")
+        self.assertEqual(entry["level"], "error")
+        self.assertEqual(entry["logger"], "root")
+        self.assertEqual(entry["text"], "boom")
 
 
 class BridgeTests(unittest.TestCase):

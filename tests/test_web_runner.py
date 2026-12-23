@@ -194,6 +194,25 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(statuses, ["stopped"])
         completion.assert_not_called()
 
+    def test_a_stop_during_the_final_model_call_reports_stopped(self):
+        runner = self._runner()
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            # The user clicked Stop while this final response was in flight.
+            runner.stop()
+            return _final()
+
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(
+                    llm_client_module, "completion", side_effect=completion
+                ):
+            thread, statuses = self._start(runner, "do the thing")
+            self.emitter.wait_for(events.KIND_RUN_STOPPED)
+            finished = self.emitter.wait_for(events.KIND_RUN_FINISHED)
+        thread.join(timeout=15)
+        self.assertEqual(statuses, ["stopped"])
+        self.assertEqual(finished["status"], "stopped")
+
     def test_a_missing_resume_task_fails_with_an_honest_event(self):
         runner = self._runner()
         status = runner.run("nothing here", resume=True, task_id="no-such-task")

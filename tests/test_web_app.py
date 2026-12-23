@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from agents import checkpoint
 from core.config import Settings
 from web import app as web_app
-from web import events
+from web import events, settings_store
 
 
 class _FakeWorker:
@@ -227,6 +227,45 @@ class RunEndpointTests(_AppTestCase):
 
 
 class SettingsAndHistoryTests(_AppTestCase):
+    def test_every_editable_field_is_helped_curated_and_correctly_flagged(self):
+        # Metadata contract for the settings page: every editable field exists
+        # on Settings, carries a plain-language help text, choice fields explain
+        # every one of their options, numeric hints stay optional, and only the
+        # host/port rebind truly needs a server restart.
+        fields = settings_store.EDITABLE_FIELDS
+        self.assertTrue(fields)
+        base = Settings(_cli_parse_args=[], _env_file=None)
+        for spec in fields:
+            self.assertTrue(hasattr(base, spec.name), spec.name)
+            self.assertTrue(spec.help, f"{spec.name} has no help")
+            self.assertTrue(spec.label, f"{spec.name} has no label")
+            self.assertIn(spec.group, settings_store.GROUPS)
+            if spec.kind == "choice":
+                self.assertEqual(
+                    {value for value, _ in spec.option_help},
+                    set(spec.options),
+                    f"{spec.name} option_help does not cover its options",
+                )
+            self.assertTrue(spec.restart is (spec.name in {"web_host", "web_port"}), spec.name)
+
+    def test_every_editable_field_belongs_to_one_section(self):
+        names = [spec.name for spec in settings_store.EDITABLE_FIELDS]
+        mapped = [
+            name
+            for entries in settings_store.SETTINGS_SECTIONS.values()
+            for _, group_names in entries
+            for name in group_names
+        ]
+        self.assertEqual(sorted(mapped), sorted(names))
+        self.assertEqual(len(mapped), len(set(mapped)))
+        self.assertEqual(set(settings_store.SETTINGS_SECTIONS), set(settings_store.GROUPS))
+        for spec in settings_store.EDITABLE_FIELDS:
+            sections = {
+                section
+                for section, _ in settings_store.SETTINGS_SECTIONS[spec.group]
+            }
+            self.assertIn(settings_store.SECTION_BY_FIELD[spec.name], sections, spec.name)
+
     def test_settings_describe_the_editable_surface_and_hide_secrets(self):
         client = self._client(_settings(self.agent_dir, web_auth_token="secret"))
         payload = client.get("/api/settings", headers={"Authorization": "Bearer secret"}).json()
@@ -397,12 +436,65 @@ class SettingsAndHistoryTests(_AppTestCase):
     def test_a_run_log_file_is_served_after_the_run(self):
         runs = self.agent_dir / "tasks" / "task-3" / "runtime" / "runs"
         runs.mkdir(parents=True)
-        (runs / "run-9.log").write_text("line one\nline two\n", encoding="utf-8")
+        # One tee-formatted record line and one unparseable line: the first
+        # parses into fields, the second falls back to a plain info entry.
+        (runs / "run-9.log").write_text(
+            "01:02:03 INFO    web.runner run started run_id=run-9\nfreeform line\n",
+            encoding="utf-8",
+        )
         client = self._client(_settings(self.agent_dir))
         served = client.get("/api/tasks/task-3/runs/run-9/log").json()
-        self.assertEqual(served["lines"], ["line one", "line two"])
+        self.assertFalse(served["truncated"])
+        self.assertEqual(
+            served["entries"],
+            [
+                {
+                    "clock": "01:02:03",
+                    "level": "info",
+                    "logger": "web.runner",
+                    "text": "run started run_id=run-9",
+                },
+                {"clock": "", "level": "info", "logger": "", "text": "freeform line"},
+            ],
+        )
         missing = client.get("/api/tasks/task-3/runs/nope/log")
         self.assertEqual(missing.status_code, 404)
+
+    def test_the_task_run_list_reports_records_with_their_log_availability(self):
+        runs = self.agent_dir / "tasks" / "task-3" / "runtime" / "runs"
+        runs.mkdir(parents=True)
+        (runs / "run-9.log").write_text("hello run\n", encoding="utf-8")
+        (runs / "run-1.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-1",
+                    "status": "completed",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "elapsed_ms": 1200,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (runs / "run-9.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-9",
+                    "status": "running",
+                    "started_at": "2026-01-02T00:00:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        client = self._client(_settings(self.agent_dir))
+        runs_json = client.get("/api/tasks/task-3/runs").json()
+        self.assertEqual([run["run_id"] for run in runs_json], ["run-1", "run-9"])
+        self.assertEqual(runs_json[0]["has_log"], False)
+        self.assertEqual(runs_json[0]["elapsed_ms"], 1200)
+        # A record left running when the process died reads as aborted.
+        self.assertEqual(runs_json[1]["status"], "aborted")
+        self.assertEqual(runs_json[1]["has_log"], True)
+        empty = self._client(_settings(self.agent_dir)).get("/api/tasks/task-none/runs")
+        self.assertEqual(empty.json(), [])
 
 
 class TaskManagementTests(_AppTestCase):
@@ -585,6 +677,203 @@ class SseTests(_AppTestCase):
             [payload["type"] for payload in payloads],
             [events.KIND_RUN_STARTED, events.KIND_RUN_FINISHED],
         )
+
+
+class TaskStatusTests(_AppTestCase):
+    def _task(self, task_id: str, **manifest_extra: Any) -> Path:
+        task_dir = self.agent_dir / "tasks" / task_id
+        runtime = task_dir / "runtime"
+        runtime.mkdir(parents=True)
+        manifest = {
+            "task_id": task_id,
+            "goal": "g",
+            "created_at": "",
+            "updated_at": "",
+            **manifest_extra,
+        }
+        (runtime / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return task_dir
+
+    def test_status_composes_the_latest_run_checkpoint_and_plan(self):
+        task_dir = self._task(
+            "task-1",
+            plan_file=".task/plans/p.md",
+            plan_state=".task/plans/p.state.md",
+        )
+        runtime = task_dir / "runtime"
+        runs = runtime / "runs"
+        runs.mkdir(parents=True)
+        (runs / "run-1.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-1",
+                    "task_id": "task-1",
+                    "status": "completed",
+                    "started_at": "2026-12-22T12:00:00",
+                    "elapsed_ms": 4200.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        checkpoint.save_checkpoint(
+            runtime,
+            checkpoint.Checkpoint(
+                run_id="run-1",
+                task_id="task-1",
+                status="completed",
+                iterations=3,
+                cumulative_usage={
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                },
+            ),
+        )
+        state = task_dir / "storage" / "plans" / "p.state.md"
+        state.parent.mkdir(parents=True)
+        state.write_text("- [x] one\n- [ ] two\n", encoding="utf-8")
+
+        client = self._client(_settings(self.agent_dir))
+        payload = client.get("/api/tasks/task-1/status").json()
+
+        self.assertEqual(payload["run_id"], "run-1")
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["elapsed_ms"], 4200.0)
+        self.assertEqual(payload["iteration"], 3)
+        self.assertEqual(payload["cumulative_usage"]["total_tokens"], 120)
+        self.assertEqual(payload["steps_done"], 1)
+        self.assertEqual(payload["steps_total"], 2)
+        self.assertEqual(payload["plan_file"], ".task/plans/p.md")
+        self.assertIsNone(payload["phase"])
+
+    def test_status_returns_the_persisted_phase_for_hydration(self):
+        task_dir = self._task("task-phase")
+        runs = task_dir / "runtime" / "runs"
+        runs.mkdir(parents=True)
+        (runs / "run-phase.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-phase",
+                    "task_id": "task-phase",
+                    "status": "completed",
+                    "fields": {
+                        "phase": {
+                            "label": "plan",
+                            "status": "started",
+                            "text": "waiting for your answers",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        client = self._client(_settings(self.agent_dir))
+        payload = client.get("/api/tasks/task-phase/status").json()
+
+        self.assertEqual(
+            payload["phase"],
+            {
+                "label": "plan",
+                "status": "started",
+                "text": "waiting for your answers",
+            },
+        )
+
+    def test_status_falls_back_to_the_last_recorded_phase(self):
+        task_dir = self._task("task-phases")
+        runs = task_dir / "runtime" / "runs"
+        runs.mkdir(parents=True)
+        (runs / "run-phases.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-phases",
+                    "task_id": "task-phases",
+                    "status": "completed",
+                    "phases": [
+                        {"name": "plan", "status": "completed"},
+                        {"name": "goal", "status": "completed"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        client = self._client(_settings(self.agent_dir))
+        payload = client.get("/api/tasks/task-phases/status").json()
+
+        self.assertEqual(payload["phase"], {"label": "goal", "status": "completed"})
+
+    def test_a_task_with_no_runs_reads_as_idle(self):
+        self._task("task-2")
+        client = self._client(_settings(self.agent_dir))
+        payload = client.get("/api/tasks/task-2/status").json()
+        self.assertEqual(payload["status"], "idle")
+        self.assertEqual(payload["run_id"], "")
+        self.assertEqual(payload["steps_total"], 0)
+
+    def test_an_unknown_task_status_is_a_404(self):
+        client = self._client(_settings(self.agent_dir))
+        self.assertEqual(client.get("/api/tasks/nope/status").status_code, 404)
+
+
+class PlanAnswersEndpointTests(_AppTestCase):
+    def test_plan_answers_reach_the_worker(self):
+        worker = _FakeWorker()
+        client = self._client(_settings(self.agent_dir), worker=worker)
+        worker_id = client.post("/api/runs", json={"goal": "g"}).json()["worker_id"]
+        worker._alive = True
+        worker._drained = True
+        response = client.post(
+            f"/api/runs/{worker_id}/plan-answers",
+            json={
+                "nonce": "q1",
+                "answers": [{"question": "Which?", "answer": "JSON"}],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.worker.requests[-1],
+            (
+                "resolve_plan_answers",
+                {
+                    "nonce": "q1",
+                    "answers": [{"question": "Which?", "answer": "JSON"}],
+                },
+            ),
+        )
+
+    def test_an_empty_plan_answers_nonce_is_a_400(self):
+        client = self._client(_settings(self.agent_dir))
+        worker_id = client.post("/api/runs", json={"goal": "g"}).json()["worker_id"]
+        response = client.post(
+            f"/api/runs/{worker_id}/plan-answers", json={"nonce": "", "answers": []}
+        )
+        self.assertEqual(response.status_code, 400)
+
+
+class HealthEndpointTests(_AppTestCase):
+    def test_health_reports_the_default_setup_as_unconfigured(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=[],
+                _env_file=None,
+                llm_agent_dir=self.agent_dir,
+                log_dir="",
+            )
+        client = self._client(settings)
+        payload = client.get("/api/health").json()
+        self.assertFalse(payload["model_configured"])
+        self.assertFalse(payload["api_key_set"])
+        self.assertIn("spa_built", payload)
+
+    def test_health_reports_a_configured_model_and_key(self):
+        client = self._client(
+            _settings(self.agent_dir, api_key="secret", api_base="http://x/v1")
+        )
+        payload = client.get("/api/health").json()
+        self.assertTrue(payload["model_configured"])
+        self.assertTrue(payload["api_key_set"])
 
 
 class StaticServingTests(_AppTestCase):

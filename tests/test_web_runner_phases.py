@@ -6,6 +6,7 @@ Every test keeps litellm mocked; nothing touches the network or the repo's own
 
 from __future__ import annotations
 
+import json
 import tempfile
 import threading
 import time
@@ -15,7 +16,8 @@ from typing import Any
 from unittest import mock
 
 from agents import RunResult, RunStatus
-from agents.planner import Plan
+from agents import planner
+from agents.planner import Plan, PlanOption, PlanQuestion
 from agents.tasks import bind_plan_to_manifest, resolve_task
 from client import llm_client as llm_client_module
 from tests.test_web_runner import (
@@ -44,6 +46,13 @@ class _PhaseRunnerCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
         self.emitter = _Emitter(self)
+        summary = mock.patch.object(
+            runner_module,
+            "_generate_plan_summary",
+            return_value="Generated planning summary.",
+        )
+        self.generate_summary = summary.start()
+        self.addCleanup(summary.stop)
 
     def _runner(self, **settings_overrides: Any) -> runner_module.Runner:
         return runner_module.Runner(
@@ -67,12 +76,15 @@ class _PhaseRunnerCase(unittest.TestCase):
         return bind_plan_to_manifest(layout, PLAN_PATH, STATE_PATH)
 
     def _wait_for_card(self) -> dict[str, Any]:
+        return self._wait_for_event(events.KIND_APPROVAL_REQUIRED)
+
+    def _wait_for_event(self, kind: str) -> dict[str, Any]:
         for _ in range(150):
-            cards = self._events(events.KIND_APPROVAL_REQUIRED)
-            if cards:
-                return cards[0]
+            items = self._events(kind)
+            if items:
+                return items[0]
             time.sleep(0.02)
-        self.fail("no approval card was emitted")
+        self.fail(f"no {kind} event was emitted")
 
 
 class PlanDispatchTests(_PhaseRunnerCase):
@@ -129,6 +141,7 @@ class PlanDispatchTests(_PhaseRunnerCase):
         layout = resolve_task(_settings(self.agent_dir), "", resume=True, task_id=runner.task_id)
         manifest = runner_module.read_task_manifest(layout)
         self.assertIsNotNone(manifest)
+        assert manifest is not None
         self.assertEqual(manifest.plan_state, STATE_PATH)
 
     def test_a_failed_plan_phase_fails_a_plan_only_run_and_keeps_one_finished_event(self):
@@ -140,6 +153,117 @@ class PlanDispatchTests(_PhaseRunnerCase):
         finished = self._events(events.KIND_RUN_FINISHED)
         self.assertEqual(len(finished), 1)
         self.assertEqual(finished[0]["status"], "failed")
+        self.generate_summary.assert_not_called()
+
+    def test_plan_only_emits_the_agent_generated_summary_as_a_transcript_entry(self):
+        body = "## Steps\n1. first step\n2. second step\n"
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            return RunResult(status=RunStatus.COMPLETED, text="planned"), Plan(
+                path=PLAN_PATH, text=body
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only", llm_agent_plan_interactive=False
+        )
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase):
+            status = runner.run("plan the thing")
+
+        self.assertEqual(status, "completed")
+        summaries = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan_summary"
+        ]
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["content"], "Generated planning summary.")
+        self.assertEqual(summaries[0]["meta"]["label"], "planning summary")
+        self.assertEqual(summaries[0]["meta"]["plan_file"], PLAN_PATH)
+        self.assertFalse(summaries[0]["meta"]["revised"])
+        self.generate_summary.assert_called_once()
+        args = self.generate_summary.call_args.args
+        self.assertEqual(args[1], "plan the thing")
+        self.assertEqual(args[2].path, PLAN_PATH)
+        kwargs = self.generate_summary.call_args.kwargs
+        self.assertFalse(kwargs["revised"])
+        self.assertEqual(kwargs["previous_plan"], "")
+
+    def test_plan_only_streams_tagged_planner_entries_and_persists_the_phase(self):
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            journal = kwargs["journal"]
+            self.assertIsNotNone(journal)
+            assert journal is not None
+            tagged = planner.tag_plan_entries(journal)
+            assert tagged is not None
+            tagged({"role": "assistant", "content": "drafting the plan"})
+            tagged({"role": "tool", "content": "plan written", "tool_call_id": "c1"})
+            tagged({"role": "assistant", "content": "## Steps\n1. first step"})
+            return RunResult(status=RunStatus.COMPLETED, text="planned"), Plan(
+                path=PLAN_PATH, text="## Steps\n1. first step\n"
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only", llm_agent_plan_interactive=False
+        )
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase):
+            status = runner.run("plan the thing")
+
+        self.assertEqual(status, "completed")
+        plan_entries = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan"
+        ]
+        self.assertEqual(
+            [entry["content"] for entry in plan_entries],
+            ["drafting the plan", "plan written", "## Steps\n1. first step"],
+        )
+        # The journal file carries the same entries so a reload/task switch shows them.
+        journal_dir = Path(self.agent_dir) / "tasks" / runner.task_id / "runtime" / "journal"
+        content = "\n".join(
+            path.read_text(encoding="utf-8") for path in sorted(journal_dir.glob("journal-*.jsonl"))
+        )
+        self.assertIn('"kind": "plan"', content)
+        self.assertIn("drafting the plan", content)
+        # The run record persists the last phase for GET /api/tasks/{id}/status.
+        runs_dir = Path(self.agent_dir) / "tasks" / runner.task_id / "runtime" / "runs"
+        records = [json.loads(path.read_text(encoding="utf-8")) for path in runs_dir.glob("*.json")]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(
+            records[0]["fields"]["phase"],
+            {"label": "plan", "status": "completed"},
+        )
+        # The user's request is the first transcript entry, before the planner's work.
+        transcript = self._events(events.KIND_TRANSCRIPT)
+        self.assertEqual(transcript[0]["role"], "user")
+        self.assertEqual(transcript[0]["content"], "plan the thing")
+        self.assertEqual(transcript[1]["meta"]["kind"], "plan")
+
+    def test_summary_generation_failure_degrades_without_failing_the_run(self):
+        body = "## Steps\n1. first step\n"
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            return RunResult(status=RunStatus.COMPLETED, text="planned"), Plan(
+                path=PLAN_PATH, text=body
+            )
+
+        self.generate_summary.side_effect = RuntimeError("summary planner down")
+        runner = self._runner(
+            llm_agent_plan_mode="only", llm_agent_plan_interactive=False
+        )
+        with mock.patch.object(
+            runner_module, "_plan_phase", side_effect=fake_plan_phase
+        ), self.assertLogs("web.runner", level="WARNING") as logs:
+            status = runner.run("plan the thing")
+
+        self.assertEqual(status, "completed")
+        self.assertIn("planning summary unavailable", "\n".join(logs.output))
+        summaries = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan_summary"
+        ]
+        self.assertEqual(summaries, [])
 
     def test_a_crashing_plan_phase_degrades_and_the_goal_run_still_finishes(self):
         def crash(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
@@ -156,16 +280,18 @@ class PlanDispatchTests(_PhaseRunnerCase):
 
     def test_a_fresh_existing_plan_mode_run_without_a_plan_fails_without_an_executor(self):
         runner = self._runner(llm_agent_plan_mode="existing")
-        with mock.patch.object(runner_module, "build_agent") as build_agent:
-            status = runner.run("do the thing")
+        # The failure line rides the runner logger (the worker's bridge turns it
+        # into the live event and the run's log file), not a direct KIND_LOG emit.
+        with self.assertLogs("web.runner", level="WARNING") as logcap:
+            with mock.patch.object(runner_module, "build_agent") as build_agent:
+                status = runner.run("do the thing")
         build_agent.assert_not_called()
         self.assertEqual(status, "failed")
         finished = self._events(events.KIND_RUN_FINISHED)
         self.assertEqual(len(finished), 1)
         self.assertEqual(finished[0]["status"], "failed")
-        self.assertTrue(
-            any("no plan file" in str(payload.get("text", "")) for payload in self._events(events.KIND_LOG))
-        )
+        self.assertTrue(any("no plan file" in line for line in logcap.output))
+        self.assertFalse(self._events(events.KIND_LOG))
 
 
 class ReviewOnlyTests(_PhaseRunnerCase):
@@ -259,6 +385,290 @@ class ReviewOnlyTests(_PhaseRunnerCase):
         # The journal is framed so the merged transcript can label the block.
         self.assertIn("run_start", contents)
         self.assertIn("run_end", contents)
+
+
+class ResumePlanTests(_PhaseRunnerCase):
+    def test_resume_with_auto_revises_the_same_plan_from_history_and_goal(self):
+        seeded = self._seed_task()
+        layout = resolve_task(
+            _settings(self.agent_dir), "", resume=True, task_id=seeded.task_id
+        )
+        journal_dir = Path(layout.runtime) / "journal"
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        (journal_dir / "journal-prior.jsonl").write_text(
+            '{"type":"run_start","run_id":"prior","ts":"2026-01-01T00:00:00"}\n'
+            '{"role":"user","content":"we agreed on a simpler approach"}\n'
+            '{"role":"assistant","content":"noted"}\n'
+            '{"type":"run_end","run_id":"prior","status":"completed"}\n',
+            encoding="utf-8",
+        )
+        seen: dict[str, Any] = {}
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            seen.update(kwargs)
+            seen["goal"] = goal
+            return (
+                RunResult(status=RunStatus.COMPLETED, text="revised"),
+                Plan(path=PLAN_PATH, text="## Steps\n- [ ] first step\n- [ ] second step\n"),
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="auto",
+            llm_agent_plan_interactive=False,
+            llm_agent_task_reviewer_mode="off",
+        )
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(
+                    llm_client_module, "completion", mock.Mock(return_value=_final())
+                ):
+            status = runner.run(
+                "fold in the new requirement", task_id=layout.task_id, resume=True
+            )
+
+        self.assertEqual(status, "completed")
+        self.assertEqual(seen["target"], PLAN_PATH)
+        self.assertEqual(seen["base"].path, PLAN_PATH)
+        self.assertEqual(seen["goal"], "fold in the new requirement")
+        self.assertIn("we agreed on a simpler approach", seen["history"])
+        self.assertIn(("plan", "started"), self._phases())
+        self.assertIn(("goal", "completed"), self._phases())
+
+    def test_resume_with_only_revises_the_plan_and_stops(self):
+        seeded = self._seed_task()
+        layout = resolve_task(
+            _settings(self.agent_dir), "", resume=True, task_id=seeded.task_id
+        )
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            return (
+                RunResult(status=RunStatus.COMPLETED, text="revised"),
+                Plan(path=PLAN_PATH, text="## Steps\n- [ ] first step\n- [ ] second step\n"),
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only", llm_agent_plan_interactive=False
+        )
+        with mock.patch.object(
+            runner_module, "_plan_phase", side_effect=fake_plan_phase
+        ) as plan_phase, mock.patch.object(runner_module, "build_agent") as build_agent:
+            status = runner.run("revise it", task_id=layout.task_id, resume=True)
+
+        self.assertEqual(status, "completed")
+        plan_phase.assert_called_once()
+        build_agent.assert_not_called()
+        self.assertIn(("plan", "started"), self._phases())
+        self.assertIn(("plan", "completed"), self._phases())
+        summaries = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan_summary"
+        ]
+        self.assertEqual(len(summaries), 1)
+        self.assertTrue(summaries[0]["meta"]["revised"])
+        summary_kwargs = self.generate_summary.call_args.kwargs
+        self.assertTrue(summary_kwargs["revised"])
+        self.assertEqual(
+            summary_kwargs["previous_plan"],
+            "## Steps\n- [ ] first step\n- [ ] second step\n",
+        )
+
+
+class InteractivePlanTests(_PhaseRunnerCase):
+    def test_questions_are_asked_and_answers_refine_the_plan(self):
+        questions = [
+            PlanQuestion(
+                question="Which output format?",
+                options=(PlanOption("Markdown", True), PlanOption("CSV")),
+            )
+        ]
+        calls: list[dict[str, Any]] = []
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            calls.append(dict(kwargs))
+            return (
+                RunResult(status=RunStatus.COMPLETED, text="plan"),
+                Plan(path=PLAN_PATH, text="## Steps\n- [ ] first step\n"),
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only",
+            llm_agent_plan_interactive=True,
+            llm_agent_plan_answer_timeout=10,
+        )
+        statuses: list[str] = []
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(
+                    runner_module,
+                    "_generate_plan_questions",
+                    return_value=questions,
+                ):
+            thread = threading.Thread(target=lambda: statuses.append(runner.run("plan it")))
+            thread.start()
+            self.addCleanup(thread.join, 15)
+            card = self._wait_for_event(events.KIND_PLAN_QUESTIONS)
+            self.assertEqual(card["questions"][0]["question"], "Which output format?")
+            self.assertTrue(
+                runner.resolve_plan_answers(
+                    card["nonce"],
+                    [{"question": "Which output format?", "answer": "CSV", "source": "option"}],
+                )
+            )
+            thread.join(10)
+
+        self.assertEqual(statuses, ["completed"])
+        self.assertEqual(len(calls), 2)  # draft, then refinement with the answers
+        refinement = calls[1]
+        self.assertEqual(refinement["target"], PLAN_PATH)
+        self.assertIsNotNone(refinement["base"])
+        self.assertEqual(refinement["answers"][0].answer, "CSV")
+        # Both planner runs get the journal sink so planner messages are visible.
+        self.assertIsNotNone(calls[0]["journal"])
+        self.assertIsNotNone(refinement["journal"])
+        # The phase carries the waiting hint while the card is open, then refining.
+        phases = self._events(events.KIND_PHASE)
+        self.assertTrue(
+            any(
+                phase["label"] == "plan"
+                and phase["status"] == "started"
+                and phase.get("text") == "waiting for your answers"
+                for phase in phases
+            )
+        )
+        self.assertTrue(
+            any(
+                phase["label"] == "plan"
+                and phase["status"] == "started"
+                and phase.get("text") == "refining the plan with your answers"
+                for phase in phases
+            )
+        )
+        summaries = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan_summary"
+        ]
+        self.assertEqual(len(summaries), 1)
+        self.assertTrue(summaries[0]["meta"]["revised"])
+        self.generate_summary.assert_called_once()
+        kwargs = self.generate_summary.call_args.kwargs
+        self.assertTrue(kwargs["revised"])
+        self.assertEqual(kwargs["previous_plan"], "## Steps\n- [ ] first step\n")
+        self.assertEqual(len(self._events(events.KIND_PLAN_QUESTIONS)), 2)
+
+
+class StopDuringPlanningTests(_PhaseRunnerCase):
+    def test_stop_while_waiting_for_plan_answers_ends_the_run_without_a_summary(self):
+        questions = [
+            PlanQuestion(
+                question="Which format?",
+                options=(PlanOption("Markdown", True), PlanOption("CSV")),
+            )
+        ]
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            return (
+                RunResult(status=RunStatus.COMPLETED, text="plan"),
+                Plan(path=PLAN_PATH, text="## Steps\n- [ ] first step\n"),
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only",
+            llm_agent_plan_interactive=True,
+            llm_agent_plan_answer_timeout=60,
+        )
+        statuses: list[str] = []
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(
+                    runner_module, "_generate_plan_questions", return_value=questions
+                ):
+            thread = threading.Thread(target=lambda: statuses.append(runner.run("plan it")))
+            thread.start()
+            self.addCleanup(thread.join, 15)
+            self._wait_for_event(events.KIND_PLAN_QUESTIONS)
+            runner.stop()
+            thread.join(10)
+
+        self.assertEqual(statuses, ["stopped"])
+        self.generate_summary.assert_not_called()
+        phases = self._phases()
+        self.assertIn(("plan", "stopped"), phases)
+        self.assertNotIn(("goal", "started"), phases)
+        self.assertEqual(len(self._events(events.KIND_RUN_STOPPED)), 1)
+        self.assertEqual(self._events(events.KIND_RUN_FINISHED)[0]["status"], "stopped")
+
+    def test_stop_during_the_plan_phase_skips_questions_summary_and_goal(self):
+        runner = self._runner(
+            llm_agent_plan_mode="only",
+            llm_agent_plan_interactive=True,
+            llm_agent_plan_answer_timeout=60,
+        )
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            runner.stop()
+            return (
+                RunResult(status=RunStatus.COMPLETED, text="plan"),
+                Plan(path=PLAN_PATH, text="## Steps\n- [ ] first step\n"),
+            )
+
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(runner_module, "_generate_plan_questions") as questions:
+            status = runner.run("plan it")
+
+        self.assertEqual(status, "stopped")
+        questions.assert_not_called()
+        self.generate_summary.assert_not_called()
+        self.assertEqual(self._events(events.KIND_PLAN_QUESTIONS), [])
+        self.assertEqual(len(self._events(events.KIND_RUN_STOPPED)), 1)
+        self.assertEqual(self._events(events.KIND_RUN_FINISHED)[0]["status"], "stopped")
+
+
+class PlanlessReviewTests(_PhaseRunnerCase):
+    def test_reviewer_runs_without_a_plan_in_a_normal_run(self):
+        seen: list[Any] = []
+
+        def fake_task_review(session: Any, settings: Any, plan: Any, **kwargs: Any) -> list:
+            seen.append(plan)
+            return [
+                (
+                    "Task review",
+                    RunResult(status=RunStatus.COMPLETED, text="goal met", elapsed_ms=1.0),
+                )
+            ]
+
+        runner = self._runner(llm_agent_task_reviewer_mode="review")
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(
+                    llm_client_module, "completion", mock.Mock(return_value=_final())
+                ), \
+                mock.patch.object(runner_module, "_task_review", side_effect=fake_task_review):
+            status = runner.run("do the thing")
+
+        self.assertEqual(status, "completed")
+        self.assertEqual(seen, [None])
+        self.assertIn(("task-review", "started"), self._phases())
+
+    def test_review_only_without_a_plan_reviews_against_the_goal(self):
+        layout = resolve_task(_settings(self.agent_dir), "unplanned task")
+        seen: list[tuple[Any, Any, Any]] = []
+
+        def fake_task_review(session: Any, settings: Any, plan: Any, **kwargs: Any) -> list:
+            seen.append((session, plan, kwargs.get("goal")))
+            return [
+                (
+                    "Task review",
+                    RunResult(status=RunStatus.COMPLETED, text="goal met", elapsed_ms=1.0),
+                )
+            ]
+
+        runner = self._runner(llm_agent_task_reviewer_mode="review")
+        with mock.patch.object(runner_module, "_task_review", side_effect=fake_task_review):
+            status = runner.run("", task_id=layout.task_id, review_only=True)
+
+        self.assertEqual(status, "completed")
+        self.assertEqual(seen[0][0], None)
+        self.assertEqual(seen[0][1], None)
+        self.assertEqual(seen[0][2], "unplanned task")
 
 
 class CompletedRunTests(_PhaseRunnerCase):

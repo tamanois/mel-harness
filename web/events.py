@@ -20,8 +20,9 @@ from collections.abc import Mapping
 from typing import Any
 
 #: Bump when the shape of an event changes in a way an older reader cannot ignore.
-#: 2 adds the ``transcript`` kind (live message appends for the chat view).
-SCHEMA_VERSION = 2
+#: 2 adds the ``transcript`` kind (live message appends for the chat view);
+#: 3 adds the ``plan_questions`` kind (interactive planner clarifying questions).
+SCHEMA_VERSION = 3
 
 KIND_RUN_STARTED = "run_started"
 KIND_PHASE = "phase"
@@ -32,6 +33,7 @@ KIND_CHECKLIST_TICK = "checklist_tick"
 KIND_COMPACTION_START = "compaction_start"
 KIND_COMPACTION_FINISH = "compaction_finish"
 KIND_APPROVAL_REQUIRED = "approval_required"
+KIND_PLAN_QUESTIONS = "plan_questions"
 KIND_RUN_PAUSED = "run_paused"
 KIND_RUN_STOPPED = "run_stopped"
 KIND_RUN_FINISHED = "run_finished"
@@ -50,6 +52,7 @@ ALL_KINDS = frozenset(
         KIND_COMPACTION_START,
         KIND_COMPACTION_FINISH,
         KIND_APPROVAL_REQUIRED,
+        KIND_PLAN_QUESTIONS,
         KIND_RUN_PAUSED,
         KIND_RUN_STOPPED,
         KIND_RUN_FINISHED,

@@ -23,12 +23,14 @@ export interface LiveMessage {
   truncated?: boolean;
 }
 
-/** One live log line, appended from `log` events. */
+/** One log line: live from `log` events (`ts`, unix seconds) or persisted from a
+ *  run log file (`clock` "HH:MM:SS", no `ts`). Levels are normalized uppercase. */
 export interface LogLine {
   level: string;
   text: string;
   logger: string;
   ts: number;
+  clock?: string;
 }
 
 /** One open command-approval card; mirrored by the `approval_required` event. */
@@ -67,6 +69,48 @@ export interface ResolvedApproval {
   decision: string;
 }
 
+/** One option of a planner clarifying question. */
+export interface PlanQuestionOption {
+  text: string;
+  recommended: boolean;
+}
+
+/** One planner clarifying question with its proposed answers. */
+export interface PlanQuestion {
+  question: string;
+  options: PlanQuestionOption[];
+}
+
+/** One open interactive-plan question card; mirrored by the `plan_questions` event. */
+export interface PlanQuestionsCard {
+  nonce: string;
+  questions: PlanQuestion[];
+  timeoutSeconds: number;
+}
+
+export interface RunPhase {
+  label: string;
+  status: string;
+  text?: string;
+}
+
+/** Friendly active label for the status chip and working indicator. */
+export function phaseLabel(phase: RunPhase | null): string {
+  if (!phase) return "";
+  if (phase.status !== "started") return `${phase.label} ${phase.status}`.trim();
+  const label = phase.label.toLowerCase();
+  const text = (phase.text ?? "").toLowerCase();
+  if (label === "plan") {
+    if (text.includes("refin")) return "refining plan";
+    if (text.includes("waiting")) return "waiting for answers";
+    return "planning";
+  }
+  if (label === "goal") return "running";
+  if (label === "reconcile") return "reconciling";
+  if (label === "task-review" || label === "task_review") return "reviewing";
+  return phase.label;
+}
+
 export interface RunState {
   status: RunStatus;
   runId: string;
@@ -80,11 +124,12 @@ export interface RunState {
   stepsTotal: number;
   stepsDone: number;
   nextText: string;
-  phase: { label: string; status: string } | null;
+  phase: RunPhase | null;
   context: ContextInfo | null;
   lastCompaction: CompactionDetail | null;
   approval: ApprovalCard | null;
   resolvedApprovals: ResolvedApproval[];
+  planQuestions: PlanQuestionsCard | null;
   error: string;
   finalText: string;
   events: RunEvent[];
@@ -94,6 +139,8 @@ export interface RunState {
   logs: LogLine[];
   /** True while the SSE connection to the run is open. */
   connected: boolean;
+  /** True when rebuilt from a persisted task summary (no live worker). */
+  hydrated: boolean;
   /** Prefill/decode speed from the terminal `run_finished` (tok/s), if sent. */
   prefillTokPerSec: number | null;
   decodeTokPerSec: number | null;
@@ -116,6 +163,50 @@ function totals(value: unknown): RunState["cumulative"] {
   };
 }
 
+/** Rebuild a display state for a task with no live worker from its persisted summary. */
+export function hydrateRunState(
+  taskId: string,
+  summary: {
+    run_id?: string;
+    status?: string;
+    elapsed_ms?: number | null;
+    iteration?: number;
+    cumulative_usage?: Record<string, number>;
+    steps_done?: number;
+    steps_total?: number;
+    phase?: { label?: string; status?: string; text?: string } | null;
+  },
+): RunState | null {
+  const status = str(summary.status);
+  if (!status || status === "idle") return null;
+  const mapped: RunStatus =
+    status === "completed" || status === "failed" || status === "paused"
+      ? status
+      : "stopped";
+  const rawPhase = summary.phase;
+  const phase: RunPhase | null =
+    rawPhase && typeof rawPhase === "object" && str(rawPhase.label)
+      ? {
+          label: str(rawPhase.label),
+          status: str(rawPhase.status),
+          ...(str(rawPhase.text) ? { text: str(rawPhase.text) } : {}),
+        }
+      : null;
+  return {
+    ...initialRunState(),
+    status: mapped,
+    runId: str(summary.run_id),
+    taskId,
+    iteration: num(summary.iteration) ?? 0,
+    cumulative: totals(summary.cumulative_usage),
+    elapsedMs: num(summary.elapsed_ms),
+    stepsDone: num(summary.steps_done) ?? 0,
+    stepsTotal: num(summary.steps_total) ?? 0,
+    phase,
+    hydrated: true,
+  };
+}
+
 export function initialRunState(): RunState {
   return {
     status: "starting",
@@ -135,12 +226,14 @@ export function initialRunState(): RunState {
     lastCompaction: null,
     approval: null,
     resolvedApprovals: [],
+    planQuestions: null,
     error: "",
     finalText: "",
     events: [],
     messages: [],
     logs: [],
     connected: false,
+    hydrated: false,
     prefillTokPerSec: null,
     decodeTokPerSec: null,
   };
@@ -191,7 +284,7 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
       const logs = [
         ...next.logs,
         {
-          level: typeof ev.level === "string" ? ev.level : "INFO",
+          level: (typeof ev.level === "string" ? ev.level : "INFO").toUpperCase(),
           text: typeof ev.text === "string" ? ev.text : "",
           logger: typeof ev.logger === "string" ? ev.logger : "",
           ts: Number(ev.ts) || 0,
@@ -205,9 +298,12 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
       next.taskId = str(ev.task_id);
       next.goal = str(ev.goal);
       return next;
-    case "phase":
-      next.phase = { label: str(ev.label), status: str(ev.status) };
+    case "phase": {
+      const status = str(ev.status);
+      const text = status === "started" ? str(ev.text) : "";
+      next.phase = { label: str(ev.label), status, ...(text ? { text } : {}) };
       return next;
+    }
     case "loop": {
       const iteration = num(ev.iteration) ?? next.iteration;
       const cumulative = ev.cumulative_usage !== undefined ? totals(ev.cumulative_usage) : next.cumulative;
@@ -256,6 +352,38 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
       const card = approvalCard(ev);
       return card ? { ...next, approval: card } : next;
     }
+    case "plan_questions": {
+      const nonce = str(ev.nonce);
+      if (!nonce) return next;
+      if (ev.resolved === true) {
+        const card =
+          next.planQuestions && next.planQuestions.nonce === nonce ? null : next.planQuestions;
+        return { ...next, planQuestions: card };
+      }
+      const rawQuestions = Array.isArray(ev.questions) ? ev.questions : [];
+      const questions: PlanQuestion[] = rawQuestions.map((item) => {
+        const row = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        const options = Array.isArray(row.options) ? row.options : [];
+        return {
+          question: str(row.question),
+          options: options.map((option) => {
+            const entry = (option && typeof option === "object" ? option : {}) as Record<
+              string,
+              unknown
+            >;
+            return { text: str(entry.text), recommended: entry.recommended === true };
+          }),
+        };
+      });
+      return {
+        ...next,
+        planQuestions: {
+          nonce,
+          questions,
+          timeoutSeconds: num(ev.timeout_seconds) ?? 0,
+        },
+      };
+    }
     case "compaction_start":
       return next;
     case "compaction_finish": {
@@ -295,6 +423,7 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
         error: str(ev.error),
         finalText: str(ev.text),
         approval: null,
+        planQuestions: null,
         prefillTokPerSec: num(ev.prefill_tokens_per_second) ?? next.prefillTokPerSec,
         decodeTokPerSec: num(ev.decode_tokens_per_second) ?? next.decodeTokPerSec,
       };

@@ -80,9 +80,9 @@ export function Composer({
           data-testid="composer-input"
           placeholder={
             mode === "inject-resume"
-              ? "Message the paused agent to resume… (empty + Enter stops it)"
+              ? "Message the paused agent…"
               : running
-                ? "Message the running agent… (empty + Enter stops it)"
+                ? "Message the running agent…"
                 : mode === "create"
                   ? "Describe the task…"
                   : "Continue the conversation…"
@@ -117,6 +117,11 @@ export function Composer({
       {stopping && (
         <span className="composer-note" data-testid="composer-note">
           stopping at the next turn boundary — your snapshot is being saved…
+        </span>
+      )}
+      {!stopping && (running || mode === "inject-resume") && (
+        <span className="composer-note" data-testid="composer-stop-hint">
+          empty box + Enter stops the run
         </span>
       )}
     </div>

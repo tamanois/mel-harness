@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { RunEvent } from "./events";
-import { applyEvent, initialRunState, withConnected, MAX_LOGS, MAX_MESSAGES } from "./state";
+import {
+  applyEvent,
+  hydrateRunState,
+  initialRunState,
+  phaseLabel,
+  withConnected,
+  MAX_LOGS,
+  MAX_MESSAGES,
+} from "./state";
 
 function ev(type: string, fields: Record<string, unknown> = {}): RunEvent {
-  return { v: 2, type, run_id: "run-1", ts: 1, ...fields } as RunEvent;
+  return { v: 3, type, run_id: "run-1", ts: 1, ...fields } as RunEvent;
 }
 
 describe("applyEvent", () => {
@@ -34,11 +42,36 @@ describe("applyEvent", () => {
     expect(state.compactions).toBe(1);
   });
 
-  it("tracks the current phase", () => {
-    let state = applyEvent(initialRunState(), ev("phase", { label: "plan", status: "started" }));
-    expect(state.phase).toEqual({ label: "plan", status: "started" });
-    state = applyEvent(state, ev("phase", { label: "goal", status: "completed" }));
+  it("tracks the current phase and its active hint text", () => {
+    let state = applyEvent(
+      initialRunState(),
+      ev("phase", { label: "plan", status: "started", text: "waiting for your answers" }),
+    );
+    expect(state.phase).toEqual({
+      label: "plan",
+      status: "started",
+      text: "waiting for your answers",
+    });
+    state = applyEvent(
+      state,
+      ev("phase", { label: "goal", status: "completed", text: "huge final plan" }),
+    );
+    // Completed phase text is not kept: it can be the whole plan document.
     expect(state.phase).toEqual({ label: "goal", status: "completed" });
+  });
+
+  it("maps active phases to friendly labels", () => {
+    expect(phaseLabel({ label: "plan", status: "started" })).toBe("planning");
+    expect(
+      phaseLabel({ label: "plan", status: "started", text: "waiting for your answers" }),
+    ).toBe("waiting for answers");
+    expect(
+      phaseLabel({ label: "plan", status: "started", text: "refining the plan with your answers" }),
+    ).toBe("refining plan");
+    expect(phaseLabel({ label: "goal", status: "started" })).toBe("running");
+    expect(phaseLabel({ label: "task-review", status: "started" })).toBe("reviewing");
+    expect(phaseLabel({ label: "plan", status: "completed" })).toBe("plan completed");
+    expect(phaseLabel(null)).toBe("");
   });
 
   it("keeps the measured context from a loop event", () => {
@@ -197,5 +230,79 @@ describe("applyEvent", () => {
     const state = initialRunState();
     expect(withConnected(state, false)).toBe(state);
     expect(withConnected(withConnected(state, true), true).connected).toBe(true);
+  });
+
+  it("opens and clears the interactive-plan question card", () => {
+    let state = applyEvent(
+      initialRunState(),
+      ev("plan_questions", {
+        nonce: "q1",
+        timeout_seconds: 120,
+        questions: [
+          {
+            question: "Which format?",
+            options: [
+              { text: "Markdown", recommended: true },
+              { text: "CSV", recommended: false },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(state.planQuestions).toEqual({
+      nonce: "q1",
+      timeoutSeconds: 120,
+      questions: [
+        {
+          question: "Which format?",
+          options: [
+            { text: "Markdown", recommended: true },
+            { text: "CSV", recommended: false },
+          ],
+        },
+      ],
+    });
+    state = applyEvent(state, ev("plan_questions", { nonce: "q1", resolved: true, answers: [] }));
+    expect(state.planQuestions).toBeNull();
+  });
+});
+
+describe("hydrateRunState", () => {
+  it("rebuilds a terminal run summary for the status strip", () => {
+    const state = hydrateRunState("t-1", {
+      run_id: "run-1",
+      status: "completed",
+      elapsed_ms: 4200,
+      iteration: 3,
+      cumulative_usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      steps_done: 1,
+      steps_total: 2,
+    });
+    expect(state).toMatchObject({
+      status: "completed",
+      runId: "run-1",
+      taskId: "t-1",
+      elapsedMs: 4200,
+      iteration: 3,
+      stepsDone: 1,
+      stepsTotal: 2,
+      messages: [],
+      hydrated: true,
+    });
+    expect(state?.cumulative.total_tokens).toBe(120);
+  });
+
+  it("carries the persisted phase into the hydrated state", () => {
+    const state = hydrateRunState("t-1", {
+      run_id: "run-1",
+      status: "completed",
+      phase: { label: "plan", status: "completed" },
+    });
+    expect(state?.phase).toEqual({ label: "plan", status: "completed" });
+  });
+
+  it("maps an aborted run to stopped and an idle task to no state", () => {
+    expect(hydrateRunState("t-1", { status: "aborted" })?.status).toBe("stopped");
+    expect(hydrateRunState("t-1", { status: "idle" })).toBeNull();
   });
 });

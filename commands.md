@@ -72,8 +72,9 @@ plan it bound to) and `.agent-dir/tasks/<id>/runtime/runs/<run_id>.json` (the ou
 # Execute the plan already on disk (no planner call).
 .venv/bin/python cli/run_agent.py --plan-mode existing
 
-# Ask the planner clarifying questions before executing (needs a TTY).
-.venv/bin/python cli/run_agent.py --goal "<goal>" --plan-mode auto --llm-agent-plan-interactive true
+# Interactive planning is on by default: the planner asks clarifying questions (a
+# card in the web UI; stdin prompts on a TTY) and replans once with the answers.
+# Disable it per run with --llm-agent-plan-interactive false.
 ```
 
 ## Resume
@@ -88,12 +89,20 @@ plan it bound to) and `.agent-dir/tasks/<id>/runtime/runs/<run_id>.json` (the ou
 # Continue with a new goal; the original is kept in the manifest.
 .venv/bin/python cli/run_agent.py --resume --task-id <id> --goal "<new goal>"
 
-# Regenerate the plan and then continue.
+# Revise the existing plan using the prior conversation and the new goal, then continue.
+.venv/bin/python cli/run_agent.py --resume --task-id <id> --goal "<new goal>" --plan-mode auto
+
+# Revise the plan and stop (no execution).
+.venv/bin/python cli/run_agent.py --resume --task-id <id> --goal "<new goal>" --plan-mode only
+
+# Regenerate the plan and then continue (plan mode off).
 .venv/bin/python cli/run_agent.py --resume --task-id <id> --replan
 ```
 
 A resumed run prints the original goal and how the previous run ended, then points the executor at
-the plan, the state file, the evidence directory and the unverified transcript tail.
+the plan, the state file, the evidence directory and the unverified transcript tail. With plan mode
+`only`/`auto` the planner revises the same plan file from the existing plan, the prior conversation
+(`LLM_AGENT_PLAN_HISTORY_CHARS`) and the new goal.
 
 ## Review an executed task
 

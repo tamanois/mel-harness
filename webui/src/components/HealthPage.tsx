@@ -49,11 +49,22 @@ export function HealthPage({ onBack }: { onBack: () => void }) {
           ← back
         </button>
         <h2>Health</h2>
+        <button
+          type="button"
+          className="link"
+          data-testid="health-deps-link"
+          onClick={() => {
+            window.location.hash = "#/dependencies";
+          }}
+        >
+          dependencies →
+        </button>
         <span className={`health-badge ${health.ok ? "health-ok" : "health-bad"}`} data-testid="health-badge">
           {health.ok ? "ok" : "unhealthy"}
         </span>
       </header>
       <dl className="health-facts" data-testid="health-facts">
+        <Row label="name" value={health.name || "—"} />
         <Row label="model" value={health.model || "—"} />
         <Row label="api_base" value={health.api_base || "default"} />
         <Row label="api_key" value={health.api_key_set ? "set" : "not set"} />

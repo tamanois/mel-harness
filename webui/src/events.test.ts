@@ -7,7 +7,7 @@ function ev(type: string, fields: Record<string, unknown> = {}) {
 
 describe("isEvent", () => {
   it("accepts every known kind", () => {
-    for (const kind of ["run_started", "phase", "message", "transcript", "loop", "checklist_tick", "compaction_start", "compaction_finish", "approval_required", "run_paused", "run_stopped", "run_finished", "log"]) {
+    for (const kind of ["run_started", "phase", "message", "transcript", "loop", "checklist_tick", "compaction_start", "compaction_finish", "approval_required", "plan_questions", "run_paused", "run_stopped", "run_finished", "log"]) {
       expect(isEvent(ev(kind))).toBe(true);
     }
   });

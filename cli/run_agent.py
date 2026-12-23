@@ -902,11 +902,13 @@ def build_planner_session(
     skills: SkillStore | None = None,
     on_loop: Callable[[LoopProgress], None] | None = None,
     on_message: Callable[[str, Sequence[str]], None] | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset.
 
     ``on_loop``/``on_message`` replace the console observers so a web run can
-    stream the planner's turns as events instead of printing them.
+    stream the planner's turns as events instead of printing them; ``journal``
+    mirrors the planner's assistant/tool messages into the task transcript.
     """
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
     # Delegation tools reach the planner only when their wiring can work: browser_explore
@@ -943,6 +945,7 @@ def build_planner_session(
         on_loop=on_loop if on_loop is not None else (_print_loop if show_loop else None),
         on_message=on_message if on_message is not None else _message_observer(show_loop),
         on_compaction_event=_print_compaction_event,
+        journal=journal,
     )
 
 
@@ -1047,6 +1050,9 @@ def _run_evidence(
     for message in messages:
         role = str(message.get("role", ""))
         if role == "system":
+            continue
+        meta = message.get("meta")
+        if isinstance(meta, Mapping) and meta.get("kind") in {"plan", "plan_summary"}:
             continue
         content = message.get("content")
         if isinstance(content, str) and content.strip():
@@ -1271,10 +1277,12 @@ def _plan_phase(
     target: str | None = None,
     base: planner.Plan | None = None,
     answers: Sequence[planner.PlanAnswer] | None = None,
+    history: str = "",
     global_memory: GlobalMemory | None = None,
     skills: SkillStore | None = None,
     on_loop: Callable[[LoopProgress], None] | None = None,
     on_message: Callable[[str, Sequence[str]], None] | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -1282,7 +1290,9 @@ def _plan_phase(
     it is omitted a new, goal-named path is generated. ``base`` is the plan a replan
     revises: its text and progress frame the prompt, and a file the planner did not
     rewrite is treated as stale rather than accepted as the answer. ``on_loop`` and
-    ``on_message`` replace the console observers (a web run streams them as events).
+    ``on_message`` replace the console observers (a web run streams them as events);
+    ``journal`` tags and mirrors the planner's assistant/tool messages as plan
+    transcript entries.
 
     The plan is ``None`` when planning failed or produced nothing usable: a broken
     plan phase must not fail an otherwise viable run, so the caller continues
@@ -1301,12 +1311,13 @@ def _plan_phase(
     elif base is not None:
         done, total, next_step = planner.plan_progress(sandbox, base.state)
         prompt = planner.replan_prompt(
-            goal, base.text, done=done, total=total, next_step=next_step
+            goal, base.text, done=done, total=total, next_step=next_step, history=history
         )
     else:
         # The goal is framed so its own instructions read as work to plan, not orders to
         # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
-        prompt = planner.planner_prompt(goal)
+        prompt = planner.planner_prompt(goal, history=history)
+    tagged_journal = planner.tag_plan_entries(journal)
     session = build_planner_session(
         settings,
         target,
@@ -1315,8 +1326,13 @@ def _plan_phase(
         skills=skills,
         on_loop=on_loop,
         on_message=on_message,
+        journal=tagged_journal,
     )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
+    if tagged_journal is not None and run.text is not None:
+        # The tool loop journals tool turns only; mirror the planner's final answer
+        # (its plan) like the executor's final assistant message.
+        tagged_journal({"role": "assistant", "content": run.text})
     _report(run, show_text=report_text)
 
     if run.status is not RunStatus.COMPLETED:
@@ -1335,6 +1351,87 @@ def _plan_phase(
 
     print(f"plan saved to {plan.path}")
     return run, plan
+
+
+def _generate_plan_summary(
+    settings: Settings,
+    goal: str,
+    plan: planner.Plan,
+    *,
+    revised: bool = False,
+    history: str = "",
+    previous_plan: str = "",
+) -> str:
+    """Ask the planner model for a concise summary of the final plan.
+
+    This is a fresh, tool-less call on the planner settings with the full plan, the
+    user goal/request and the available context (prior conversation and, for a
+    revision, the previous plan).
+    """
+    client = LLMClient(planner_settings(settings))
+    result = client.complete(
+        messages=[
+            {
+                "role": "user",
+                "content": planner.summary_prompt(
+                    goal,
+                    plan.text,
+                    plan_path=plan.path,
+                    revised=revised,
+                    history=history,
+                    previous_plan=previous_plan,
+                ),
+            }
+        ]
+    )
+    return planner.strip_fences(result.text or "").strip()
+
+
+def _record_plan_summary(
+    settings: Settings,
+    journal: Callable[[Mapping[str, Any]], None] | None,
+    goal: str,
+    plan: planner.Plan,
+    *,
+    revised: bool = False,
+    history: str = "",
+    previous_plan: str = "",
+) -> None:
+    """Print the planner-written summary and mirror it into the journal.
+
+    The summary is optional: a failed or empty model response logs a WARNING and
+    skips printing/journaling instead of failing the plan.
+    """
+    try:
+        text = _generate_plan_summary(
+            settings,
+            goal,
+            plan,
+            revised=revised,
+            history=history,
+            previous_plan=previous_plan,
+        )
+    except Exception as exc:  # noqa: BLE001 - the summary must never fail the plan
+        LOGGER.warning("planning summary unavailable: %s", exc)
+        return
+    text = text.strip()
+    if not text:
+        LOGGER.warning("planning summary unavailable: the planner returned no summary")
+        return
+    print(f"\nplanning summary\n{text}\n")
+    if journal is not None:
+        journal(
+            {
+                "role": "assistant",
+                "content": text,
+                "meta": {
+                    "kind": "plan_summary",
+                    "label": "planning summary",
+                    "plan_file": plan.path,
+                    "revised": revised,
+                },
+            }
+        )
 
 
 def _generate_plan_questions(
@@ -1380,6 +1477,28 @@ def _prompt_reader(timeout: int) -> Callable[[str], str]:
     return read
 
 
+def _recommended_option(question: planner.PlanQuestion) -> int:
+    """1-based index of the recommended option (first option when none is marked)."""
+    return next(
+        (
+            index
+            for index, option in enumerate(question.options, start=1)
+            if option.recommended
+        ),
+        1,
+    )
+
+
+def _recommended_answer(question: planner.PlanQuestion) -> planner.PlanAnswer:
+    chosen = question.options[_recommended_option(question) - 1]
+    return planner.PlanAnswer(
+        question=question.question,
+        answer=chosen.text,
+        source="recommended",
+        changed=False,
+    )
+
+
 def _collect_answers(
     questions: Sequence[planner.PlanQuestion],
     *,
@@ -1388,31 +1507,33 @@ def _collect_answers(
 ) -> list[planner.PlanAnswer]:
     """Prompt for one answer per question on stdin.
 
-    Blank accepts the recommended option, a valid option number selects it, and
-    ``=text`` (or any other non-empty text) is a custom answer. A question left
-    unanswered for ``timeout`` seconds also accepts the recommended option. EOF stops
-    the questionnaire and keeps the answers already given.
+    Blank accepts the recommended option (or keeps a previously chosen answer when
+    revisiting a question), a valid option number selects it, ``=text`` (or any other
+    non-empty text) is a custom answer, and ``b``/``back`` returns to the previous
+    question with its answer kept. A question left unanswered for ``timeout`` seconds
+    also accepts the recommended option. EOF stops the questionnaire and keeps the
+    answers already given.
     """
-    answers: list[planner.PlanAnswer] = []
+    draft: list[planner.PlanAnswer | None] = [None] * len(questions)
     total = len(questions)
+    position = 0
     ask = input_fn or _prompt_reader(timeout)
-    for position, question in enumerate(questions, start=1):
-        print(f"\nQ{position}/{total}: {question.question}")
-        recommended = next(
-            (
-                index
-                for index, option in enumerate(question.options, start=1)
-                if option.recommended
-            ),
-            1,
-        )
+    while position < total:
+        question = questions[position]
+        print(f"\nQ{position + 1}/{total}: {question.question}")
+        recommended = _recommended_option(question)
         for index, option in enumerate(question.options, start=1):
             marker = "  (recommended)" if index == recommended else ""
             print(f"  {index}. {option.text}{marker}")
+        previous = draft[position]
+        if previous is not None:
+            print(f"  current answer: {previous.answer}")
         hint = (
             "  Enter a number, press Enter for the recommended option, "
             "or type = followed by your own answer."
         )
+        if position > 0:
+            hint += " Type b to go back to the previous question."
         if timeout > 0:
             hint += f" Times out in {timeout}s and takes the recommended option."
         print(hint)
@@ -1423,78 +1544,62 @@ def _collect_answers(
             LOGGER.warning(
                 "interactive plan: no answer to question %d/%d within %ds; "
                 "taking the recommended option",
-                position,
+                position + 1,
                 total,
                 timeout,
             )
             print(f"  timed out: taking the recommended option ({chosen.text})")
-            answers.append(
-                planner.PlanAnswer(
-                    question=question.question,
-                    answer=chosen.text,
-                    source="recommended",
-                    changed=False,
-                )
-            )
+            draft[position] = _recommended_answer(question)
+            position += 1
             continue
         except EOFError:
             print()
             break
 
         value = raw.strip()
+        lowered = value.lower()
+        if lowered in {"b", "back"}:
+            if position > 0:
+                print("  back to the previous question.")
+                position -= 1
+            else:
+                print("  no previous question.")
+            continue
         if not value:
-            chosen = question.options[recommended - 1]
-            answers.append(
-                planner.PlanAnswer(
-                    question=question.question,
-                    answer=chosen.text,
-                    source="recommended",
-                    changed=False,
-                )
-            )
+            draft[position] = previous or _recommended_answer(question)
+            position += 1
             continue
         if value.startswith("="):
             custom = value[1:].strip()
             if custom:
-                answers.append(
-                    planner.PlanAnswer(
-                        question=question.question,
-                        answer=custom,
-                        source="custom",
-                        changed=True,
-                    )
+                draft[position] = planner.PlanAnswer(
+                    question=question.question,
+                    answer=custom,
+                    source="custom",
+                    changed=True,
                 )
             else:
-                chosen = question.options[recommended - 1]
-                answers.append(
-                    planner.PlanAnswer(
-                        question=question.question,
-                        answer=chosen.text,
-                        source="recommended",
-                        changed=False,
-                    )
-                )
+                draft[position] = previous or _recommended_answer(question)
+            position += 1
             continue
         if value.isdigit() and 1 <= int(value) <= len(question.options):
             option = question.options[int(value) - 1]
-            answers.append(
-                planner.PlanAnswer(
-                    question=question.question,
-                    answer=option.text,
-                    source="option",
-                    changed=not option.recommended,
-                )
-            )
-            continue
-        answers.append(
-            planner.PlanAnswer(
+            draft[position] = planner.PlanAnswer(
                 question=question.question,
-                answer=value,
-                source="custom",
-                changed=True,
+                answer=option.text,
+                source="option",
+                changed=not option.recommended,
             )
+            position += 1
+            continue
+        draft[position] = planner.PlanAnswer(
+            question=question.question,
+            answer=value,
+            source="custom",
+            changed=True,
         )
-    return answers
+        position += 1
+    return [answer for answer in draft if answer is not None]
 
 
 def _interactive_plan_refinement(
@@ -1506,6 +1611,7 @@ def _interactive_plan_refinement(
     report_text: bool = False,
     global_memory: GlobalMemory | None = None,
     skills: SkillStore | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> planner.Plan | None:
     """Ask up to N questions about the draft and replan once with the answers.
 
@@ -1517,7 +1623,7 @@ def _interactive_plan_refinement(
     recommendation can differ from what the draft already chose.
     """
     if not sys.stdin.isatty():
-        LOGGER.warning("interactive plan skipped: stdin is not a TTY")
+        LOGGER.info("interactive plan skipped: stdin is not a TTY")
         return None
 
     LOGGER.info(
@@ -1558,6 +1664,7 @@ def _interactive_plan_refinement(
         answers=answers,
         global_memory=global_memory,
         skills=skills,
+        journal=journal,
     )
     if refined is None:
         LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
@@ -1677,7 +1784,7 @@ def _task_review_fields(settings: Settings) -> dict[str, Any]:
 def _task_review(
     session: ChatSession | None,
     settings: Settings,
-    plan: planner.Plan,
+    plan: planner.Plan | None,
     *,
     task_root: str | Path | None,
     fields: dict[str, Any],
@@ -1689,19 +1796,24 @@ def _task_review(
     on_loop: Callable[[LoopProgress], None] | None = None,
     on_message: Callable[[str, Sequence[str]], None] | None = None,
 ) -> list[tuple[str, RunResult]]:
-    """Verify the finished plan with the task reviewer, optionally fixing and re-verifying.
+    """Verify the finished work with the task reviewer, optionally fixing and re-verifying.
 
-    The reviewer is a plain, read-only agent: it checks every checklist item against the
-    evidence — unticking unproven ticks — and answers in plain prose. ``review`` mode
-    audits once and reports; an incomplete state is left as-is by design. ``fix`` mode
-    feeds that prose back to the executor and re-verifies, up to
+    With a plan whose state has steps the reviewer is a plain, read-only agent: it checks
+    every checklist item against the evidence — unticking unproven ticks — and answers in
+    plain prose. Without a plan (or with an empty state) it audits the task against the
+    goal instead and has no checklist to change, so that review is a single pass.
+    ``review`` mode audits once and reports; an incomplete state is left as-is by design.
+    ``fix`` mode feeds that prose back to the executor and re-verifies, up to
     ``llm_agent_task_reviewer_max_rounds``. A non-completed review or aborted fix turn
     falls back to the deterministic reconciliation, so ticks are never lost.
     """
     sandbox = _plan_sandbox(settings, task_root)
-    _done, total, _ = planner.plan_progress(sandbox, plan.state)
-    if not total:
-        return []
+    _done, total, _ = (
+        planner.plan_progress(sandbox, plan.state) if plan is not None else (0, 0, None)
+    )
+    has_plan = plan is not None and total > 0
+    plan_target = plan.path if has_plan and plan is not None else ""
+    state_target = plan.state if has_plan and plan is not None else ""
 
     file_tools = FileTools(
         settings.llm_agent_dir,
@@ -1731,15 +1843,15 @@ def _task_review(
     try:
         agent = task_reviewer_agent.build_task_reviewer(
             settings,
-            plan_target=plan.path,
-            state_target=plan.state,
+            plan_target=plan_target,
+            state_target=state_target,
             evidence_target=evidence_target,
             task_root=task_root,
             extra_toolsets=tuple(extras),
         )
     except Exception as exc:  # noqa: BLE001 - a broken reviewer must not fail the run
         LOGGER.warning("task reviewer could not be built (%s); using reconciliation", exc)
-        if session is None:
+        if session is None or not has_plan or plan is None:
             return []
         reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
         return [("reconcile", reconciled)] if reconciled is not None else []
@@ -1756,9 +1868,15 @@ def _task_review(
     needs_reconcile = False
 
     def review(label: str) -> tuple[bool, RunResult]:
-        current, current_total, _ = planner.plan_progress(sandbox, plan.state)
-        total_now = current_total or total
-        print(f"task review ({label}): {current}/{total_now} steps ticked, verifying")
+        if has_plan and plan is not None:
+            current, current_total, _ = planner.plan_progress(sandbox, plan.state)
+            total_now = current_total or total
+            print(f"task review ({label}): {current}/{total_now} steps ticked, verifying")
+            banner = f"task review: {current}/{total_now} steps ticked"
+        else:
+            current, current_total, total_now = 0, 0, 0
+            print(f"task review ({label}): verifying against the goal")
+            banner = "task review: verifying against the goal"
         if evidence_messages is None:
             # Normal run: the executor transcript, which grows with each fix turn.
             messages = session.history if session is not None else []
@@ -1768,11 +1886,11 @@ def _task_review(
             if session is not None:
                 messages = [*messages, *session.history]
         prompt = task_reviewer_agent.task_review_prompt(
-            plan.path,
-            plan.state,
+            plan_target,
+            state_target,
             evidence_target=evidence_target,
             done=current,
-            total=current_total or total,
+            total=current_total or total_now,
             evidence=_run_evidence(messages),
             goal=goal,
         )
@@ -1792,10 +1910,14 @@ def _task_review(
             prompt,
             label=label,
             fields=_task_review_fields(settings),
-            banner=f"task review: {current}/{current_total or total} steps ticked",
+            banner=banner,
         )
         _report(run)
         phases.append((label, run))
+        if not has_plan or plan is None:
+            print(f"task review ({label}) done: {run.status.value}")
+            # No checklist to verify: a single audit pass is the whole review.
+            return True, run
         after, total_after = checklist_status(sandbox, plan.state)
         changed = after - current
         print(
@@ -1835,15 +1957,21 @@ def _task_review(
             break
         complete, review_run = review(f"review-{round_number + 1}")
 
-    if session is not None and (
-        review_run.status is not RunStatus.COMPLETED or needs_reconcile
+    if (
+        session is not None
+        and has_plan
+        and plan is not None
+        and (review_run.status is not RunStatus.COMPLETED or needs_reconcile)
     ):
         # The audit failed (or a fix turn aborted): recover whatever ticks are provable.
         reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
         if reconciled is not None:
             phases.append(("reconcile", reconciled))
 
-    after, total_after = checklist_status(sandbox, plan.state)
+    if has_plan and plan is not None:
+        after, total_after = checklist_status(sandbox, plan.state)
+    else:
+        after, total_after = 0, 0
     LOGGER.info("plan task review done=%d/%d", after, total_after)
     return phases
 
@@ -2084,11 +2212,17 @@ def _run_goal(
             prior_runs[-1] if prior_runs else None
         )
 
-        # Resume continues the task it points at: reuse the plan it already has, or
-        # regenerate it only when --replan is set. A plain --resume never invents a
-        # second plan, whatever the plan mode says.
+        # Resume revises the task's plan when --replan is set or the plan mode asks for
+        # planning (only/auto), using the existing plan, the prior conversation and the
+        # new goal as the base; otherwise it reuses the plan as-is. A fresh task always
+        # plans from scratch for only/auto.
+        plan_history = ""
         if resume:
             evidence_messages = read_journal(container_sandbox, journal_directory)
+            plan_history = planner.conversation_digest(
+                evidence_messages,
+                total_chars=workspace_settings.llm_agent_plan_history_chars,
+            )
             plan = _load_existing_plan(
                 workspace_settings,
                 task_root=layout.storage,
@@ -2096,32 +2230,51 @@ def _run_goal(
             )
             if plan is not None:
                 plan.state = planner.plan_state_path(plan.path)
-                if replan:
+                if replan or mode in ("only", "auto"):
                     base = plan
-                    plan_run, plan = _plan_phase(
+                    plan_run, revised_plan = _plan_phase(
                         workspace_settings,
                         goal,
                         report_text=mode == "only",
                         task_root=layout.storage,
                         target=base.path,
                         base=base,
+                        history=plan_history,
                         global_memory=global_memory,
                         skills=skills,
+                        journal=journal.append if journal is not None else None,
                     )
-                    if plan is None:
+                    if revised_plan is None:
                         # Planning failed: the existing plan is still valid, so keep it.
-                        LOGGER.warning("replan failed; continuing with the existing plan")
+                        LOGGER.warning(
+                            "plan revision failed; continuing with the existing plan"
+                        )
                         plan = base
-                    if workspace_settings.llm_agent_plan_interactive:
-                        plan = _interactive_plan_refinement(
+                    else:
+                        plan = revised_plan
+                        refined_plan = None
+                        if workspace_settings.llm_agent_plan_interactive:
+                            refined_plan = _interactive_plan_refinement(
+                                workspace_settings,
+                                goal,
+                                plan,
+                                task_root=layout.storage,
+                                report_text=mode == "only",
+                                global_memory=global_memory,
+                                skills=skills,
+                                journal=journal.append if journal is not None else None,
+                            )
+                            if refined_plan is not None:
+                                plan = refined_plan
+                        _record_plan_summary(
                             workspace_settings,
+                            journal.append if journal is not None else None,
                             goal,
                             plan,
-                            task_root=layout.storage,
-                            report_text=mode == "only",
-                            global_memory=global_memory,
-                            skills=skills,
-                        ) or plan
+                            revised=True,
+                            history=plan_history,
+                            previous_plan=base.text,
+                        )
                     if mode == "only":
                         state = planner.plan_state_path(plan.path)
                         bind_plan_to_manifest(layout, plan.path, state)
@@ -2132,10 +2285,6 @@ def _run_goal(
                         )
                         status = "completed"
                         return 0
-                elif mode in ("only", "auto"):
-                    LOGGER.warning(
-                        "plan mode %s ignored while resuming: reusing the existing plan", mode
-                    )
             else:
                 # No plan to resume: an explicit --replan has nothing to regenerate.
                 if replan:
@@ -2213,11 +2362,15 @@ def _run_goal(
                     goal,
                     report_text=mode == "only",
                     task_root=layout.storage,
+                    history=plan_history,
                     global_memory=global_memory,
                     skills=skills,
+                    journal=journal.append if journal is not None else None,
                 )
+                draft_plan = plan
+                refined_plan = None
                 if plan is not None and workspace_settings.llm_agent_plan_interactive:
-                    plan = _interactive_plan_refinement(
+                    refined_plan = _interactive_plan_refinement(
                         workspace_settings,
                         goal,
                         plan,
@@ -2225,7 +2378,24 @@ def _run_goal(
                         report_text=mode == "only",
                         global_memory=global_memory,
                         skills=skills,
-                    ) or plan
+                        journal=journal.append if journal is not None else None,
+                    )
+                    if refined_plan is not None:
+                        plan = refined_plan
+                if plan is not None:
+                    _record_plan_summary(
+                        workspace_settings,
+                        journal.append if journal is not None else None,
+                        goal,
+                        plan,
+                        revised=refined_plan is not None,
+                        history=plan_history,
+                        previous_plan=(
+                            draft_plan.text
+                            if draft_plan is not None and refined_plan is not None
+                            else ""
+                        ),
+                    )
                 if mode == "only":
                     if plan is None:
                         status = "failed"
@@ -2293,13 +2463,14 @@ def _run_goal(
         _report(run)
 
         plan_phases: list[tuple[str, RunResult]] = []
-        if plan is not None and run.status is RunStatus.COMPLETED:
+        if run.status is RunStatus.COMPLETED:
             if workspace_settings.llm_agent_task_reviewer_mode == "off":
-                reconciled = _reconcile(
-                    session, workspace_settings, plan, task_root=layout.storage, fields=fields
-                )
-                if reconciled is not None:
-                    plan_phases.append(("reconcile", reconciled))
+                if plan is not None:
+                    reconciled = _reconcile(
+                        session, workspace_settings, plan, task_root=layout.storage, fields=fields
+                    )
+                    if reconciled is not None:
+                        plan_phases.append(("reconcile", reconciled))
             else:
                 plan_phases = _task_review(
                     session,
@@ -2385,23 +2556,15 @@ def _review_only(
             task_root=layout.storage,
             target=manifest.plan_file if manifest is not None else "",
         )
-        if plan is None:
-            status = "failed"
-            return 2
-        plan.state = planner.plan_state_path(plan.path)
-
         sandbox = _plan_sandbox(workspace_settings, layout.storage)
-        _done, total, _ = planner.plan_progress(sandbox, plan.state)
-        if not total:
-            print(
-                f"error: no plan state with steps for task {layout.task_id!r} ({plan.state!r})",
-                file=sys.stderr,
+        if plan is not None:
+            plan.state = planner.plan_state_path(plan.path)
+            print(f"plan state {plan.state}")
+            _report_plan_status(workspace_settings, plan, task_root=layout.storage)
+        else:
+            LOGGER.info(
+                "task %s has no plan; reviewing against the goal and journals", layout.task_id
             )
-            status = "failed"
-            return 2
-
-        print(f"plan state {plan.state}")
-        _report_plan_status(workspace_settings, plan, task_root=layout.storage)
 
         container_sandbox = PathSandbox(settings.llm_agent_dir)
         journal_directory = (
@@ -2424,18 +2587,27 @@ def _review_only(
         if settings.llm_agent_task_reviewer_mode == "fix":
             # Fix mode needs an executor to continue the work: build one without the goal
             # turn, so the reviewer's feedback lands on a session that has the plan in view.
-            done, total, next_step = planner.plan_progress(sandbox, plan.state)
-            session = build_session(
-                workspace_settings,
-                extra_instructions=planner.plan_instructions(
+            extra_instructions = ""
+            protected: tuple[str, ...] = ()
+            state_target = ""
+            context_notes: tuple[str, ...] = ()
+            if plan is not None:
+                done, total, next_step = planner.plan_progress(sandbox, plan.state)
+                extra_instructions = planner.plan_instructions(
                     plan.path, plan.state, done=done, total=total, next_step=next_step
-                ),
-                protected_paths=(plan.state,),
-                state_target=plan.state,
-                context_notes=(
+                )
+                protected = (plan.state,)
+                state_target = plan.state
+                context_notes = (
                     f"Authoritative plan: {plan.path}",
                     f"Live progress: {plan.state}",
-                ),
+                )
+            session = build_session(
+                workspace_settings,
+                extra_instructions=extra_instructions,
+                protected_paths=protected,
+                state_target=state_target,
+                context_notes=context_notes,
                 memory_store=memory_store,
                 global_memory=global_memory,
                 skills=skills,
@@ -2458,7 +2630,8 @@ def _review_only(
             goal=goal,
         )
 
-        _report_plan_status(workspace_settings, plan, task_root=layout.storage)
+        if plan is not None:
+            _report_plan_status(workspace_settings, plan, task_root=layout.storage)
         if not phases:
             status = "failed"
             return 1
