@@ -283,8 +283,8 @@ class TaskReviewerBuildTests(_SettingsCase):
         state = agent.handlers["read_file"](".task/plans/plan.state.md")
         report = agent.handlers["read_file"]("report.md")
 
-        self.assertIn("one", state["content"])
-        self.assertIn("done", report["content"])
+        self.assertIn("one", state)
+        self.assertIn("done", report)
 
 
 class TaskReviewPromptTests(unittest.TestCase):

@@ -8,6 +8,13 @@ from typing import Any
 
 from tools.files import operations
 from tools.files.paths import FullSandbox, PathSandbox
+from tools.files.render import (
+    render_edit_receipt,
+    render_list_files,
+    render_read_window,
+    render_search_content,
+    render_search_names,
+)
 from tools.files.router import RoutedSandbox
 from tools.files.schemas import TOOL_SCHEMAS
 from tools.files.search import search_content, search_names
@@ -105,10 +112,10 @@ class FileTools:
 
     def _handler_map(self) -> dict[str, Callable[..., Any]]:
         return {
-            "list_files": self.list_files,
-            "search_names": self.search_names,
-            "search_content": self.search_content,
-            "read_file": self.read_file,
+            "list_files": self.list_files_for_model,
+            "search_names": self.search_names_for_model,
+            "search_content": self.search_content_for_model,
+            "read_file": self.read_file_for_model,
             "write_file": self.write_file,
             "edit_file": self.edit_file,
             "create_directory": self.create_directory,
@@ -117,24 +124,48 @@ class FileTools:
         }
 
     def list_files(self, path: str = ".", recursive: bool = False) -> dict[str, Any]:
-        """List entries under ``path`` without escaping symlinked directories."""
+        """List entries under ``path`` as structured data (web API, skills)."""
         return operations.list_files(self.sandbox, path, recursive)
+
+    def list_files_for_model(self, path: str = ".", recursive: bool = False) -> str:
+        """List entries as compact text for the model."""
+        return render_list_files(operations.list_files(self.sandbox, path, recursive))
 
     def search_names(
         self, query: str, path: str = ".", max_results: int = 50, match: str = "substring"
     ) -> dict[str, Any]:
-        """Search file and directory names by substring or shell-style glob."""
+        """Search file and directory names as structured data."""
         return search_names(self.sandbox, query, path, max_results, match)
+
+    def search_names_for_model(
+        self, query: str, path: str = ".", max_results: int = 50, match: str = "substring"
+    ) -> str:
+        """Search names and render compact entries for the model."""
+        return render_search_names(
+            search_names(self.sandbox, query, path, max_results, match)
+        )
 
     def search_content(
         self, query: str, path: str = ".", max_results: int = 20, include: str = ""
     ) -> dict[str, Any]:
-        """Search inside text files with a case-insensitive substring."""
+        """Search inside text files as structured data."""
         return search_content(self.sandbox, query, path, max_results, include)
 
+    def search_content_for_model(
+        self, query: str, path: str = ".", max_results: int = 20, include: str = ""
+    ) -> str:
+        """Search content and render grep-like lines for the model."""
+        return render_search_content(
+            search_content(self.sandbox, query, path, max_results, include)
+        )
+
     def read_file(self, path: str, start_line: int = 1, max_lines: int = 200) -> dict[str, Any]:
-        """Read a bounded UTF-8 line window from a file."""
+        """Read a bounded UTF-8 line window as structured data (web API, skills)."""
         return operations.read_file(self.sandbox, path, start_line, max_lines)
+
+    def read_file_for_model(self, path: str, start_line: int = 1, max_lines: int = 200) -> str:
+        """Read a bounded line window rendered with display-only line numbers."""
+        return render_read_window(operations.read_file(self.sandbox, path, start_line, max_lines))
 
     def read_bytes(self, path: str) -> dict[str, Any]:
         """Read a regular file byte-for-byte (the download endpoint's source)."""
@@ -146,9 +177,16 @@ class FileTools:
         """Create, append to, or (with ``overwrite``) replace a UTF-8 text file."""
         return operations.write_file(self.sandbox, path, content, append, overwrite)
 
-    def edit_file(self, path: str, start_line: int, end_line: int, content: str) -> dict[str, Any]:
-        """Replace, insert or delete whole lines in an existing text file."""
-        return operations.edit_file(self.sandbox, path, start_line, end_line, content)
+    def edit_file(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> str:
+        """Replace an exact text slice; returns a rendered receipt of the change."""
+        result = operations.edit_file(self.sandbox, path, old_string, new_string, replace_all)
+        return render_edit_receipt(result)
 
     def create_directory(self, path: str) -> dict[str, Any]:
         """Create a directory and any missing parents."""

@@ -1161,6 +1161,41 @@ class ToolResultContextTests(unittest.TestCase):
 
         self.assertEqual(reads[0], 2)
 
+    def test_exec_command_clears_the_dedupe_cache(self) -> None:
+        client = self._client()
+        reads = [0]
+
+        def read(path: str) -> str:
+            reads[0] += 1
+            return f"v{reads[0]}"
+
+        exec_tool = {
+            "type": "function",
+            "function": {
+                "name": "exec_command",
+                "description": "Run a command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+        responses = [
+            _tool_response(_ToolCall("1", "read_file", {"path": "a"})),
+            _tool_response(_ToolCall("2", "exec_command", {"command": "touch a"})),
+            _tool_response(_ToolCall("3", "read_file", {"path": "a"})),
+            _response("done"),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            client.complete(
+                [{"role": "user", "content": "go"}],
+                tools=[READ_TOOL, exec_tool],
+                handlers={"read_file": read, "exec_command": lambda command: "ok"},
+            )
+
+        self.assertEqual(reads[0], 2)
+
 
 class CompactionWiringTests(unittest.TestCase):
     def _messages(self) -> list[dict[str, Any]]:

@@ -495,7 +495,7 @@ class BuildAgentTests(unittest.TestCase):
             handlers["write_file"](path="./plans/p.state.md", content="wipe")
         with self.assertRaises(ValueError):
             handlers["edit_file"](
-                path="plans/p.md", start_line=1, end_line=1, content="x"
+                path="plans/p.md", old_string="x", new_string="y"
             )
 
         # Any other path still works, and the protected files were never created.

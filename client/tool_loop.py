@@ -99,6 +99,9 @@ _MUTATING_TOOLS = frozenset(
         "move_path",
         "create_directory",
         "tick_checklist_item",
+        "exec_command",
+        "job",
+        "save_skill",
     }
 )
 

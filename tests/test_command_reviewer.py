@@ -216,7 +216,7 @@ class CommandReviewerAgentTests(unittest.TestCase):
 
         result = agent.handlers["read_file"]("solver.py")
 
-        self.assertIn("print('hi')", result["content"])
+        self.assertIn("print('hi')", result)
 
     def test_the_reviewing_loop_installs_both_stop_conditions(self) -> None:
         agent = build_command_reviewer(_settings(), self.workspace)

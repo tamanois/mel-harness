@@ -149,9 +149,16 @@ EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
     "search_content": (
         "Use search_content to find text inside files; include='*.md' narrows the scan."
     ),
-    "read_file": "Use read_file to read a file before changing it.",
+    "read_file": (
+        "Use read_file to read a file before changing it. Its lines are prefixed with a "
+        "display-only 'N | ' gutter: copy the text without that prefix, and call read_file "
+        "with start_line when the result says more lines follow."
+    ),
     "edit_file": (
-        "Prefer edit_file for targeted line changes instead of rewriting the whole file."
+        "Prefer edit_file over rewriting a whole file. It replaces an exact text slice: pass "
+        "old_string copied verbatim from the file (never the read_file line-number gutter) and "
+        "new_string; add surrounding lines when the text is not unique. The result shows the "
+        "edited lines, so do not re-read the file to confirm."
     ),
     "write_file": (
         "write_file never replaces an existing file; use edit_file for a change, or "

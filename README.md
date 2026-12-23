@@ -572,7 +572,8 @@ network. VS Code tasks mirror these commands.
   Use `LLM_AGENT_ACCESS_MODE=full` (the default) or stay inside the workspace.
 - **A command is rejected with `approval_unavailable`** — `manual` and `review` need a TTY. Use
   `permissive` (runs it, logs a warning) or `dangerous` for unattended runs.
-- **`write_file` refuses an existing file** — pass `overwrite=true`, or use `edit_file`.
+- **`write_file` refuses an existing file** — pass `overwrite=true`, or use `edit_file`
+  (anchored `old_string`/`new_string`).
 - **`web_search` / `web_fetch` are missing** — a blank endpoint withdraws the tool. Set
   `WEB_SEARCH_URL` and `WEB_FETCH_URL`.
 - **Image download returns 403** — the host blocks the default User-Agent; set `IMAGE_USER_AGENT`.

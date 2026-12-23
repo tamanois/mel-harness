@@ -49,16 +49,20 @@ def search_names(
     results: list[dict[str, Any]] = []
     entries_scanned = 0
     truncated = False
+    skipped_directories = 0
 
-    def walk(directory: Path) -> None:
-        nonlocal entries_scanned, truncated
+    def walk(directory: Path, *, top: bool = False) -> None:
+        nonlocal entries_scanned, truncated, skipped_directories
         if truncated or len(results) >= result_limit or entries_scanned >= MAX_SEARCH_ENTRIES:
             truncated = True
             return
         try:
             children = sorted(directory.iterdir(), key=lambda child: child.name)
         except OSError as exc:
-            raise OSError(f"cannot search {sandbox.relative(directory)}: {exc}") from exc
+            if top:
+                raise OSError(f"cannot search {sandbox.relative(directory)}: {exc}") from exc
+            skipped_directories += 1
+            return
 
         for child in children:
             if truncated or entries_scanned >= MAX_SEARCH_ENTRIES or len(results) >= result_limit:
@@ -75,7 +79,7 @@ def search_names(
             if child.is_dir() and not child.is_symlink():
                 walk(child)
 
-    walk(lexical)
+    walk(lexical, top=True)
     return {
         "query": query,
         "path": sandbox.relative(lexical),
@@ -83,6 +87,7 @@ def search_names(
         "results": results,
         "truncated": truncated,
         "entries_scanned": entries_scanned,
+        "skipped_directories": skipped_directories,
     }
 
 
@@ -121,6 +126,7 @@ def search_content(
     files_filtered = 0
     bytes_scanned = 0
     truncated = False
+    skipped_directories = 0
 
     def included(relative: str) -> bool:
         return not pattern or fnmatch.fnmatchcase(relative.casefold(), pattern)
@@ -184,14 +190,17 @@ def search_content(
                 return False
         return True
 
-    def walk(directory: Path) -> None:
-        nonlocal files_filtered, files_skipped, truncated
+    def walk(directory: Path, *, top: bool = False) -> None:
+        nonlocal files_filtered, files_skipped, truncated, skipped_directories
         if truncated:
             return
         try:
             children = sorted(directory.iterdir(), key=lambda child: child.name)
         except OSError as exc:
-            raise OSError(f"cannot search {sandbox.relative(directory)}: {exc}") from exc
+            if top:
+                raise OSError(f"cannot search {sandbox.relative(directory)}: {exc}") from exc
+            skipped_directories += 1
+            return
 
         for child in children:
             if truncated:
@@ -216,7 +225,7 @@ def search_content(
         else:
             files_filtered += 1
     elif lexical.is_dir():
-        walk(lexical)
+        walk(lexical, top=True)
     else:
         raise ValueError(f"not a file or directory: {sandbox.relative(lexical)}")
 
@@ -229,4 +238,5 @@ def search_content(
         "files_scanned": files_scanned,
         "files_skipped": files_skipped,
         "files_filtered": files_filtered,
+        "skipped_directories": skipped_directories,
     }

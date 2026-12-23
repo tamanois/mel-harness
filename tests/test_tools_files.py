@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.files import FileTools  # noqa: E402
 from tools.files import operations as files_operations  # noqa: E402
+from tools.files import render as files_render  # noqa: E402
 from tools.files import search as files_search  # noqa: E402
 from tools.files.checklist import (  # noqa: E402
     CHECKLIST_STATUS_TOOL,
@@ -308,6 +309,90 @@ class FileToolsTests(unittest.TestCase):
         self.assertEqual(skipped["results"], [])
         self.assertEqual(skipped["files_filtered"], 1)
 
+    def test_model_list_files_returns_compact_text(self) -> None:
+        self._write("b.txt", "b")
+        self._write("sub/a.txt", "a")
+        self._write("empty/.keep", "")
+        (self.files.root / "empty" / ".keep").unlink()
+
+        rendered = self.files.handlers["list_files"]()
+        self.assertIn("Directory: . | entries: 3 | truncated: false", rendered)
+        self.assertIn("[file] b.txt (1 bytes, modified ", rendered)
+        self.assertIn("[dir] sub", rendered)
+
+        empty = self.files.handlers["list_files"](path="empty")
+        self.assertIn("(empty directory)", empty)
+        raw = self.files.list_files()
+        self.assertIsInstance(raw, dict)
+        self.assertIn("skipped_directories", raw)
+
+    def test_model_search_names_returns_compact_text(self) -> None:
+        for index in range(3):
+            self._write(f"match-{index}.txt", "x")
+
+        rendered = self.files.handlers["search_names"](query="match", max_results=2)
+        self.assertIn(
+            "Search names: query='match' match=substring path=. | results: 2 | truncated: true",
+            rendered,
+        )
+        self.assertIn("[file] match-0.txt", rendered)
+        self.assertIn("More results may exist", rendered)
+        self.assertIn("No matching names.", self.files.handlers["search_names"](query="zzz"))
+
+    def test_model_search_content_returns_grep_like_text(self) -> None:
+        self._write("notes.txt", "Alpha\nbeta ALPHA\n")
+        (self.files.root / "blob.bin").write_bytes(b"alpha\x00")
+
+        rendered = self.files.handlers["search_content"](query="alpha")
+        self.assertIn(
+            "Search content: query='alpha' path=. include=(any) | results: 2 | truncated: false",
+            rendered,
+        )
+        self.assertIn("notes.txt:1: Alpha", rendered)
+        self.assertIn("notes.txt:2: beta ALPHA", rendered)
+
+        empty = self.files.handlers["search_content"](query="zzz")
+        self.assertIn("No matches.", empty)
+        self.assertIn("Some files were skipped", empty)
+        raw = self.files.search_content("alpha")
+        self.assertIsInstance(raw, dict)
+        self.assertIn("skipped_directories", raw)
+
+    def test_discovery_skips_unreadable_nested_directories(self) -> None:
+        self._write("open/a.txt", "needle\n")
+        (self.files.root / "locked").mkdir()
+        real_iterdir = Path.iterdir
+
+        def iter_child(path: Path):
+            if path.name == "locked":
+                raise PermissionError("denied")
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", iter_child):
+            listing = self.files.list_files(recursive=True)
+            rendered_listing = self.files.handlers["list_files"](recursive=True)
+            names = self.files.search_names("a.txt")
+            content = self.files.search_content("needle")
+
+        self.assertIn("open/a.txt", [entry["path"] for entry in listing["entries"]])
+        self.assertEqual(listing["skipped_directories"], 1)
+        self.assertFalse(listing["truncated"])
+        self.assertIn("Skipped 1 unreadable subdirectories.", rendered_listing)
+        self.assertEqual([entry["path"] for entry in names["results"]], ["open/a.txt"])
+        self.assertEqual(names["skipped_directories"], 1)
+        self.assertEqual([match["path"] for match in content["results"]], ["open/a.txt"])
+        self.assertEqual(content["skipped_directories"], 1)
+
+    def test_discovery_still_reports_an_unreadable_top_level_directory(self) -> None:
+        self._write("file.txt", "x")
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            with self.assertRaises(OSError):
+                self.files.list_files()
+            with self.assertRaises(OSError):
+                self.files.search_names("x")
+            with self.assertRaises(OSError):
+                self.files.search_content("x")
+
     def test_read_file_returns_line_window(self) -> None:
         self._write("notes.txt", "one\ntwo\nthree\n")
         result = self.files.read_file("notes.txt", start_line=2, max_lines=1)
@@ -370,6 +455,76 @@ class FileToolsTests(unittest.TestCase):
         self._link("missing-target", "dangling.txt")
         with self.assertRaises(FileNotFoundError):
             self.files.read_file("dangling.txt")
+
+    def test_model_read_file_returns_numbered_text(self) -> None:
+        self._write("notes.txt", "one\ntwo\nthree\n")
+        renderer = self.files.handlers["read_file"]
+        text = renderer(path="notes.txt", start_line=2, max_lines=1)
+        self.assertIn("Path: notes.txt | total_lines: 3", text)
+        self.assertIn("Showing lines 2-2 of 3.", text)
+        self.assertIn("More lines follow: call read_file with start_line=3.", text)
+        self.assertIn("   2 | two", text)
+        self.assertNotIn("{\"content\"", text)
+
+    def test_model_read_file_reports_empty_out_of_range_binary_and_long_lines(self) -> None:
+        renderer = self.files.handlers["read_file"]
+        self._write("empty.txt", "")
+        empty = renderer(path="empty.txt")
+        self.assertIn("the file is empty", empty)
+        self.assertIn("write_file", empty)
+
+        self._write("notes.txt", "one\ntwo\n")
+        past = renderer(path="notes.txt", start_line=10)
+        self.assertIn("start_line=10 is past the end", past)
+
+        self._write("blank.txt", "\n")
+        blank = renderer(path="blank.txt")
+        self.assertIn("Showing lines 1-1 of 1.", blank)
+        self.assertIn("   1 | ", blank)
+
+        (self.files.root / "blob.bin").write_bytes(b"a\x00b")
+        binary = renderer(path="blob.bin")
+        self.assertIn("binary or non-UTF-8", binary)
+
+        self._write("long.txt", "abcdefghij\n")
+        with mock.patch.object(files_render, "MAX_DISPLAY_LINE_CHARS", 4):
+            long_text = renderer(path="long.txt")
+        self.assertIn("abcd", long_text)
+        self.assertIn("line 1 truncated, 10 chars", long_text)
+
+    def test_model_read_file_reports_line_endings_and_end_of_file(self) -> None:
+        self._write("crlf.txt", "one\r\ntwo")
+        text = self.files.handlers["read_file"](path="crlf.txt")
+        self.assertIn("line_endings: crlf", text)
+        self.assertIn("ends_with_newline: no", text)
+        self.assertIn("End of file.", text)
+
+    def test_anchored_style_exposes_exact_text_edit_contract(self) -> None:
+        edit_schema = next(
+            schema for schema in self.files.tools if schema["function"]["name"] == "edit_file"
+        )
+        properties = edit_schema["function"]["parameters"]["properties"]
+        self.assertIn("old_string", properties)
+        self.assertIn("new_string", properties)
+        self.assertNotIn("start_line", properties)
+        read_schema = next(
+            schema for schema in self.files.tools if schema["function"]["name"] == "read_file"
+        )
+        self.assertIn("display-only", read_schema["function"]["description"])
+
+    def test_model_read_then_anchored_edit_does_not_need_gutter(self) -> None:
+        self._write("notes.txt", "alpha\nbeta\ngamma\n")
+        rendered = self.files.handlers["read_file"](path="notes.txt")
+        self.assertIn("   2 | beta", rendered)
+        receipt = self.files.handlers["edit_file"](
+            path="notes.txt", old_string="beta", new_string="BETA"
+        )
+        self.assertIn("replaced 1 match", receipt)
+        self.assertIn("2 | BETA", receipt)
+        self.assertEqual(
+            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
+            "alpha\nBETA\ngamma\n",
+        )
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_read_and_write_reject_special_files(self) -> None:
@@ -461,152 +616,143 @@ class FileToolsTests(unittest.TestCase):
 
         self.assertEqual((self.files.root / "target.txt").read_text(encoding="utf-8"), "old")
 
-    def test_edit_file_replaces_one_line(self) -> None:
+    def test_edit_file_replaces_exact_text_with_receipt(self) -> None:
         self._write("notes.txt", "one\ntwo\nthree\n")
-        result = self.files.edit_file("notes.txt", 2, 2, "TWO")
+        receipt = self.files.edit_file("notes.txt", "two", "TWO")
+        self.assertIn("Path: notes.txt", receipt)
+        self.assertIn("replaced 1 match", receipt)
+        self.assertIn("2 | TWO", receipt)
         self.assertEqual(
             (self.files.root / "notes.txt").read_text(encoding="utf-8"),
             "one\nTWO\nthree\n",
         )
-        self.assertTrue(result["changed"])
-        self.assertEqual(result["replaced_lines"], 1)
-        self.assertEqual(result["inserted_lines"], 1)
-        self.assertEqual(result["total_lines"], 3)
 
-    def test_edit_file_replaces_multiline_range(self) -> None:
-        self._write("notes.txt", "a\nb\nc\nd\n")
-        self.files.edit_file("notes.txt", 2, 3, "B\nC")
+    def test_edit_file_replaces_multiline_and_preserves_trailing_newline(self) -> None:
+        self._write("notes.txt", "one\ntwo\nthree\n")
+        self.files.edit_file("notes.txt", "two\nthree", "TWO\nTHREE")
         self.assertEqual(
             (self.files.root / "notes.txt").read_text(encoding="utf-8"),
-            "a\nB\nC\nd\n",
+            "one\nTWO\nTHREE\n",
         )
 
-    def test_edit_file_inserts_before_first_line(self) -> None:
-        self._write("notes.txt", "one\ntwo\n")
-        self.files.edit_file("notes.txt", 1, 0, "zero")
+    def test_edit_file_deletes_matched_text(self) -> None:
+        self._write("notes.txt", "one\ntwo\nthree\n")
+        self.files.edit_file("notes.txt", "two\n", "")
         self.assertEqual(
             (self.files.root / "notes.txt").read_text(encoding="utf-8"),
-            "zero\none\ntwo\n",
+            "one\nthree\n",
         )
 
-    def test_edit_file_inserts_in_middle(self) -> None:
-        self._write("notes.txt", "one\ntwo\n")
-        self.files.edit_file("notes.txt", 2, 1, "middle")
+    def test_edit_file_inserts_through_anchor(self) -> None:
+        self._write("notes.txt", "one\nthree\n")
+        self.files.edit_file("notes.txt", "one\n", "one\nmiddle\n")
         self.assertEqual(
             (self.files.root / "notes.txt").read_text(encoding="utf-8"),
-            "one\nmiddle\ntwo\n",
+            "one\nmiddle\nthree\n",
         )
 
-    def test_edit_file_appends_and_preserves_trailing_newline(self) -> None:
-        self._write("notes.txt", "one\ntwo\n")
-        self.files.edit_file("notes.txt", 3, 2, "three")
+    def test_edit_file_replace_all(self) -> None:
+        self._write("notes.txt", "x = 1\nx += 1\n")
+        receipt = self.files.edit_file("notes.txt", "x", "y", replace_all=True)
+        self.assertIn("replaced 2 matches", receipt)
         self.assertEqual(
             (self.files.root / "notes.txt").read_text(encoding="utf-8"),
-            "one\ntwo\nthree\n",
+            "y = 1\ny += 1\n",
         )
 
-    def test_edit_file_appends_without_adding_trailing_newline(self) -> None:
-        self._write("notes.txt", "one\ntwo")
-        self.files.edit_file("notes.txt", 3, 2, "three")
-        self.assertEqual(
-            (self.files.root / "notes.txt").read_text(encoding="utf-8"),
-            "one\ntwo\nthree",
-        )
-
-    def test_edit_file_preserves_crlf_for_untouched_lines(self) -> None:
+    def test_edit_file_normalizes_crlf_matching_and_preserves_style(self) -> None:
         self._write("notes.txt", "one\r\ntwo\r\n")
-        self.files.edit_file("notes.txt", 2, 2, "TWO")
+        self.files.edit_file("notes.txt", "one\ntwo", "ONE\nTWO")
         self.assertEqual(
             (self.files.root / "notes.txt").read_bytes(),
-            b"one\r\nTWO\r\n",
+            b"ONE\r\nTWO\r\n",
         )
 
-    def test_edit_file_deletes_range_and_all_lines(self) -> None:
-        self._write("notes.txt", "a\nb\nc\nd\n")
-        self.files.edit_file("notes.txt", 2, 3, "")
-        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "a\nd\n")
-
-        self.files.edit_file("notes.txt", 1, 2, "")
-        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "")
-
-    def test_edit_file_empty_insertion_is_a_noop(self) -> None:
+    def test_edit_file_unchanged_receipt_is_not_an_error(self) -> None:
         self._write("notes.txt", "one\ntwo\n")
-        result = self.files.edit_file("notes.txt", 2, 1, "")
+        result = files_operations.edit_file(self.files.sandbox, "notes.txt", "two", "two")
         self.assertFalse(result["changed"])
-        self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+        self.assertEqual(result["replacements"], 1)
+        receipt = self.files.edit_file("notes.txt", "two", "two")
+        self.assertIn("no change", receipt)
 
-    def test_edit_file_rejects_invalid_ranges(self) -> None:
-        self._write("notes.txt", "one\ntwo\n")
-        for start, end in [(0, 0), (1, -1), (3, 1), (4, 3), (1, 3)]:
-            with self.assertRaises(ValueError):
-                self.files.edit_file("notes.txt", start, end, "x")
-        with self.assertRaises(ValueError):
-            self.files.edit_file("notes.txt", "1", 0, "x")  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            self.files.edit_file("notes.txt", 1, True, "x")  # type: ignore[arg-type]
+    def test_edit_file_reports_ambiguity_with_lines(self) -> None:
+        self._write("notes.txt", "same\na\nsame\nb\n")
+        with self.assertRaises(ValueError) as raised:
+            self.files.edit_file("notes.txt", "same", "other")
+        message = str(raised.exception)
+        self.assertIn("occurs 2 times", message)
+        self.assertIn("1, 3", message)
+        self.assertIn("replace_all=true", message)
 
-    def test_edit_file_rejects_missing_directory_and_dangling_links(self) -> None:
+    def test_edit_file_not_found_reports_closest_region_and_gutter_hint(self) -> None:
+        self._write("notes.txt", "alpha\nbeta\ngamma\n")
+        with self.assertRaises(ValueError) as raised:
+            self.files.edit_file("notes.txt", "beta\nmissing", "x")
+        message = str(raised.exception)
+        self.assertIn("not found", message)
+        self.assertIn("Closest region", message)
+        self.assertIn("beta", message)
+
+        with self.assertRaises(ValueError) as gutter:
+            self.files.edit_file("notes.txt", "  2 | beta", "x")
+        self.assertIn("line-number gutter", str(gutter.exception))
+
+    def test_edit_file_rejects_empty_old_string_and_nul(self) -> None:
+        self._write("notes.txt", "ok\n")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("notes.txt", "", "x")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("notes.txt", "ok", "x\x00y")
+
+    def test_edit_file_rejects_missing_directory_dangling_and_escaping_links(self) -> None:
         with self.assertRaises(FileNotFoundError):
-            self.files.edit_file("missing.txt", 1, 0, "x")
+            self.files.edit_file("missing.txt", "a", "b")
         (self.files.root / "sub").mkdir()
         with self.assertRaises(IsADirectoryError):
-            self.files.edit_file("sub", 1, 0, "x")
+            self.files.edit_file("sub", "a", "b")
         self._link("missing-target", "dangling.txt")
         with self.assertRaises(FileNotFoundError):
-            self.files.edit_file("dangling.txt", 1, 0, "x")
+            self.files.edit_file("dangling.txt", "a", "b")
+        outside = self.base / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        self._link(outside, "escape.txt")
+        with self.assertRaises(ValueError):
+            self.files.edit_file("escape.txt", "secret", "x")
+
+        target = self._write("target.txt", "old\n")
+        self._link("target.txt", "link.txt")
+        self.files.edit_file("link.txt", "old", "new")
+        self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+        self.assertTrue((self.files.root / "link.txt").is_symlink())
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_edit_file_rejects_special_files(self) -> None:
         os.mkfifo(self.files.root / "pipe")
         with self.assertRaises(ValueError):
-            self.files.edit_file("pipe", 1, 0, "x")
+            self.files.edit_file("pipe", "a", "b")
 
-    def test_edit_file_rejects_binary_and_nul_content(self) -> None:
+    def test_edit_file_rejects_binary_oversize_atomic_failure_and_preserves_mode(self) -> None:
         (self.files.root / "invalid.bin").write_bytes(b"\xff\xfe")
-        (self.files.root / "nul.bin").write_bytes(b"a\x00b")
         with self.assertRaises(ValueError):
-            self.files.edit_file("invalid.bin", 1, 0, "x")
-        with self.assertRaises(ValueError):
-            self.files.edit_file("nul.bin", 1, 0, "x")
-        self._write("notes.txt", "ok")
-        with self.assertRaises(ValueError):
-            self.files.edit_file("notes.txt", 1, 0, "\x00")
+            self.files.edit_file("invalid.bin", "a", "b")
 
-    def test_edit_file_rejects_symlink_escape_and_edits_safe_symlink(self) -> None:
-        outside = self.base / "outside.txt"
-        outside.write_text("secret", encoding="utf-8")
-        self._link(outside, "escape.txt")
-        with self.assertRaises(ValueError):
-            self.files.edit_file("escape.txt", 1, 1, "x")
-
-        target = self._write("target.txt", "old\n")
-        self._link("target.txt", "link.txt")
-        self.files.edit_file("link.txt", 1, 1, "new")
-        self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
-        self.assertTrue((self.files.root / "link.txt").is_symlink())
-
-    def test_edit_file_rejects_oversize_result(self) -> None:
-        self._write("notes.txt", "x")
+        self._write("notes.txt", "one\n")
         with mock.patch.object(files_operations, "MAX_WRITE_BYTES", 2):
             with self.assertRaises(ValueError):
-                self.files.edit_file("notes.txt", 1, 1, "abc")
+                self.files.edit_file("notes.txt", "one", "two")
 
-    def test_edit_file_atomic_failure_keeps_original_and_cleans_temp(self) -> None:
-        self._write("notes.txt", "one\n")
         with mock.patch.object(
-            files_operations.os,
-            "replace",
-            side_effect=OSError("disk full"),
+            files_operations.os, "replace", side_effect=OSError("disk full")
         ):
             with self.assertRaises(OSError):
-                self.files.edit_file("notes.txt", 1, 1, "two")
+                self.files.edit_file("notes.txt", "one", "two")
         self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "one\n")
         self.assertEqual(list(self.files.root.glob(".edit-*.tmp")), [])
 
-    def test_edit_file_preserves_mode(self) -> None:
-        path = self._write("notes.txt", "one\n")
+        path = self.files.root / "notes.txt"
         path.chmod(0o640)
-        self.files.edit_file("notes.txt", 1, 1, "two")
+        self.files.edit_file("notes.txt", "one", "two")
         self.assertEqual(S_IMODE(path.stat().st_mode), 0o640)
 
     def test_create_directory_is_idempotent(self) -> None:

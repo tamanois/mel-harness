@@ -190,8 +190,17 @@ accepts an `include` path glob that filters files before they are read (reported
 `files_filtered`). Recursive search skips symlinked entries,
 content search skips binary/oversized files, and searches cap at 200 results, 500 files and 8 MiB per
 call. Listing and searching default to the shared workspace, so task evidence never pollutes an
-ordinary search. `edit_file` uses inclusive 1-based line ranges, writes atomically via a
-same-directory temp file plus `os.replace`, and preserves the target mode. `tick_checklist_item`
+ordinary search. Model-facing `list_files`/`search_names`/`search_content` return compact text
+(entry lines or `path:line: snippet`) with truncation hints, while the raw dict results stay for the
+web API and skills store; unreadable nested directories are skipped and counted in
+`skipped_directories` (an unreadable top-level path still raises). The model-facing `read_file`
+returns a plain-text header plus numbered lines
+(`NNN | text`); the gutter is display-only and never stored. `edit_file` replaces an exact text
+slice (`old_string` -> `new_string`, unique unless `replace_all=true`), normalizes line endings for
+matching while preserving the file's own newline style, reports closest/ambiguous regions with line
+numbers on failure, and writes atomically via a same-directory temp file plus `os.replace` while
+preserving the target mode. The structured `operations.read_file` result stays raw for the web API
+and skills store. `tick_checklist_item`
 addresses the Nth Markdown checklist item (never a line number), preserves the bullet character,
 indentation, line endings and file mode, and writes atomically the same way; it is only offered to an
 executor that is following a plan, is bound to that run's state file (it takes no `path`), and returns
@@ -726,9 +735,9 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   (shared workspace or `.task/` storage); they also refuse to delete/move either root, and
   `move_path` refuses to cross the shared-workspace / `.task` boundary. Use `os.rename` rather than
   `shutil.move` for sandboxed moves.
-- `edit_file` line numbers are 1-based and `end_line` is inclusive. Insert with
-  `end_line = start_line - 1`; delete with an empty `content`. Its result must stay under the 1 MiB
-  write cap, and it never creates a missing file.
+- `edit_file` takes `old_string`/`new_string` (no line numbers): matching is exact apart from
+  CRLF/LF normalization, and `old_string` must be unique unless `replace_all=true`. It stays under
+  the 1 MiB write cap and never creates a missing file.
 - `stream()` returns a generator; no request is made until it is iterated.
 - llama.cpp returns exact reasoning tokens only when streaming with `stream_options={"include_usage": True}`.
 - Pylance synthesizes `Settings.__init__` from the fields, so optional-looking env values still need a
