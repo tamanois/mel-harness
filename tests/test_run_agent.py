@@ -22,6 +22,7 @@ from chromadb.api.types import EmbeddingFunction
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
 from tools.skill import SAVE_SKILL_DELEGATION_INSTRUCTIONS, SKILLS_INSTRUCTIONS
+from tools.global_memory import MEMORY_FALLBACK_QUERY, MEMORY_QUERY_MAX_CHARS
 from client.tool_loop import Compaction, LoopProgress
 from core.config import Settings
 from tools import web as web_tools
@@ -85,6 +86,30 @@ def _computer_toolset(*names: str) -> ToolSet:
             for name in names
         ]
     )
+
+
+class _FakeGlobalMemory:
+    """In-memory stand-in for the Chroma store used by build_agent tests."""
+
+    def __init__(
+        self,
+        results: list[dict[str, Any]] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.results = list(results or [])
+        self.error = error
+        self.queries: list[str] = []
+
+    def recall(self, query: str) -> dict[str, Any]:
+        self.queries.append(query)
+        if self.error is not None:
+            raise self.error
+        return {
+            "action": "recall",
+            "results": list(self.results),
+            "count": len(self.results),
+            "truncated": False,
+        }
 
 
 class BuildAgentTests(unittest.TestCase):
@@ -630,6 +655,102 @@ class BuildAgentTests(unittest.TestCase):
         self.assertIn("global_memory_recall", names)
         self.assertEqual(set(agent.handlers or {}), set(names))
         self.assertIn("global_memory_recall", agent.instructions)
+
+    def test_durable_memory_is_recalled_into_the_executor_instructions(self) -> None:
+        store = _FakeGlobalMemory(
+            [{"id": "r1", "kind": "preference", "content": "User prefers concise answers"}]
+        )
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir),
+            global_memory=store,
+            goal="migrate the database",
+        )
+
+        self.assertEqual(store.queries, ["migrate the database"])
+        self.assertIn("UNVERIFIED", agent.instructions)
+        self.assertIn("User prefers concise answers (id=r1)", agent.instructions)
+        # The recalled block sits after the tool prompts.
+        self.assertLess(
+            agent.instructions.index(run_agent.GLOBAL_MEMORY_INSTRUCTIONS),
+            agent.instructions.index("UNVERIFIED"),
+        )
+
+    def test_goal_less_run_recalls_profile_facts_with_the_fallback_query(self) -> None:
+        store = _FakeGlobalMemory([])
+        build_agent(_settings(llm_agent_dir=self.agent_dir), global_memory=store)
+
+        self.assertEqual(store.queries, [MEMORY_FALLBACK_QUERY])
+
+    def test_empty_recall_adds_no_memory_block(self) -> None:
+        store = _FakeGlobalMemory([])
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir), global_memory=store, goal="anything"
+        )
+
+        self.assertEqual(len(store.queries), 1)
+        self.assertNotIn("UNVERIFIED", agent.instructions)
+
+    def test_long_goal_is_truncated_for_the_recall_query(self) -> None:
+        store = _FakeGlobalMemory([])
+        build_agent(
+            _settings(llm_agent_dir=self.agent_dir),
+            global_memory=store,
+            goal="x" * (MEMORY_QUERY_MAX_CHARS + 500),
+        )
+
+        self.assertEqual(store.queries, ["x" * MEMORY_QUERY_MAX_CHARS])
+
+    def test_auto_recall_can_be_disabled(self) -> None:
+        store = _FakeGlobalMemory(
+            [{"id": "r1", "kind": "preference", "content": "User prefers concise answers"}]
+        )
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_global_memory_auto_recall=False,
+            ),
+            global_memory=store,
+            goal="migrate the database",
+        )
+
+        self.assertEqual(store.queries, [])
+        self.assertNotIn("User prefers concise answers", agent.instructions)
+
+    def test_auto_recall_respects_tool_policy(self) -> None:
+        for option in ("llm_agent_tool_deny", "llm_agent_tool_disabled"):
+            with self.subTest(option=option):
+                store = _FakeGlobalMemory(
+                    [
+                        {
+                            "id": "r1",
+                            "kind": "preference",
+                            "content": "User prefers concise answers",
+                        }
+                    ]
+                )
+                agent = build_agent(
+                    _settings(
+                        llm_agent_dir=self.agent_dir,
+                        **{option: "global_memory_recall"},
+                    ),
+                    global_memory=store,
+                    goal="migrate the database",
+                )
+
+                self.assertEqual(store.queries, [])
+                self.assertNotIn("User prefers concise answers", agent.instructions)
+
+    def test_recall_failure_is_logged_and_never_fails_the_build(self) -> None:
+        store = _FakeGlobalMemory(error=RuntimeError("chroma down"))
+        with self.assertLogs("agent.run", level="WARNING") as logs:
+            agent = build_agent(
+                _settings(llm_agent_dir=self.agent_dir),
+                global_memory=store,
+                goal="migrate the database",
+            )
+
+        self.assertNotIn("UNVERIFIED", agent.instructions)
+        self.assertTrue(any("auto-recall failed" in line for line in logs.output))
 
     def test_subagents_do_not_get_global_memory(self) -> None:
         settings = _settings(llm_agent_dir=self.agent_dir)

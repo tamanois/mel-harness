@@ -670,8 +670,19 @@ ONNX model on CPU with no API call (first use downloads the model once); `openai
 `huggingface` use the configured endpoint and `llm_agent_global_memory_embedding_model`. Access:
 the executor gets read and write; the planner and task reviewer get read-only `global_memory_recall`
 (never `global_memory_remember`); sub-agents get neither. The executor is instructed to save only
-durable, cross-run knowledge and to keep the two memories distinct (`task_working_notes` is this
-task's scratchpad). A build failure logs `WARNING` and leaves the run without global memory. The loop mirrors every message it
+durable, cross-run knowledge (stable profile/preferences/environment facts and reusable lessons;
+user corrections and the rule not to repeat the mistake; unwritten project/environment conventions;
+one-line dated records of completed work; and anything the user explicitly asks to remember),
+without asking, and to keep the two memories distinct (`task_working_notes` is this task's
+scratchpad); in-flight task progress, current projects and other mutable state stay in the
+workspace, which is the source of truth. At executor session build, `build_agent` recalls records for the run's goal
+(`tools/global_memory.py::memory_query`: the goal capped at `MEMORY_QUERY_MAX_CHARS`, or
+`MEMORY_FALLBACK_QUERY` when there is no goal) through `_memory_context` when
+`llm_agent_global_memory_auto_recall` is on and `global_memory_recall` survives tool policy;
+`format_memory_context` renders an unverified-notes block that rides `extra_instructions` (system
+message, before the plan addendum), so the web transcript stays clean, compaction keeps it and cold
+resume refreshes it. A recall failure logs `WARNING` and leaves the run without recalled notes;
+the planner, task reviewer and sub-agents never auto-recall. A build failure logs `WARNING` and leaves the run without global memory. The loop mirrors every message it
 appends to `Journal` (`agents/journal.py`), wired as an observer like `on_loop`; the file opens with
 a `run_start` marker (run id, task id) and closes with a `run_end` marker (status), so a task that
 spans several runs stays auditable. `read_journal` filters those markers out of the message list,

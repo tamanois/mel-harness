@@ -793,6 +793,12 @@ class Settings(BaseSettings):
         description="Embedding model for the global memory; empty uses the embedding "
         "function's own default.",
     )
+    llm_agent_global_memory_auto_recall: bool = Field(
+        default=True,
+        description="Recall relevant global-memory records into the executor's instructions "
+        "at the start of each run, bounded by the recall k/max-chars settings. Off leaves "
+        "only the global_memory_recall tool.",
+    )
     llm_agent_global_memory_recall_k: int = Field(
         default=5,
         ge=1,

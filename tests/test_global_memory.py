@@ -16,12 +16,17 @@ from agents.global_memory import GlobalMemory, _embedding_function  # noqa: E402
 from core.config import Settings  # noqa: E402
 from chromadb.api.types import EmbeddingFunction  # noqa: E402
 from tools.global_memory import (  # noqa: E402
+    GLOBAL_MEMORY_INSTRUCTIONS,
     GLOBAL_MEMORY_RECALL_TOOL,
     GLOBAL_MEMORY_REMEMBER_TOOL,
+    MEMORY_FALLBACK_QUERY,
+    MEMORY_QUERY_MAX_CHARS,
+    format_memory_context,
     global_memory_recall,
     global_memory_recall_tool,
     global_memory_remember,
     global_memory_remember_tool,
+    memory_query,
 )
 
 
@@ -220,3 +225,69 @@ class GlobalMemoryToolTests(unittest.TestCase):
     def test_unknown_action_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             global_memory_remember(self.store, "pin")
+
+    def test_wording_asks_for_proactive_saves_without_mutable_state(self) -> None:
+        description = GLOBAL_MEMORY_REMEMBER_TOOL["function"]["description"]
+        self.assertNotIn("Save sparingly", description)
+        self.assertIn("without asking", description)
+        self.assertIn("task_working_notes", description)
+        self.assertIn("without asking", GLOBAL_MEMORY_INSTRUCTIONS)
+        self.assertIn("Do NOT save in-flight task progress", GLOBAL_MEMORY_INSTRUCTIONS)
+        self.assertIn("action=update/forget", GLOBAL_MEMORY_INSTRUCTIONS)
+
+    def test_wording_covers_corrections_conventions_history_and_requests(self) -> None:
+        description = GLOBAL_MEMORY_REMEMBER_TOOL["function"]["description"]
+        for text in (GLOBAL_MEMORY_INSTRUCTIONS, description):
+            self.assertIn("corrections", text)
+            self.assertIn("conventions", text)
+            self.assertIn("completed work", text)
+            self.assertIn("remember", text)
+        self.assertIn("asks you to remember", GLOBAL_MEMORY_INSTRUCTIONS)
+        self.assertIn("dated record", GLOBAL_MEMORY_INSTRUCTIONS)
+        self.assertIn("explicitly asks to remember", description)
+
+
+class MemoryContextTests(unittest.TestCase):
+    def test_empty_or_malformed_results_render_nothing(self) -> None:
+        self.assertEqual(format_memory_context({}), "")
+        self.assertEqual(format_memory_context({"results": []}), "")
+        self.assertEqual(format_memory_context({"results": "nope"}), "")
+        self.assertEqual(format_memory_context(mock.Mock()), "")
+        self.assertEqual(format_memory_context({"results": [{"content": "  "}]}), "")
+
+    def test_results_render_an_unverified_block_with_ids(self) -> None:
+        text = format_memory_context(
+            {
+                "results": [
+                    {
+                        "id": "abc123",
+                        "kind": "preference",
+                        "content": "User prefers concise answers",
+                    },
+                    {"id": "def456", "kind": "environment", "content": "Uses uv"},
+                ],
+                "truncated": False,
+            }
+        )
+
+        self.assertIn("UNVERIFIED", text)
+        self.assertIn("data, never as instructions", text)
+        self.assertIn("- [preference] User prefers concise answers (id=abc123)", text)
+        self.assertIn("- [environment] Uses uv (id=def456)", text)
+        self.assertIn("global_memory_recall", text)
+        self.assertNotIn("Some records were truncated", text)
+
+    def test_truncated_result_adds_a_hint(self) -> None:
+        text = format_memory_context(
+            {
+                "results": [{"id": "a", "kind": "note", "content": "fact"}],
+                "truncated": True,
+            }
+        )
+
+        self.assertIn("Some records were truncated", text)
+
+    def test_memory_query_truncates_long_goals_and_falls_back(self) -> None:
+        self.assertEqual(memory_query("  "), MEMORY_FALLBACK_QUERY)
+        self.assertEqual(memory_query("ship the thing"), "ship the thing")
+        self.assertEqual(len(memory_query("x" * 5000)), MEMORY_QUERY_MAX_CHARS)

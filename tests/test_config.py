@@ -841,6 +841,7 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_global_memory_dir, "global-memory")
         self.assertEqual(settings.llm_agent_global_memory_embedding_function, "local")
         self.assertEqual(settings.llm_agent_global_memory_embedding_model, "")
+        self.assertTrue(settings.llm_agent_global_memory_auto_recall)
         self.assertEqual(settings.llm_agent_global_memory_recall_k, 5)
         self.assertEqual(settings.llm_agent_global_memory_recall_max_chars, 10_000)
         self.assertEqual(settings.llm_agent_global_memory_content_max_chars, 2_000)

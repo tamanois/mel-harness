@@ -661,6 +661,13 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
         help="Embedding model name for the chosen backend; empty uses its default.",
     ),
     FieldSpec(
+        "llm_agent_global_memory_auto_recall", "Auto-recall memory", "bool", "Tools",
+        common=True,
+        help="Recall relevant global-memory records into the executor's instructions at "
+        "the start of each run (bounded by the recall settings). Off leaves only the "
+        "global_memory_recall tool.",
+    ),
+    FieldSpec(
         "llm_agent_global_memory_recall_k", "Memory recall K", "int", "Tools", min=1,
         help="How many memory records one recall query returns.",
     ),
@@ -1019,6 +1026,7 @@ SETTINGS_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "llm_agent_global_memory_dir",
                 "llm_agent_global_memory_embedding_function",
                 "llm_agent_global_memory_embedding_model",
+                "llm_agent_global_memory_auto_recall",
                 "llm_agent_global_memory_recall_k",
                 "llm_agent_global_memory_recall_max_chars",
                 "llm_agent_global_memory_content_max_chars",

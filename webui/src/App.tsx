@@ -147,14 +147,19 @@ export default function App() {
 
   // ---- transcript -------------------------------------------------------------------
 
+  const transcriptRequestRef = useRef(0);
   const reloadTranscript = useCallback(
     async (id: string) => {
+      // Only the newest request may land: a switch to another task (or the
+      // New-task draft) must not be overwritten by an older fetch resolving late.
+      const request = ++transcriptRequestRef.current;
       if (!id) {
         setBaseMessages([]);
         return;
       }
       try {
         const result = await getTaskTranscript(id);
+        if (request !== transcriptRequestRef.current) return;
         setBaseMessages(
           result.messages.map((message) => ({
             role: message.role,
@@ -207,7 +212,12 @@ export default function App() {
   // On opening a task, attach to its live run if one exists; otherwise rebuild
   // the strip from the last run's persisted summary so it survives a switch.
   useEffect(() => {
-    if (!taskId) return;
+    if (!taskId) {
+      // A draft owns no task: drop any previous task's state so its transcript
+      // cannot bleed into the new run or its pending-message baseline.
+      detach();
+      return;
+    }
     let active = true;
     getTaskRun(taskId)
       .then((run) => {
@@ -278,10 +288,12 @@ export default function App() {
   useEffect(() => {
     if (!terminal) return;
     setStopPending(false);
-    const id = watchedTaskId || taskId;
-    void reloadTranscript(id);
+    // Only the route's own task has a merged transcript to reload; while the
+    // draft route is still active its worker's task id is not on screen yet.
+    if (!taskId) return;
+    void reloadTranscript(taskId);
     void loadTasks(1);
-  }, [terminal, watchedTaskId, taskId, reloadTranscript, loadTasks]);
+  }, [terminal, taskId, reloadTranscript, loadTasks]);
 
   const currentTask = useMemo(
     () => tasks.find((task) => task.task_id === taskId) ?? null,

@@ -1,0 +1,181 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import App from "./App";
+
+const api = vi.hoisted(() => {
+  const state = {
+    onEvent: (_ev: unknown) => undefined as void,
+    onFinish: () => undefined as void,
+    live: true,
+    serverMessages: [] as unknown[],
+    tasks: [] as unknown[],
+    transcripts: {} as Record<string, unknown[]>,
+  };
+  return { state };
+});
+
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
+  return {
+    ...actual,
+    getAuthToken: () => "",
+    setAuthToken: () => undefined,
+    getHealth: async () => ({ ok: true, model_configured: true }),
+    listTasks: async () => ({
+      tasks: [...api.state.tasks],
+      total: api.state.tasks.length,
+      offset: 0,
+      limit: 8,
+      has_more: false,
+    }),
+    createRun: async () => ({ worker_id: "w1" }),
+    injectMessage: async () => ({ ok: true }),
+    stopRun: async () => ({ ok: true }),
+    pauseRun: async () => ({ ok: true }),
+    resumeRun: async () => ({ ok: true }),
+    deleteTask: async () => ({ ok: true, task_id: "T", stopped_runs: 0 }),
+    getTaskRun: async () =>
+      api.state.live
+        ? { worker_id: "w1", task_id: "T", alive: true, done: false, events: 0 }
+        : null,
+    getTaskStatus: async () => ({
+      task_id: "T",
+      run_id: "r1",
+      status: "completed",
+      elapsed_ms: 10,
+      iteration: 1,
+      cumulative_usage: {},
+      steps_done: 0,
+      steps_total: 0,
+      plan_file: "",
+      plan_state: "",
+    }),
+    getTaskTranscript: async (taskId: string) => ({
+      task_id: taskId,
+      messages: [...(api.state.transcripts[taskId] ?? api.state.serverMessages)],
+      runs: [],
+      legacy: false,
+      truncated: false,
+    }),
+    streamRun: (_id: string, handlers: typeof api.state) => {
+      api.state.onEvent = handlers.onEvent as (ev: unknown) => void;
+      api.state.onFinish = handlers.onFinish as () => void;
+      return new AbortController();
+    },
+  };
+});
+
+function ev(type: string, fields: Record<string, unknown> = {}) {
+  return { v: 3, type, run_id: "r1", ts: 1, ...fields };
+}
+
+const userMessage = { role: "user", content: "Salut", run_id: "r1" };
+const assistantMessage = { role: "assistant", content: "Salut Joel !", run_id: "r1" };
+
+describe("App message sending", () => {
+  beforeEach(() => {
+    window.location.hash = "#/";
+    api.state.onEvent = () => undefined;
+    api.state.onFinish = () => undefined;
+    api.state.live = true;
+    api.state.serverMessages = [];
+    api.state.tasks = [];
+    api.state.transcripts = {};
+  });
+
+  it("shows a sent message once after the run completes", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.type(screen.getByLabelText("Message"), "Salut");
+    await user.click(screen.getByTestId("composer-submit"));
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeInTheDocument());
+
+    api.state.serverMessages = [userMessage];
+    await act(async () => {
+      api.state.onEvent(ev("run_started", { task_id: "T", goal: "Salut" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T"));
+    await act(async () => {
+      api.state.onEvent(ev("transcript", { role: "user", content: "Salut" }));
+    });
+    await act(async () => {
+      api.state.serverMessages = [userMessage, assistantMessage];
+      api.state.onEvent(ev("transcript", { role: "assistant", content: "Salut Joel !" }));
+    });
+    await act(async () => {
+      api.state.live = false;
+      api.state.onEvent(ev("run_finished", { task_id: "T", status: "completed" }));
+    });
+
+    await waitFor(() => expect(screen.getByText("Salut Joel !")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(within(screen.getByTestId("message-list")).getAllByText("Salut")).toHaveLength(1),
+    );
+  });
+
+  it("does not duplicate when the previous task had the same message", async () => {
+    api.state.tasks = [
+      {
+        task_id: "T0",
+        goal: "Salut",
+        created_at: "2026-12-22T12:00:00",
+        updated_at: "2026-12-22T12:05:00",
+        latest_run: "r0",
+        plan_file: "",
+        active_worker_id: "",
+      },
+    ];
+    api.state.transcripts = {
+      T0: [
+        { role: "user", content: "Salut", run_id: "r0" },
+        { role: "assistant", content: "Salut Joel !", run_id: "r0" },
+      ],
+      T: [
+        { role: "user", content: "Salut", run_id: "r1" },
+        { role: "assistant", content: "Salut Joel !", run_id: "r1" },
+      ],
+    };
+    api.state.live = false;
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("task-row")).toBeInTheDocument());
+    await user.click(screen.getByTestId("task-row"));
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T0"));
+    await waitFor(() =>
+      expect(within(screen.getByTestId("message-list")).getAllByText("Salut")).toHaveLength(1),
+    );
+    await user.click(screen.getByTestId("new-task"));
+    await waitFor(() => expect(window.location.hash).toBe("#/"));
+    await user.type(screen.getByLabelText("Message"), "Salut");
+    api.state.serverMessages = [];
+    api.state.live = true;
+    await user.click(screen.getByTestId("composer-submit"));
+
+    api.state.serverMessages = [{ role: "user", content: "Salut", run_id: "r1" }];
+    await act(async () => {
+      api.state.onEvent(ev("run_started", { task_id: "T", goal: "Salut" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T"));
+    await act(async () => {
+      api.state.onEvent(ev("transcript", { role: "user", content: "Salut" }));
+    });
+    await act(async () => {
+      api.state.serverMessages = [
+        { role: "user", content: "Salut", run_id: "r1" },
+        { role: "assistant", content: "Salut Joel !", run_id: "r1" },
+      ];
+      api.state.onEvent(ev("transcript", { role: "assistant", content: "Salut Joel !" }));
+    });
+    await act(async () => {
+      api.state.live = false;
+      api.state.onEvent(ev("run_finished", { task_id: "T", status: "completed" }));
+    });
+
+    await waitFor(() => expect(screen.getByText("Salut Joel !")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(within(screen.getByTestId("message-list")).getAllByText("Salut")).toHaveLength(1),
+    );
+  });
+});

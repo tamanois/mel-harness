@@ -95,8 +95,10 @@ from tools.files.paths import PathSandbox  # noqa: E402
 from tools.files.router import RoutedSandbox  # noqa: E402
 from tools.global_memory import (  # noqa: E402
     GLOBAL_MEMORY_INSTRUCTIONS,
+    format_memory_context,
     global_memory_recall_tool,
     global_memory_remember_tool,
+    memory_query,
 )
 from tools.investigate import investigate_tool  # noqa: E402
 from tools.memory import task_working_notes_tool  # noqa: E402
@@ -819,6 +821,17 @@ def build_agent(
         policy = apply_settings(EXECUTOR_POLICY, settings)
         toolset = resolve(candidates, policy, label="executor")
 
+    # Durable memory is recalled once, when the session's instructions are built: the
+    # block rides ``extra_instructions`` (system message), framed as unverified notes.
+    recalled = ""
+    if (
+        global_memory is not None
+        and settings.llm_agent_global_memory_auto_recall
+        and toolset is not None
+        and "global_memory_recall" in toolset.names
+    ):
+        recalled = _memory_context(global_memory, goal)
+
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
     if (
         not settings.llm_agent_instructions
@@ -848,7 +861,9 @@ def build_agent(
         model_kwargs=model_kwargs,
         context_notes=context_notes,
         tool_fragments=EXECUTOR_TOOL_INSTRUCTIONS,
-        extra_instructions=extra_instructions,
+        extra_instructions=(
+            f"{recalled}\n\n{extra_instructions}" if recalled else extra_instructions
+        ),
     )
 
 
@@ -1260,6 +1275,18 @@ def _global_memory(settings: Settings) -> GlobalMemory | None:
     except Exception as exc:  # noqa: BLE001 - durable memory must not fail the run
         LOGGER.warning("global memory unavailable (%s); continuing without it", exc)
         return None
+
+
+def _memory_context(store: GlobalMemory, goal: str) -> str:
+    """Auto-recall durable memory for this run's goal as an unverified instructions block.
+
+    Never raises: a store failure logs one WARNING and leaves the run without recalled notes.
+    """
+    try:
+        return format_memory_context(store.recall(memory_query(goal)))
+    except Exception as exc:  # noqa: BLE001 - durable memory must not fail the run
+        LOGGER.warning("global memory auto-recall failed (%s); continuing without it", exc)
+        return ""
 
 
 def _skills(settings: Settings) -> SkillStore | None:
@@ -2815,7 +2842,9 @@ def main() -> int:
                     on_compaction=_checkpoint_observer(memory_store),
                     task_root=layout.storage,
                     runtime_root=layout.runtime,
-                    goal=goal,
+                    # The goal drives auto-recall; empty uses the stable-profile fallback
+                    # instead of the synthetic "interactive" placeholder.
+                    goal=goal_text or "",
                     notifier=notifier,
                 ),
                 fields=fields,
