@@ -269,6 +269,25 @@ class BuildNotifierTest(unittest.TestCase):
         self.assertEqual([c.name for c in n._channels], ["desktop"])
         self.assertEqual(n._min_seconds, 0)
         n.close()
+    def test_desktop_false_builds_only_the_telegram_channel(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            notify, "DesktopChannel", FakeDesktopChannel
+        ):
+            web = notify.build_notifier(
+                _settings(notify_enabled="on", telegram_bot_token="123:abc", telegram_chat_id="42"),
+                desktop=False,
+            )
+            off = notify.build_notifier(
+                _settings(
+                    notify_enabled="off", telegram_bot_token="123:abc", telegram_chat_id="42"
+                ),
+                desktop=False,
+            )
+        self.assertEqual([c.name for c in web._channels], ["telegram"])
+        # The global kill switch still wins for web runs.
+        self.assertFalse(off.active)
+        web.close(timeout=0.5)
+        off.close()
 
 
 class DesktopChannelTest(unittest.TestCase):

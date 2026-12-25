@@ -127,6 +127,10 @@ export interface RunState {
   phase: RunPhase | null;
   context: ContextInfo | null;
   lastCompaction: CompactionDetail | null;
+  /** Model-context messages of the last loop, when the server reported them. */
+  contextMessages: number | null;
+  /** Run-wide tool calls reported by the last loop event, when reported. */
+  toolCallsMade: number | null;
   approval: ApprovalCard | null;
   resolvedApprovals: ResolvedApproval[];
   planQuestions: PlanQuestionsCard | null;
@@ -171,6 +175,8 @@ export function hydrateRunState(
     status?: string;
     elapsed_ms?: number | null;
     iteration?: number;
+    tool_calls_made?: number;
+    context_messages?: number;
     cumulative_usage?: Record<string, number>;
     steps_done?: number;
     steps_total?: number;
@@ -198,6 +204,8 @@ export function hydrateRunState(
     runId: str(summary.run_id),
     taskId,
     iteration: num(summary.iteration) ?? 0,
+    toolCallsMade: num(summary.tool_calls_made),
+    contextMessages: num(summary.context_messages),
     cumulative: totals(summary.cumulative_usage),
     elapsedMs: num(summary.elapsed_ms),
     stepsDone: num(summary.steps_done) ?? 0,
@@ -224,6 +232,8 @@ export function initialRunState(): RunState {
     phase: null,
     context: null,
     lastCompaction: null,
+    contextMessages: null,
+    toolCallsMade: null,
     approval: null,
     resolvedApprovals: [],
     planQuestions: null,
@@ -308,8 +318,11 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
       const iteration = num(ev.iteration) ?? next.iteration;
       const cumulative = ev.cumulative_usage !== undefined ? totals(ev.cumulative_usage) : next.cumulative;
       const totalElapsed = num(ev.total_elapsed_ms);
+      const runElapsed = num(ev.run_elapsed_ms);
       const contextLimit = num(ev.context_limit);
       const contextTokens = num(ev.context_tokens);
+      const contextMessages = num(ev.context_messages);
+      const toolCalls = num(ev.run_tool_calls_made) ?? num(ev.tool_calls_made);
       const context =
         contextTokens !== null && ev.context_source !== undefined
           ? { tokens: contextTokens, limit: contextLimit, source: str(ev.context_source) || "estimate" }
@@ -321,8 +334,10 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
         iteration,
         limit: num(ev.limit) ?? next.limit,
         cumulative,
-        elapsedMs: totalElapsed ?? next.elapsedMs,
+        elapsedMs: runElapsed ?? totalElapsed ?? next.elapsedMs,
         context,
+        contextMessages: contextMessages ?? next.contextMessages,
+        toolCallsMade: toolCalls ?? next.toolCallsMade,
       };
     }
     case "checklist_tick": {
@@ -409,10 +424,13 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
     case "run_paused":
       return { ...next, status: "paused" };
     case "run_stopped":
-      return { ...next, status: "stopped" };
+      // A stopped run must never leave a card (approval or question) on screen.
+      return { ...next, status: "stopped", approval: null, planQuestions: null };
     case "run_finished": {
       const status = str(ev.status) as RunStatus;
       const cumulative = ev.usage !== undefined ? totals(ev.usage) : next.cumulative;
+      const iteration = num(ev.iterations);
+      const toolCalls = num(ev.tool_calls_made);
       return {
         ...next,
         status: status === "completed" || status === "failed" || status === "stopped" ? status : next.status,
@@ -420,6 +438,8 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
         taskId: str(ev.task_id) || next.taskId,
         cumulative,
         elapsedMs: num(ev.elapsed_ms) ?? next.elapsedMs,
+        iteration: iteration !== null ? iteration : next.iteration,
+        toolCallsMade: toolCalls !== null ? toolCalls : next.toolCallsMade,
         error: str(ev.error),
         finalText: str(ev.text),
         approval: null,

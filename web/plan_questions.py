@@ -34,6 +34,9 @@ class PlanQuestioner:
         self._pending: dict[
             str, tuple[threading.Event, list[list[PlanAnswer] | None], Sequence[PlanQuestion]]
         ] = {}
+        # Once a run stops, no card may open again (a stop can land while the
+        # questions are still being generated, before ``ask`` registers one).
+        self._cancelled = False
         #: Set by the Runner once the run record exists; rides every event.
         self.run_id: str = ""
 
@@ -43,8 +46,8 @@ class PlanQuestioner:
         """Emit one questions card and wait for the answer.
 
         Returns the answers (timeout accepts the recommended option of each question),
-        or ``None`` when there were no questions or the run stopped first — the caller
-        keeps the draft plan either way.
+        or ``None`` when there were no questions, the run stopped first, or the card
+        was cancelled — the caller keeps the draft plan either way.
         """
         if not questions:
             return None
@@ -52,6 +55,8 @@ class PlanQuestioner:
         batch: list[list[PlanAnswer] | None] = []
         waited = threading.Event()
         with self._lock:
+            if self._cancelled:
+                return None
             self._pending[nonce] = (waited, batch, questions)
         seconds = int(timeout or DEFAULT_TIMEOUT_SECONDS)
         self._emit(
@@ -75,13 +80,18 @@ class PlanQuestioner:
         answered = waited.wait(seconds if seconds > 0 else None)
         with self._lock:
             self._pending.pop(nonce, None)
+            cancelled = self._cancelled
+        if cancelled:
+            return None
         if answered:
             return batch[0] if batch else None
         return [_recommended_answer(question) for question in questions]
 
     def resolve(self, nonce: str, answers: Sequence[Mapping[str, Any]]) -> bool:
-        """Land the user's answers on a waiting card; ``False`` when the nonce is unknown."""
+        """Land one wait's answers on a pending card; ``False`` when the nonce is unknown."""
         with self._lock:
+            if self._cancelled:
+                return False
             entry = self._pending.get(nonce)
         if entry is None:
             return False
@@ -134,9 +144,11 @@ class PlanQuestioner:
         return True
 
     def cancel_all(self) -> int:
-        """Wake every waiting card with no answers (the run stopped); returns how many."""
+        """Cancel every waiting card and refuse any later one (the run stopped)."""
         with self._lock:
+            self._cancelled = True
             entries = list(self._pending.items())
+            self._pending.clear()
         for nonce, (waited, batch, _questions) in entries:
             batch.append(None)
             self._emit(

@@ -165,6 +165,10 @@ class LoopProgress:
     context_tokens: int = 0
     context_source: str = "estimate"
     context_limit: int | None = None
+    #: Messages the conversation carries right now (the context the next request sends).
+    messages: int = 0
+    #: Tool calls executed so far in this loop (cumulative, carry included).
+    tool_calls_made: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +328,8 @@ def run_tool_loop(
             context_tokens=context_tokens,
             context_source="provider" if measured.active else "estimate",
             context_limit=context_limit,
+            messages=len(conversation),
+            tool_calls_made=tool_calls_made,
         )
         try:
             on_loop(progress)

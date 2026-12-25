@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,16 @@ class _FakeWorker:
     def terminate(self, grace: float = 5.0) -> None:
         self.terminated = True
         self._alive = False
+
+
+class _LiveWorker(_FakeWorker):
+    """Drains its scripted events once but stays alive, so a task stays "live"."""
+
+    def poll(self, timeout: float = 0.0) -> list[dict[str, Any]]:
+        if self._drained:
+            return []
+        self._drained = True
+        return self._events
 
 
 def _settings(agent_dir: Path, **overrides: Any) -> Settings:
@@ -575,6 +586,37 @@ class TaskManagementTests(_AppTestCase):
 
         return _Locked(client.app.state)
 
+    def test_the_task_list_reports_the_live_status_and_phase(self):
+        self._seed_task("task-live", "2026-01-01")
+        worker = _LiveWorker(
+            [
+                events.event(events.KIND_RUN_STARTED, "r1", task_id="task-live"),
+                events.event(events.KIND_PHASE, "r1", label="task-review", status="started"),
+            ]
+        )
+        client = self._client(_settings(self.agent_dir), worker=worker)
+        created = client.post("/api/runs", json={"goal": "g", "task_id": "task-live"})
+        self.assertEqual(created.status_code, 201)
+        with self.app_state_workers_lock(client) as workers:
+            record = next(iter(workers.values()))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and record.activity != ("running", "task-review"):
+                time.sleep(0.02)
+        page = client.get("/api/tasks", params={"limit": 100}).json()
+        row = next(task for task in page["tasks"] if task["task_id"] == "task-live")
+        self.assertEqual(row["active_worker_id"], record.worker_id)
+        self.assertEqual(row["status"], "running")
+        self.assertEqual(row["activity"], "task-review")
+
+    def test_an_idle_task_reports_no_status(self):
+        self._seed_task("task-idle", "2026-01-01")
+        client = self._client(_settings(self.agent_dir))
+        page = client.get("/api/tasks").json()
+        row = page["tasks"][0]
+        self.assertEqual(row["status"], "")
+        self.assertEqual(row["activity"], "")
+        self.assertEqual(row["active_worker_id"], "")
+
 
 class TaskArtifactTests(_AppTestCase):
     """The plan, workspace and evidence endpoints over one real task layout."""
@@ -877,6 +919,45 @@ class TaskStatusTests(_AppTestCase):
     def test_an_unknown_task_status_is_a_404(self):
         client = self._client(_settings(self.agent_dir))
         self.assertEqual(client.get("/api/tasks/nope/status").status_code, 404)
+
+    def test_status_prefers_the_run_record_totals_over_the_checkpoint(self):
+        task_dir = self._task("task-totals")
+        runs = task_dir / "runtime" / "runs"
+        runs.mkdir(parents=True)
+        (runs / "run-totals.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-totals",
+                    "task_id": "task-totals",
+                    "status": "completed",
+                    "elapsed_ms": 61_000.0,
+                    "fields": {
+                        "usage": {
+                            "prompt_tokens": 900,
+                            "completion_tokens": 100,
+                            "total_tokens": 1000,
+                        },
+                        "iterations": 19,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        checkpoint.save_checkpoint(
+            task_dir / "runtime",
+            checkpoint.Checkpoint(
+                run_id="run-totals",
+                task_id="task-totals",
+                status="completed",
+                iterations=1,
+                cumulative_usage={"total_tokens": 14},
+            ),
+        )
+        client = self._client(_settings(self.agent_dir))
+        payload = client.get("/api/tasks/task-totals/status").json()
+        self.assertEqual(payload["iteration"], 19)
+        self.assertEqual(payload["cumulative_usage"]["total_tokens"], 1000)
+        self.assertEqual(payload["elapsed_ms"], 61_000.0)
 
 
 class PlanAnswersEndpointTests(_AppTestCase):

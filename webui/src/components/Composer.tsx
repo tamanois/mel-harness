@@ -7,7 +7,8 @@
  *  Enter sends, Shift+Enter makes a newline; the textarea auto-grows. */
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ModeChip, type RunOptions } from "./ModeChip";
+import { ModeChip } from "./ModeChip";
+import { useRunOptions, type RunOptions } from "../runOptions";
 
 export function Composer({
   mode,
@@ -30,7 +31,8 @@ export function Composer({
   onStop: () => void;
 }) {
   const [text, setText] = useState("");
-  const [options, setOptions] = useState<RunOptions>({});
+  // The mode overrides are a browser-wide persisted preference, not per-component.
+  const options = useRunOptions();
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
   // Auto-grow: fit content up to the CSS max-height.
@@ -72,7 +74,7 @@ export function Composer({
 
   return (
     <div className="composer" data-testid="composer" data-mode={mode} data-running={running}>
-      <ModeChip options={options} onChange={setOptions} />
+      <ModeChip />
       <div className="composer-row">
         <textarea
           ref={areaRef}

@@ -1,6 +1,7 @@
 /** The merged plan card: the planning summary as lead, the full plan collapsed
  *  behind a disclosure. One plan produced exactly one card in the timeline. */
 
+import { CopyButton } from "./CopyButton";
 import { Markdown } from "./Markdown";
 
 export interface PlanCardPayload {
@@ -37,6 +38,12 @@ export function PlanCard({ plan }: { plan: PlanCardPayload }) {
           <Markdown text={plan.text} />
         </div>
       </details>
+      <footer className="message-actions">
+        {plan.summary ? (
+          <CopyButton text={plan.summary} label="copy summary" testId="copy-plan-summary-text" />
+        ) : null}
+        <CopyButton text={plan.text} label="copy plan" testId="copy-plan" />
+      </footer>
     </section>
   );
 }

@@ -179,3 +179,93 @@ describe("App message sending", () => {
     );
   });
 });
+
+describe("App stop settling and browser notifications", () => {
+  beforeEach(() => {
+    window.location.hash = "#/";
+    api.state.onEvent = () => undefined;
+    api.state.onFinish = () => undefined;
+    api.state.live = true;
+    api.state.serverMessages = [];
+    api.state.tasks = [];
+    api.state.transcripts = {};
+    localStorage.clear();
+  });
+
+  it("settles the stopping state when the stream closes without a terminal event", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.type(screen.getByLabelText("Message"), "Salut");
+    await user.click(screen.getByTestId("composer-submit"));
+    await act(async () => {
+      api.state.onEvent(ev("run_started", { task_id: "T", goal: "Salut" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T"));
+    await user.click(screen.getByTestId("composer-stop"));
+    await waitFor(() => expect(screen.getByTestId("composer-note")).toBeInTheDocument());
+
+    // The worker was killed before it could emit run_finished: the stream closes.
+    await act(async () => {
+      api.state.live = false;
+      api.state.onFinish();
+    });
+    await waitFor(() => expect(screen.queryByTestId("composer-note")).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("composer-stop")).toBeNull());
+  });
+
+  it("notifies the browser once when a live run completes while the tab is hidden", async () => {
+    const notifications: Array<{ title: string; body?: string }> = [];
+    class FakeNotification {
+      static permission = "granted";
+      static requestPermission = vi.fn().mockResolvedValue("granted");
+      constructor(title: string, options?: NotificationOptions) {
+        notifications.push({ title, body: options?.body });
+      }
+    }
+    vi.stubGlobal("Notification", FakeNotification);
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    localStorage.setItem("webui.browserNotify", "true");
+    const user = userEvent.setup();
+    render(<App />);
+    await user.type(screen.getByLabelText("Message"), "Salut");
+    await user.click(screen.getByTestId("composer-submit"));
+    await act(async () => {
+      api.state.onEvent(ev("run_started", { task_id: "T", goal: "Salut" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T"));
+    await act(async () => {
+      api.state.onEvent(ev("run_finished", { task_id: "T", status: "completed", text: "all done" }));
+    });
+    await waitFor(() => expect(notifications).toHaveLength(1));
+    expect(notifications[0]).toEqual({ title: "Task completed", body: "all done" });
+
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    vi.unstubAllGlobals();
+  });
+
+  it("does not notify when the preference is off", async () => {
+    const notifications: string[] = [];
+    class FakeNotification {
+      static permission = "granted";
+      constructor(title: string) {
+        notifications.push(title);
+      }
+    }
+    vi.stubGlobal("Notification", FakeNotification);
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.type(screen.getByLabelText("Message"), "Salut");
+    await user.click(screen.getByTestId("composer-submit"));
+    await act(async () => {
+      api.state.onEvent(ev("run_started", { task_id: "T", goal: "Salut" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T"));
+    await act(async () => {
+      api.state.onEvent(ev("run_finished", { task_id: "T", status: "completed", text: "all done" }));
+    });
+    expect(notifications).toEqual([]);
+    Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    vi.unstubAllGlobals();
+  });
+});

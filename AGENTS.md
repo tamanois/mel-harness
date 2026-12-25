@@ -72,11 +72,11 @@ run/resume/review commands lives in `commands.md`.
 | `core/telegram.py` | Synchronous Telegram Bot API client: `TelegramBot.send_message` / `.send_document`, `telegram_configured`, `build_telegram_bot`, `telegram_chat_for` (file chat falls back to the message chat); token is never logged or included in error text |
 | `core/text.py` | `stringify`, `shorten`, `canonical_json` (log previews, repeat detection) |
 | `client/llm_client.py` | `LLMClient`, `LLMResult`, `LLMStreamChunk`, kwargs building, image attachment, response normalization, logging |
-| `client/tool_loop.py` | Guarded tool loop: limits, guard notices, stagnation detection, per-loop progress + accounting |
+| `client/tool_loop.py` | Guarded tool loop: limits, guard notices, stagnation detection, per-loop progress + accounting (`LoopProgress` also carries the context message count and the loop's tool-call count) |
 | `client/context.py` | Prompt estimation, tool-result capping, elision and compaction (never imports litellm) |
 | `client/images.py` | Image download → EXIF fix → resize → data URL; `image_part` content helper |
 | `agents/agent.py` | `Agent` (instructions, tools, handlers, model_kwargs) + system-message helper |
-| `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence |
+| `agents/session.py` | `ChatSession`, `RunResult`, `RunStatus` — per-turn status, timing and history persistence; `session.totals` accumulates iterations, tool calls and usage across the session's turns (a resume carry adds only its delta) |
 | `agents/planner.py` | Planning phase: plan naming/naming helpers, plan file I/O, plan state file, planner agent, executor addendum |
 | `agents/command_reviewer.py` | Command-review Agent (read-only `list_files`/`search_names`/`read_file` over the shared workspace, or no tools when `llm_agent_command_reviewer_read_files` is off) and verdict parsing; one fresh turn per proposed command |
 | `agents/task_reviewer.py` | Post-run task-review Agent: read-only workspace/`.task/` verification (with the `investigate` sub-agent) plus the bound checklist tools; ticks proven work, unticks unsupported ticks, free-text assessment, and the executor feedback prompt used by `fix` mode |
@@ -84,13 +84,14 @@ run/resume/review commands lives in `commands.md`.
 | `agents/computer_subagent.py` | Computer sub-agent: Cua Driver MCP tools behind a default-deny allow-list, self-describing screen reads that keep the accessibility tree, no file/shell/memory tools; owns its instructions, allow policy and budgets |
 | `agents/investigator.py` | Read-only investigator sub-agent behind the `investigate` tool: allow-listed web/file tools, no writes or shell |
 | `agents/evidence.py` | `EvidenceSink`: persist fetched payloads under task storage (`.task/evidence/`) |
-| `agents/journal.py` | `Journal`: append-only JSONL record of every context message, framed by `run_start`/`run_end` markers; `read_journal`/`journal_runs` |
+| `agents/journal.py` | `Journal`: append-only JSONL record of every context message, framed by `run_start`/`run_end` markers; `read_journal`/`journal_runs`; `REVIEWER_SCOPE` is the `meta.scope` the task reviewer's own turns carry |
 | `agents/memory.py` | `MemoryStore`: append-only task working-notes store + materialized view |
 | `agents/global_memory.py` | `GlobalMemory`: durable cross-run memory in one local ChromaDB collection (`save`/`update`/`forget`/`recall`, similarity dedupe, char caps, Chroma embedding functions) |
 | `agents/embeddings.py` | `embedding_function(settings)`: the embedding function shared by global memory and the skills index (selected by `llm_agent_global_memory_embedding_function`) |
 | `agents/skills.py` | `SkillStore`: the scanned skills library (`list`/`read`/hybrid `search`, `refresh`, `snapshot`/`layout_problems`); every skill entry carries its absolute `skill_dir`; the Chroma index sits beside the library (`<name>-index`, migrating a legacy in-root `.index/`); degrades to text-only on index failures |
 | `agents/skill_author.py` | Skill-author sub-agent: confined `FileTools` (root IS the library; `<skill>/SKILL.md`, no wrapper, no dot-dirs) + `exec_command` (inherits the run's exec mode) + read-only `skills`, never `save_skill`; must verify with `skills(list)` and test bundled scripts before finishing |
 | `agents/tasks.py` | Task identity: `runtime/task.json` manifest, per-task storage/runtime, `runtime/runs/`, id resolution, `bind_workspace` |
+| `agents/summary.py` | Completion-notification summary sidecar: one tools-free, history-free model call (`completion_summary`) seeded with the goal, final report and plan progress; never journals or touches the executor's conversation; degrades to the fallback text |
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
@@ -112,19 +113,19 @@ run/resume/review commands lives in `commands.md`.
 | `scripts/memory_cli.py` | Manual global-memory browser CLI (`list` / `get` / `recall` / `add` / `update` / `delete`); reads the same settings as the agent |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
-| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list + `DELETE /api/tasks/{id}`, merged transcript, plan/files, byte-for-byte file download (`GET /api/tasks/{id}/download`,
+| `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list — each row carries the live `status`/`activity` from `_RunRecord` — + `DELETE /api/tasks/{id}`, merged transcript, plan/files, byte-for-byte file download (`GET /api/tasks/{id}/download`,
 octet-stream attachment via `FileTools.read_bytes`/`operations.read_file_bytes`, capped at
 `MAX_DOWNLOAD_BYTES`), context snapshot (`GET /api/tasks/{id}/context`), latest-run status summary (`GET /api/tasks/{id}/status`), run list + per-run log tail (`GET /api/tasks/{id}/runs`, `…/runs/<run>/log`), approvals + plan answers, settings GET/PATCH, dependencies probe + whitelisted install actions (`/api/dependencies…`), logs tail, health incl. `name`/`model_configured`/`spa_built`), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples; binds `0.0.0.0` by default (warns when open without a token) |
 | `web/worker.py` | One run per subprocess: JSON-RPC on stdin, versioned events on stdout (real stdout is redirected to the logger); `_apply_overrides` re-copies `Settings` for the run's exec/plan/reviewer modes |
 | `web/workers.py` | Server-side spawner: one worker per run, `build_worker_env(settings)` re-materializes every Settings field as an uppercase env var (None pops a stale var, `SecretStr` unwrapped, containers JSON-dumped) so the subprocess reads the server's live config |
-| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer, and review-only runs journal the reviewer's assessment |
-| `web/approvals.py` | `WebApprover`: nonce cards with risk/purpose/narration, blocking `resolve`, `cancel_all` on stop; `normalize_decision` maps the wire vocabulary |
-| `web/plan_questions.py` | `PlanQuestioner`: the interactive-plan card channel — emits `plan_questions`, blocks on `resolve`, accepts the recommended answers on timeout, `cancel_all` on stop |
+| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); emits run-wide accounting (`cumulative_usage`, `run_elapsed_ms`, `run_tool_calls_made`, `context_messages` on `loop`; total elapsed/usage on `run_finished` and the run record's `fields`); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer; journals reviewer turns with `meta.scope="task_reviewer"`; passes a stop-only control into the planner and reviewer; builds a Telegram-only notifier (`desktop=False`) and sends the outcome notice with the shared completion summary |
+| `web/approvals.py` | `WebApprover`: nonce cards with risk/purpose/narration, blocking `resolve`, `cancel_all` on stop (permanent: a later `ask` is denied without a card); `normalize_decision` maps the wire vocabulary |
+| `web/plan_questions.py` | `PlanQuestioner`: the interactive-plan card channel — emits `plan_questions`, blocks on `resolve`, accepts the recommended answers on timeout, `cancel_all` on stop (permanent: a stop that lands before `ask` never opens a card) |
 | `web/events.py` | The versioned event schema (`SCHEMA_VERSION=3`) incl. the `log` and `plan_questions` kinds; kind-for-kind parity with `webui/src/events.ts` is enforced by `tests/test_web_events_parity.py` |
 | `web/settings_store.py` | Editable settings overlay: `FieldSpec` descriptors (label/group/section/kind/options/option_help/help/common/nullable/min/max/step/restart/secret), `SETTINGS_SECTIONS` sub-headings per group, curated ~141-field `EDITABLE_FIELDS` (parity with `Settings` is enforced by `tests/test_web_app.py`), `.web-settings.json` overlay (mode 0600) in the agent dir, `overlay_active` detection; secrets never leave the server as values |
 | `web/dependencies.py` | The read-only offline dependency probe (`probe`) and the whitelisted install actions: fixed server-side argv only, one `InstallJob` at a time with a bounded output tail, timeout kills the process group, secret env vars stripped; `command_binary` reads the real launcher past `env K=V` prefixes |
 | `web/log_stream.py` | `format_record` (`clock LEVEL logger text`, 4000-char cap), `parse_record_line` (the inverse, for the run-picker log view) + `RunLogBridge` logging.Handler: emits `log` events for the run's worker and tees the same lines to `runtime/runs/<run>.log`; `install()` attaches it to the root logger |
-| `webui/` | React SPA (the UI brand lives in `src/brand.ts`, `APP_NAME`): `src/api.ts` (REST + SSE client), `src/state.ts` (pure event reducer), `src/routes.ts` / `src/theme.ts` / `src/toolVisibility.ts` (routing, persisted light/dark theme, persisted tool args/results toggles), `src/components/` (incl. the settings page with section headings, the logs modal with its run picker, the dependencies page, the health page, the plan-questions card), Vitest unit tests, Playwright e2e against `e2e/mock-server.mjs`, which speaks the v3 contract end to end |
+| `webui/` | React SPA (the UI brand lives in `src/brand.ts`, `APP_NAME`): `src/api.ts` (REST + SSE client), `src/state.ts` (pure event reducer), `src/routes.ts` / `src/theme.ts` / `src/toolVisibility.ts` (routing, persisted light/dark theme, persisted show-tool-calls/args/results toggles) / `src/runOptions.ts` (persisted mode-chip overrides + option help) / `src/browserNotify.ts` (opt-in in-browser notifications); `src/components/` (incl. the settings page with section headings, the logs modal with its run picker, the dependencies page, the health page, the plan-questions card, the copy button with inline feedback), Vitest unit tests, Playwright e2e against `e2e/mock-server.mjs`, which speaks the v3 contract end to end |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
 | `main.py` | Launcher only: delegates to `cli.demo.main()` |
 | `tests/` | `unittest`, fully mocked, no network |
@@ -359,7 +360,7 @@ share a file; `core/run_log.py` brackets every turn with a
 and a matching `RUN <run_id> END status=… elapsed=…` footer with iterations, tool calls and tokens.
 The library must stay silent when embedded — never call `configure_logging` from `client/` or `agents/`.
 
-**Notifications** (`core/notify.py`, wired only by `cli/run_agent.py`) — four events: `approval`,
+**Notifications** (`core/notify.py`, wired by `cli/run_agent.py` and `web/runner.py`) — four events: `approval`,
 `approval_silent`, `completion`, `failure`. The public `Notifier.notify()` never raises: an inert
 no-channel notifier is free to call, delivery errors disable one channel with a single warning and
 a raised channel is removed after the fan-out. `Channel` is a Protocol (`name`, `send`, `close`) so
@@ -371,15 +372,21 @@ ignores headless-desktop detection, so servers still deliver); it posts one mess
 Approval notices carry **risk and purpose only**, never command text,
 narration or goal; `_notifying_prompter` in `cli/run_agent.py` pops the notice around the exec
 approval ask and sends the `approval_silent` rear-view when a `permissive` timeout meant "yes". One
-end-of-run outcome notice is emitted per run from the `finally` of `_run_goal`/`_review_only`;
-a completed run's notice carries an executor-written summary (`COMPLETION_SUMMARY_PROMPT`, capped at
-`OUTCOME_SUMMARY_MAX_WORDS` = 300 words by `_clean_summary`), requested only when
-`Notifier.enabled_for(EVENT_COMPLETION)` is true and falling back to the final report on failure;
+end-of-run outcome notice is emitted per run from the `finally` of `_run_goal`/`_review_only` and of
+the web `Runner`; a completed run's notice carries a short model-written summary
+(`agents/summary.py::completion_summary`, one tools-free, journal-free turn seeded with the goal,
+final report and plan progress; capped at `OUTCOME_SUMMARY_MAX_WORDS` = 300 words by
+`_clean_summary`), requested only when `Notifier.enabled_for(EVENT_COMPLETION)` is true and falling
+back to the final report on failure — never an extra executor turn, so the conversation is untouched;
+the same summary is requested on every notifying CLI path (including plan-`only` and review-only).
 `NOTIFY_MIN_SECONDS` gates completions only (failures always notify), dedupe is by
 `(event, title, message)` and delivery past an approval cap of 5 suppresses further approvals.
-`build_notifier(settings)` reads `llm_agent_notify_enabled/events/min_seconds`; `auto` skips a
-headless desktop or `CI`, and the library stays silent when embedded — like logging, notifications
-are configured by CLI entry points only.
+`build_notifier(settings, *, desktop=True)` reads `llm_agent_notify_enabled/events/min_seconds`;
+`auto` skips a headless desktop or `CI`, and `desktop=False` (the web runner) builds Telegram only —
+web runs never raise desktop pop-ups. The web runner closes its notifier after the notice so the
+queued Telegram send drains before the worker exits. In-browser notifications are the SPA's own
+opt-in preference (`webui/src/browserNotify.ts`, `Notification` API, fires once per live run that
+finishes while the tab is hidden).
 
 **Telegram file delivery** (`tools/telegram.py`, wired by `cli/run_agent.py::build_toolset`) —
 `send_file_to_user(path, caption?)` is offered to the executor only when exec tools are on **and**
@@ -422,6 +429,12 @@ sub-agents never get it (they build with `with_exec=False`).
 - **Loop accounting**: `LLMResult.elapsed_ms` is the whole call's wall clock (request for a single
   turn, every loop for a tool run) and `LLMResult.cumulative_usage` sums `prompt/completion/total`
   tokens across loops. `LLMToolLoopError` carries the same two values so an abort still reports them.
+  `LoopProgress` also carries `messages` (the context message count) and `tool_calls_made`
+  (cumulative for the loop). The web runner layer adds run-wide totals on top: `cumulative_usage` on
+  a `loop` event is the run total across every phase and turn (`_combine_usage` freezes what came
+  before when a fresh loop restarts at iteration 1), alongside `run_elapsed_ms`,
+  `run_tool_calls_made` and `context_messages`; `run_finished` reports the total wall clock and the
+  run-wide usage, and the same totals land in the run record's `fields` so a reload hydrates them.
 - **Progress callback**: `on_loop` receives one `LoopProgress` per assistant turn (iteration, limit,
   per-loop and total elapsed, per-loop and cumulative usage, tool names, assistant text) and the
   `Compaction` that preceded it (pre-loop or mid-loop, else `None`), including
@@ -556,7 +569,15 @@ executor as a user turn on the same session (`feedback_prompt`, framed as audit 
 and re-verifies, up to `llm_agent_task_reviewer_max_rounds`. A non-completed review or aborted fix
 turn falls back to the deterministic reconciliation turn, so a broken audit never loses ticks and
 never fails the run. The reviewer session is wired with the same `on_loop`/`on_message` observers as
-the executor, so `LLM_AGENT_VERBOSE_LOOP` shows its turns. `llm_agent_task_reviewer_max_tokens=0`
+the executor, so `LLM_AGENT_VERBOSE_LOOP` shows its turns; it also journals its own assistant/tool
+turns tagged `meta.scope="task_reviewer"` + `meta.label` (`_review_journal`, called by the CLI and
+the web runner) so the chat streams the review like the executor and the planner, while its final
+verdict is the `meta.kind="task_review"` block; `_run_evidence` and `planner.conversation_digest`
+skip reviewer-scope entries so the reviewer never reads its own past turns as executor evidence.
+`_task_review` also accepts a stop-only `control` (the web runner's `_stop_only`), passed to the
+reviewer session and checked between fix rounds and before the fallback reconcile, so a stop ends
+the review at the next assistant-turn boundary instead of after its whole budget.
+`llm_agent_task_reviewer_max_tokens=0`
 (default) sends no `max_tokens` at all. `off` (the default) is byte-for-byte the old behavior; the
 reviewer runs after every completed goal turn (with a plan it verifies the checklist, including an
 already-complete state). Without a plan (or with an empty state) the checklist tools are not
@@ -628,7 +649,10 @@ new task unless `--resume` is passed, `--task-id` selects one task and implies r
 alone takes the latest), and `--workspace <path>` (or an absolute `LLM_AGENT_WORKSPACE`) points the
 shared
 workspace elsewhere. `bind_workspace` returns a settings copy with `llm_agent_dir` pointed at the
-shared workspace; task storage is reached via the router, not the binding.
+shared workspace; task storage is reached via the router, not the binding. `RunCheckpoint.save`
+snapshots `session.totals` (the conversation's accumulated iterations, tool calls and usage), so a
+completed run's checkpoint — and `GET /api/tasks/{id}/context` — reports real numbers; a cold resume
+seeds those totals back into the session.
 
 **Task manifest and run records** — `runtime/task.json` (`agents/tasks.py::TaskManifest`) is the
 machine-readable identity: `task_id`, `slug`, `created_at`, the verbatim `goal` and `goal_source`,
@@ -644,7 +668,19 @@ writes `running` before the first turn, and `finish_record` replaces it with the
 `phases`, plan paths and elapsed time. `start_run`/`finish_run` share the active record's `run_id`,
 so every plan/goal/reconcile banner in one process carries the same id and appends a phase. A
 record left `running` is reported as `aborted` on read. Both writes are atomic and never fail the
-run.
+run. A web run also stores its run-wide `usage`, `iterations` and `tool_calls_made` in the record's
+`fields`, so `GET /api/tasks/{id}/status` hydrates the same numbers the live run showed (the record
+wins over the checkpoint), and `GET /api/tasks` tags each row with the live worker's
+`status`/`activity` (phase label) from the in-memory `_RunRecord`.
+
+**Web stop semantics** — `Runner.stop()` sets the stop flag, wakes a paused run and cancels pending
+cards; `WebApprover.cancel_all` and `PlanQuestioner.cancel_all` set a permanent cancelled flag, so a
+stop that lands before `ask` registers never opens a card. The runner passes a side-effect-free
+`_stop_only` control into the planner and the task reviewer so a stop takes effect at the next
+assistant-turn boundary inside a phase, and `_interactive_refine` re-checks the flag after generating
+questions and after `ask` returns (including timeout answers). A worker killed after
+`STOP_GRACE_SECONDS` emits no `run_finished`; the SPA settles on SSE close by re-reading
+`/api/tasks/{id}/status` instead of staying in "Stopping…".
 
 **Task working notes, global memory, evidence and journal** — `web_fetch` persists its full
 payload to `tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns

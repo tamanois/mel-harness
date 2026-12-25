@@ -106,8 +106,22 @@ function ContextTab({
             <ContextPanel context={state.context} lastCompaction={state.lastCompaction} />
             <dl className="context-facts">
               <div>
-                <dt>messages</dt>
-                <dd data-testid="context-message-count">{state.messages.length}</dd>
+                <dt>context messages</dt>
+                <dd data-testid="context-message-count">{state.contextMessages ?? "—"}</dd>
+              </div>
+              <div>
+                <dt>iterations</dt>
+                <dd data-testid="context-iteration-count">{state.iteration}</dd>
+              </div>
+              <div>
+                <dt>tool calls</dt>
+                <dd data-testid="context-tool-count">
+                  {state.toolCallsMade === null ? "—" : state.toolCallsMade}
+                </dd>
+              </div>
+              <div>
+                <dt>total tokens</dt>
+                <dd data-testid="context-token-count">{state.cumulative.total_tokens}</dd>
               </div>
               <div>
                 <dt>compactions</dt>
@@ -172,7 +186,7 @@ function ContextTab({
                   <dd data-testid="context-snapshot-tools">{snapshot.tool_calls_made}</dd>
                 </div>
                 <div>
-                  <dt>cumulative tokens</dt>
+                  <dt>session tokens</dt>
                   <dd data-testid="context-snapshot-tokens">
                     {snapshot.cumulative_usage.total_tokens ?? 0}
                   </dd>

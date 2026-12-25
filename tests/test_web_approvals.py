@@ -123,6 +123,15 @@ class WebApproverTests(unittest.TestCase):
         # The default the card documents for requests that carry no timeout.
         self.assertEqual(DEFAULT_TIMEOUT_SECONDS, 300)
 
+    def test_cancel_before_ask_denies_without_opening_a_card(self):
+        collector = _Collector()
+        approver = WebApprover(collector)
+        self.assertEqual(approver.cancel_all(), 0)
+        # A stop that landed before the question registered never blocks or shows a card.
+        self.assertEqual(approver.ask(_request(), timeout=10), DENIED)
+        self.assertEqual(collector.events, [])
+        self.assertFalse(approver.resolve("abc123", APPROVED))
+
     def test_cancel_all_denies_every_waiting_card(self):
         collector = _Collector()
         approver = WebApprover(collector)

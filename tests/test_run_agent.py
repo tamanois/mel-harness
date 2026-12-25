@@ -2273,84 +2273,63 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
-    def test_completion_notice_carries_the_executor_summary(self) -> None:
+    def test_completion_notice_carries_the_summarizer_answer(self) -> None:
         recorder = RecordingNotifyChannel()
         notifier = run_agent.notify.Notifier([recorder])
         try:
             with mock.patch.object(run_agent, "build_session", return_value="session"), \
                     mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                    mock.patch.object(
+                        run_agent.summary_agent,
+                        "completion_summary",
+                        return_value="Wrote notes.md and verified it",
+                    ) as summarizer, \
                     redirect_stdout(io.StringIO()):
                 code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
         finally:
             notifier.close()
         self.assertEqual(code, 0)
-        self.assertEqual([turn["label"] for turn in self.turns], ["goal", "summary"])
-        self.assertEqual(self.turns[1]["text"], run_agent.COMPLETION_SUMMARY_PROMPT)
+        # The summary is its own sidecar call: the executor takes no extra turn.
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+        summarizer.assert_called_once()
+        self.assertEqual(summarizer.call_args.kwargs["goal"], "build it")
+        self.assertEqual(summarizer.call_args.kwargs["status"], "completed")
         completions = [
             notice for notice in recorder.sent
             if notice.event == run_agent.notify.EVENT_COMPLETION
         ]
         self.assertEqual(len(completions), 1)
-        self.assertIn("summary answer", completions[0].message)
+        self.assertIn("Wrote notes.md and verified it", completions[0].message)
 
-    def test_inactive_notifier_skips_the_summary_turn(self) -> None:
+    def test_inactive_notifier_skips_the_summary(self) -> None:
         notifier = run_agent.notify.Notifier([])
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent.summary_agent, "completion_summary") as summarizer, \
                 redirect_stdout(io.StringIO()):
             code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
         self.assertEqual(code, 0)
+        summarizer.assert_not_called()
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
-    def test_failed_summary_falls_back_to_the_final_report(self) -> None:
+    def test_summary_error_falls_back_to_the_final_report(self) -> None:
         recorder = RecordingNotifyChannel()
         notifier = run_agent.notify.Notifier([recorder])
-
-        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
-            self.turns.append({"session": session, "text": text, "label": label})
-            if label == "summary":
-                return RunResult(status=RunStatus.FAILED, error="summary boom", iterations=1)
-            return RunResult(
-                status=RunStatus.COMPLETED, text="goal answer", iterations=1, elapsed_ms=1000.0
-            )
-
         try:
             with self.assertLogs(run_agent.LOGGER.name, level="WARNING"):
                 with mock.patch.object(run_agent, "build_session", return_value="session"), \
-                        mock.patch.object(run_agent, "_turn", side_effect=turn), \
+                        mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                        mock.patch.object(
+                            run_agent.summary_agent,
+                            "completion_summary",
+                            side_effect=RuntimeError("summary boom"),
+                        ), \
                         redirect_stdout(io.StringIO()):
                     code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
         finally:
             notifier.close()
         self.assertEqual(code, 0)
-        self.assertEqual([t["label"] for t in self.turns], ["goal", "summary"])
-        completions = [
-            notice for notice in recorder.sent
-            if notice.event == run_agent.notify.EVENT_COMPLETION
-        ]
-        self.assertEqual(len(completions), 1)
-        self.assertIn("goal answer", completions[0].message)
-
-    def test_summary_turn_error_never_fails_the_run(self) -> None:
-        recorder = RecordingNotifyChannel()
-        notifier = run_agent.notify.Notifier([recorder])
-
-        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
-            if label == "summary":
-                raise RuntimeError("summary boom")
-            return RunResult(
-                status=RunStatus.COMPLETED, text="goal answer", iterations=1, elapsed_ms=1000.0
-            )
-
-        try:
-            with self.assertLogs(run_agent.LOGGER.name, level="WARNING"):
-                with mock.patch.object(run_agent, "build_session", return_value="session"), \
-                        mock.patch.object(run_agent, "_turn", side_effect=turn), \
-                        redirect_stdout(io.StringIO()):
-                    code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
-        finally:
-            notifier.close()
-        self.assertEqual(code, 0)
+        self.assertEqual([t["label"] for t in self.turns], ["goal"])
         completions = [
             notice for notice in recorder.sent
             if notice.event == run_agent.notify.EVENT_COMPLETION
@@ -2379,6 +2358,29 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(record["task_id"], task.name)
         self.assertEqual(record["prompt"], "build it")
         self.assertEqual(manifest["latest_run"], record["run_id"])
+
+    def test_the_run_record_carries_the_run_wide_usage_totals(self) -> None:
+        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+            return RunResult(
+                status=RunStatus.COMPLETED,
+                text="done",
+                iterations=2,
+                tool_calls_made=1,
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                elapsed_ms=1000.0,
+            )
+
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=turn), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {})
+
+        self.assertEqual(code, 0)
+        runs = list((self.agent_dir / "tasks").glob("*/runtime/runs/*.json"))
+        record = json.loads(runs[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["fields"]["usage"]["total_tokens"], 15)
+        self.assertEqual(record["fields"]["tool_calls_made"], 1)
+        self.assertEqual(record["fields"]["iterations"], 2)
 
     def test_only_mode_stops_after_the_plan(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
@@ -2647,6 +2649,25 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         review.assert_called_once()
         reconcile.assert_not_called()
+        self.assertIn("review=200ms", out.getvalue())
+
+    def test_plan_off_still_runs_the_reviewer_against_the_goal(self) -> None:
+        review_run = RunResult(status=RunStatus.COMPLETED, text="reviewed", elapsed_ms=200.0)
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_task_review", return_value=[("review", review_run)]
+                ) as review, \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(
+                self._settings("off", llm_agent_task_reviewer_mode="review"), {}
+            )
+
+        self.assertEqual(code, 0)
+        review.assert_called_once()
+        # No plan exists, so the reviewer audits the goal rather than a checklist.
+        self.assertIsNone(review.call_args.args[2])
+        self.assertEqual(review.call_args.kwargs["goal"], "build it")
         self.assertIn("review=200ms", out.getvalue())
 
     def test_fix_mode_reports_the_review_phases(self) -> None:
@@ -2934,6 +2955,20 @@ class ResumeIntroTests(unittest.TestCase):
         self.assertNotIn("Original goal:", text)
         self.assertNotIn("Previous run", text)
 
+    def test_evidence_skips_reviewer_turns_but_keeps_the_work(self) -> None:
+        messages = [
+            {"role": "user", "content": "the goal"},
+            {"role": "assistant", "content": "reviewer chatter", "meta": {"scope": "task_reviewer"}},
+            {"role": "assistant", "content": "the executor work"},
+        ]
+        evidence = run_agent._run_evidence(messages)
+
+        self.assertNotIn("reviewer chatter", evidence)
+        self.assertIn("the executor work", evidence)
+        digest = run_agent.planner.conversation_digest(messages, total_chars=1000)
+        self.assertNotIn("reviewer chatter", digest)
+        self.assertIn("the executor work", digest)
+
 
 class TaskReviewDispatchTests(unittest.TestCase):
     """``_task_review`` verifies, fixes and reports; a failed audit never loses ticks."""
@@ -3132,6 +3167,69 @@ class TaskReviewDispatchTests(unittest.TestCase):
         extra = build.call_args.kwargs["extra_toolsets"]
         names = {name for toolset in extra for name in toolset.names}
         self.assertIn("investigate", names)
+
+    def test_the_reviewer_session_gets_the_journal_and_stop_control(self) -> None:
+        plan = self._plan()
+        session = mock.Mock()
+        session.history = []
+        journal: list[dict[str, Any]] = []
+        control = lambda: None  # noqa: E731 - a plain stop-control callable
+        captured: dict[str, Any] = {}
+
+        class _FakeReviewer:
+            def __init__(self, client: Any, agent: Any, **kwargs: Any) -> None:
+                captured.update(kwargs)
+
+            def send(self, prompt: str) -> RunResult:
+                return RunResult(status=RunStatus.COMPLETED, text="all verified", elapsed_ms=1.0)
+
+        with mock.patch.object(run_agent, "ChatSession", _FakeReviewer), \
+                mock.patch.object(run_agent, "_reconcile", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            run_agent._task_review(
+                session,
+                self._settings("review"),
+                plan,
+                task_root=None,
+                fields={},
+                journal=journal.append,
+                control=control,
+            )
+
+        self.assertIs(captured.get("control"), control)
+        self.assertTrue(callable(captured.get("journal")))
+        # The wrapper tags each reviewer entry with its scope and label, keeping a notice's kind.
+        captured["journal"](
+            {
+                "role": "user",
+                "content": "guard notice",
+                "meta": {"kind": "notice", "subtype": "guard"},
+            }
+        )
+        self.assertEqual(journal[-1]["meta"]["scope"], "task_reviewer")
+        self.assertEqual(journal[-1]["meta"]["label"], "review")
+        self.assertEqual(journal[-1]["meta"]["kind"], "notice")
+
+    def test_a_pending_stop_skips_the_fix_round_and_the_reconcile(self) -> None:
+        from client.tool_loop import TurnControl
+
+        plan = self._plan()
+        session = mock.Mock()
+        session.history = []
+        stop = lambda: TurnControl(action="stop")  # noqa: E731 - a plain stop-control callable
+        with mock.patch.object(
+            run_agent,
+            "_review_turn",
+            return_value=RunResult(status=RunStatus.COMPLETED, text="missing", elapsed_ms=1.0),
+        ), mock.patch.object(run_agent, "_reconcile") as reconcile, redirect_stdout(
+            io.StringIO()
+        ):
+            phases = run_agent._task_review(
+                session, self._settings("fix"), plan, task_root=None, fields={}, control=stop
+            )
+
+        self.assertEqual([label for label, _ in phases], ["review"])
+        reconcile.assert_not_called()
 
 
 
@@ -3808,3 +3906,58 @@ class RecordingNotifyChannel:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunRecordTotalsTests(unittest.TestCase):
+    """The CLI writes the same run-wide totals and journal blocks the web runner does."""
+
+    def test_record_run_totals_sums_usage_and_counts_calls(self) -> None:
+        fields: dict[str, Any] = {}
+        run_agent._record_run_totals(
+            fields,
+            [
+                RunResult(
+                    status=RunStatus.COMPLETED,
+                    iterations=3,
+                    tool_calls_made=2,
+                    usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                ),
+                None,
+                RunResult(
+                    status=RunStatus.COMPLETED,
+                    iterations=4,
+                    tool_calls_made=5,
+                    usage={"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27},
+                ),
+            ],
+        )
+
+        self.assertEqual(
+            fields["usage"],
+            {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42},
+        )
+        self.assertEqual(fields["tool_calls_made"], 7)
+        self.assertEqual(fields["iterations"], 4)
+
+    def test_journal_helpers_mirror_answers_and_verdicts(self) -> None:
+        entries: list[dict[str, Any]] = []
+        run_agent._journal_answer(
+            entries.append, RunResult(status=RunStatus.COMPLETED, text="done")
+        )
+        run_agent._journal_verdict(
+            entries.append,
+            [
+                ("review", RunResult(status=RunStatus.COMPLETED, text="all verified")),
+                ("fix-1", RunResult(status=RunStatus.COMPLETED, text="")),
+                ("reconcile", RunResult(status=RunStatus.COMPLETED, text="reconciled")),
+            ],
+        )
+
+        self.assertEqual(entries[0], {"role": "assistant", "content": "done"})
+        self.assertEqual(
+            entries[1]["meta"],
+            {"kind": "task_review", "label": "review", "scope": "task_reviewer"},
+        )
+        # An empty answer is skipped; a reconcile keeps its own kind without reviewer scope.
+        self.assertEqual(entries[2]["meta"], {"kind": "reconcile", "label": "reconcile"})
+        self.assertEqual(len(entries), 3)

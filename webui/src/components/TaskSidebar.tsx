@@ -1,7 +1,19 @@
-/** The task-only sidebar: New task, paged task rows (goal, age, live pulse,
+/** The task-only sidebar: New task, paged task rows (goal, age, live status,
  *  selection), "See more", and the bottom `⋯` menu trigger. Mobile: a drawer. */
 
 import type { TaskInfo } from "../api";
+import { phaseLabel } from "../state";
+
+/** The live status of a row: "running"/"paused" (the phase when known), else "". */
+export function taskActivity(task: TaskInfo): string {
+  const status = task.status ?? "";
+  if (status === "paused") return "paused";
+  if (status === "running") {
+    return (task.activity && phaseLabel({ label: task.activity, status: "started" })) || "running";
+  }
+  if (!status && task.active_worker_id) return "running";
+  return "";
+}
 
 function relTime(iso: string): string {
   const then = Date.parse(iso);
@@ -56,6 +68,8 @@ export function TaskSidebar({
         )}
         {tasks.map((task) => {
           const goal = task.goal?.trim() || task.task_id;
+          const activity = taskActivity(task);
+          const live = Boolean(activity);
           return (
             <button
               key={task.task_id}
@@ -63,7 +77,8 @@ export function TaskSidebar({
               className={`task-row ${task.task_id === activeTaskId ? "task-row-active" : ""}`}
               data-testid="task-row"
               data-task-id={task.task_id}
-              data-live={task.active_worker_id ? "true" : "false"}
+              data-live={live ? "true" : "false"}
+              data-status={activity || undefined}
               aria-current={task.task_id === activeTaskId}
               onClick={() => onSelect(task.task_id)}
             >
@@ -72,8 +87,14 @@ export function TaskSidebar({
                   {goal.length > 90 ? `${goal.slice(0, 90)}…` : goal}
                 </span>
                 <span className="task-row-meta">
-                  {task.active_worker_id && (
-                    <span className="task-pulse" data-testid="task-pulse" aria-label="running" />
+                  {live && (
+                    <span
+                      className={`task-status${activity === "paused" ? " task-status-paused" : ""}`}
+                      data-testid="task-status"
+                    >
+                      <span className="task-pulse" aria-hidden />
+                      {activity}
+                    </span>
                   )}
                   <span data-testid="task-row-age">{relTime(task.updated_at || task.created_at)}</span>
                 </span>

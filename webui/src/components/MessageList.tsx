@@ -4,9 +4,11 @@
  *  One source: merged-journal fetch + live transcript events. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CopyButton } from "./CopyButton";
 import { Markdown } from "./Markdown";
 import { PlanCard, type PlanCardPayload } from "./PlanCard";
 import { ToolActivityCard, type ToolCallLike } from "./ToolActivityCard";
+import { useToolVisibility } from "../toolVisibility";
 
 export interface ChatMessage {
   key: string;
@@ -150,8 +152,20 @@ function resultsFor(
   return paired;
 }
 
-function Bubble({ message, results }: { message: ChatMessage; results: Map<string, string | undefined> }) {
+function Bubble({
+  message,
+  results,
+  showCalls,
+}: {
+  message: ChatMessage;
+  results: Map<string, string | undefined>;
+  /** The display toggle: false hides every tool activity card. */
+  showCalls: boolean;
+}) {
   const kind = typeof message.meta?.kind === "string" ? message.meta.kind : "";
+  const scope = typeof message.meta?.scope === "string" ? message.meta.scope : "";
+  const reviewer = scope === "task_reviewer";
+  const label = metaString(message, "label");
   if (message.plan) {
     // The merged plan card: summary lead + collapsed full plan (one per plan).
     return <PlanCard plan={message.plan} />;
@@ -165,14 +179,28 @@ function Bubble({ message, results }: { message: ChatMessage; results: Map<strin
       >
         <header className="review-head">planning summary</header>
         <Markdown text={message.content} />
+        <footer className="message-actions">
+          <CopyButton text={message.content} testId="copy-plan-summary" />
+        </footer>
       </section>
     );
   }
   if (kind === "task_review" || kind === "reconcile") {
     return (
-      <section className="review-block" data-testid="review-block" data-kind={kind}>
-        <header className="review-head">{kind === "task_review" ? "task review" : "reconciliation"}</header>
+      <section
+        className="review-block"
+        data-testid="review-block"
+        data-kind={kind}
+        data-scope={scope || undefined}
+      >
+        <header className="review-head">
+          {kind === "task_review" ? "task review" : "reconciliation"}
+          {kind === "task_review" && label ? ` · ${label}` : ""}
+        </header>
         <Markdown text={message.content} />
+        <footer className="message-actions">
+          <CopyButton text={message.content} testId="copy-review" />
+        </footer>
       </section>
     );
   }
@@ -211,9 +239,18 @@ function Bubble({ message, results }: { message: ChatMessage; results: Map<strin
       </section>
     );
   }
-  const calls = message.tool_calls ?? [];
+  const calls = showCalls ? message.tool_calls ?? [] : [];
   return (
-    <div className={`bubble bubble-${message.role}`} data-role={message.role}>
+    <div
+      className={`bubble bubble-${message.role}${reviewer ? " bubble-reviewer" : ""}`}
+      data-role={message.role}
+      data-scope={scope || undefined}
+    >
+      {reviewer && (
+        <header className="reviewer-head" data-testid="reviewer-head">
+          task reviewer{label ? ` · ${label}` : ""}
+        </header>
+      )}
       {message.content && (
         <div className="bubble-text" data-testid="bubble-text">
           {message.role === "user" ? <p>{message.content}</p> : <Markdown text={message.content} />}
@@ -237,6 +274,11 @@ function Bubble({ message, results }: { message: ChatMessage; results: Map<strin
           />
         );
       })}
+      {(message.role === "assistant" || reviewer) && message.content && (
+        <footer className="message-actions">
+          <CopyButton text={message.content} testId="copy-message" />
+        </footer>
+      )}
     </div>
   );
 }
@@ -248,10 +290,13 @@ function index0(message: ChatMessage): number {
 
 export function MessageList({ messages }: { messages: Omit<ChatMessage, "key">[] }) {
   const [pinned, setPinned] = useState(true);
+  const { showCalls } = useToolVisibility();
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const chat = buildChatMessages(messages);
+  const chat = buildChatMessages(messages).filter(
+    (message) => showCalls || message.role !== "tool",
+  );
   const results = new Map<string, string>();
   for (const message of messages) {
     if (!isOrientation(message) && message.role === "tool" && message.tool_call_id) {
@@ -289,7 +334,12 @@ export function MessageList({ messages }: { messages: Omit<ChatMessage, "key">[]
                 <span>run {message.runId.slice(0, 8)}</span>
               </div>
             ) : (
-              <Bubble key={message.key} message={message} results={resultsFor(message, results)} />
+              <Bubble
+                key={message.key}
+                message={message}
+                results={resultsFor(message, results)}
+                showCalls={showCalls}
+              />
             ),
           )}
           <div ref={bottomRef} />

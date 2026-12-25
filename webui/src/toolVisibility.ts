@@ -1,11 +1,12 @@
-/** The two persisted display toggles: show tool arguments / results.
- *  Global per browser (localStorage); the header popover and Settings both
- *  edit them through this module so they stay in sync. */
+/** The persisted display toggles: show tool calls (default on), their arguments and
+ *  their results. Global per browser (localStorage); the header popover and Settings
+ *  both edit them through this module so they stay in sync. */
 
 import { useSyncExternalStore } from "react";
 
 const ARGS_KEY = "webui.showToolArgs";
 const RESULTS_KEY = "webui.showToolResults";
+const CALLS_KEY = "webui.showToolCalls";
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -20,19 +21,24 @@ function read(key: string, fallback: boolean): boolean {
 }
 
 export interface ToolVisibility {
+  /** The tool activity cards themselves (on by default). */
+  showCalls: boolean;
   showArgs: boolean;
   showResults: boolean;
 }
 
 // useSyncExternalStore compares snapshots by identity, so the returned object
 // is cached and only rebuilt when the stored values actually change.
-let cached: ToolVisibility = { showArgs: false, showResults: false };
+let cached: ToolVisibility = { showCalls: true, showArgs: false, showResults: false };
 let cachedKey = "";
 
 export function getToolVisibility(): ToolVisibility {
-  const key = `${read(ARGS_KEY, false)}|${read(RESULTS_KEY, false)}`;
+  const showCalls = read(CALLS_KEY, true);
+  const showArgs = read(ARGS_KEY, false);
+  const showResults = read(RESULTS_KEY, false);
+  const key = `${showCalls}|${showArgs}|${showResults}`;
   if (key !== cachedKey) {
-    cached = { showArgs: key.startsWith("true"), showResults: key.endsWith("true") };
+    cached = { showCalls, showArgs, showResults };
     cachedKey = key;
   }
   return cached;
@@ -40,10 +46,12 @@ export function getToolVisibility(): ToolVisibility {
 
 export function setToolVisibility(patch: Partial<ToolVisibility>): void {
   const current = getToolVisibility();
+  if (patch.showCalls !== undefined) localStorage.setItem(CALLS_KEY, String(patch.showCalls));
   if (patch.showArgs !== undefined) localStorage.setItem(ARGS_KEY, String(patch.showArgs));
   if (patch.showResults !== undefined)
     localStorage.setItem(RESULTS_KEY, String(patch.showResults));
   if (
+    patch.showCalls !== current.showCalls ||
     patch.showArgs !== current.showArgs ||
     patch.showResults !== current.showResults
   ) {

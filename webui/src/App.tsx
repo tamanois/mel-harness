@@ -42,6 +42,13 @@ import { navigate, useRoute } from "./routes";
 import { applyEvent, hydrateRunState, initialRunState, withConnected, type RunState } from "./state";
 import { useTheme } from "./theme";
 import { APP_NAME } from "./brand";
+import {
+  browserNotifyPermission,
+  enableBrowserNotify,
+  notifyRunOutcome,
+  setBrowserNotify,
+  useBrowserNotify,
+} from "./browserNotify";
 
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
 const PAGE_SIZE = 8;
@@ -101,6 +108,12 @@ export default function App() {
   /** The worker a "New task" draft started, until we follow it to its route. */
   const draftWorkerRef = useRef("");
   const loadedPagesRef = useRef(1);
+  // Latest state/task for SSE and timer callbacks outside the render closure.
+  const stateRef = useRef<RunState | null>(null);
+  const taskIdRef = useRef("");
+  // True while the attached run was live, so only a live transition notifies.
+  const wasLiveRef = useRef(false);
+  const browserNotify = useBrowserNotify();
 
   // ---- task list (paged ------------------------------------------------------------
 
@@ -186,7 +199,9 @@ export default function App() {
     lastSeqRef.current = null;
     setStopPending(false);
     void reloadTranscript(taskId);
-  }, [taskId, reloadTranscript]);
+    // The task list carries live status: refresh it when the selected task changes.
+    void loadTasks(loadedPagesRef.current || 1);
+  }, [taskId, reloadTranscript, loadTasks]);
 
   // ---- live run attach --------------------------------------------------------------
 
@@ -257,6 +272,30 @@ export default function App() {
           // The worker has exited: re-list so a finished task's live pulse clears
           // (the terminal refresh can race the server marking the worker done).
           void loadTasks(loadedPagesRef.current || 1);
+          const current = stateRef.current;
+          if (current === null || TERMINAL.has(current.status) || current.hydrated) return;
+          // The stream closed without a terminal event (the worker was killed after
+          // the stop grace period): settle from the persisted summary instead of
+          // leaving the composer stuck in "Stopping…".
+          setStopPending(false);
+          const id = taskIdRef.current || current.taskId;
+          const settle = () =>
+            setState((live) =>
+              live === null
+                ? live
+                : { ...live, status: "stopped", approval: null, planQuestions: null },
+            );
+          if (!id) {
+            settle();
+            return;
+          }
+          getTaskStatus(id)
+            .then((summary) => {
+              const hydrated = hydrateRunState(id, summary);
+              if (hydrated) setState(hydrated);
+              else settle();
+            })
+            .catch(settle);
         },
       },
       { after: lastSeqRef.current },
@@ -268,6 +307,23 @@ export default function App() {
 
   const terminal = state !== null && TERMINAL.has(state.status);
   const watchedTaskId = state?.taskId || "";
+  stateRef.current = state;
+  taskIdRef.current = taskId;
+
+  // One browser notification per live run that finishes while the tab is hidden.
+  useEffect(() => {
+    if (!state || state.hydrated) {
+      wasLiveRef.current = false;
+      return;
+    }
+    if (state.status === "running" || state.status === "starting" || state.status === "paused") {
+      wasLiveRef.current = true;
+      return;
+    }
+    if (!wasLiveRef.current) return;
+    wasLiveRef.current = false;
+    if (state.status === "completed" || state.status === "failed") notifyRunOutcome(state);
+  }, [state]);
 
   // A run started from the draft resolves its task id inside the worker: follow
   // its run_started event to that task so the live conversation stays on screen.
@@ -302,6 +358,17 @@ export default function App() {
 
   const running = Boolean(workerId) && state !== null && !terminal && !stopPending;
   const paused = running && state?.status === "paused";
+
+  // While anything is executing, keep the sidebar's live status fresh.
+  const anyLive =
+    running || tasks.some((task) => task.status === "running" || task.status === "paused");
+  useEffect(() => {
+    if (!anyLive) return;
+    const timer = window.setInterval(() => {
+      void loadTasks(loadedPagesRef.current || 1);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [anyLive, loadTasks]);
 
   // ---- actions -----------------------------------------------------------------------
 
@@ -533,6 +600,16 @@ export default function App() {
                 label: `Theme: ${themeMode}`,
                 onSelect: () =>
                   setTheme(themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system"),
+              },
+              {
+                label:
+                  browserNotifyPermission() === "denied"
+                    ? "Browser notifications (blocked)"
+                    : `${browserNotify ? "✓ " : ""}Browser notifications`,
+                onSelect: () => {
+                  if (browserNotify) setBrowserNotify(false);
+                  else void enableBrowserNotify();
+                },
               },
               {
                 label: "Auth token…",

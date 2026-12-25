@@ -110,6 +110,29 @@ class RunCheckpointTests(unittest.TestCase):
         self.assertIsNotNone(loaded)
         self.assertEqual(loaded.history, [{"role": "user", "content": "hi"}])
 
+    def test_a_completed_run_persists_the_session_totals(self):
+        from agents.session import SessionTotals
+
+        class _Completed:
+            history = [{"role": "user", "content": "hi"}]
+            pending_loop = None
+            prompt_usage = None
+            totals = SessionTotals(
+                iterations=7,
+                tool_calls_made=5,
+                usage={"prompt_tokens": 60, "completion_tokens": 20, "total_tokens": 80},
+            )
+
+        handle = checkpoint.RunCheckpoint(self.runtime, run_id="run-2", task_id="task-2")
+        saved = handle.save(_Completed(), "completed")
+        self.assertEqual(saved.iterations, 7)
+        self.assertEqual(saved.tool_calls_made, 5)
+        self.assertEqual(saved.cumulative_usage["total_tokens"], 80)
+        loaded = checkpoint.load_checkpoint(self.runtime, "run-2")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.tool_calls_made, 5)
+        self.assertEqual(loaded.cumulative_usage["total_tokens"], 80)
+
 
 class TaskContextPointerTests(unittest.TestCase):
     def setUp(self) -> None:

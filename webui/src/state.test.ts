@@ -306,3 +306,64 @@ describe("hydrateRunState", () => {
     expect(hydrateRunState("t-1", { status: "idle" })).toBeNull();
   });
 });
+
+describe("run-wide accounting and stop settling", () => {
+  it("uses the run-wide elapsed and context facts from a loop event", () => {
+    const state = applyEvent(
+      initialRunState(),
+      ev("loop", {
+        iteration: 3,
+        run_elapsed_ms: 93_000,
+        total_elapsed_ms: 5_000,
+        context_messages: 42,
+        run_tool_calls_made: 7,
+        tool_calls_made: 2,
+        cumulative_usage: { total_tokens: 519_729 },
+      }),
+    );
+    expect(state.elapsedMs).toBe(93_000);
+    expect(state.contextMessages).toBe(42);
+    expect(state.toolCallsMade).toBe(7);
+    expect(state.cumulative.total_tokens).toBe(519_729);
+  });
+
+  it("falls back to the loop-local elapsed when no run total is sent", () => {
+    const state = applyEvent(initialRunState(), ev("loop", { total_elapsed_ms: 5_000 }));
+    expect(state.elapsedMs).toBe(5_000);
+  });
+
+  it("run_stopped clears any open question or approval card", () => {
+    let state = applyEvent(initialRunState(), ev("run_started"));
+    state = applyEvent(
+      state,
+      ev("plan_questions", {
+        nonce: "q1",
+        questions: [{ question: "Which?", options: [{ text: "A", recommended: true }] }],
+        timeout_seconds: 120,
+      }),
+    );
+    expect(state.planQuestions?.nonce).toBe("q1");
+    state = applyEvent(state, ev("run_stopped"));
+    expect(state.status).toBe("stopped");
+    expect(state.planQuestions).toBeNull();
+    expect(state.approval).toBeNull();
+  });
+
+  it("run_finished keeps the run-wide iteration, tool calls and totals", () => {
+    const state = applyEvent(
+      initialRunState(),
+      ev("run_finished", {
+        status: "completed",
+        iterations: 19,
+        tool_calls_made: 40,
+        elapsed_ms: 120_000,
+        usage: { total_tokens: 500_000 },
+      }),
+    );
+    expect(state.status).toBe("completed");
+    expect(state.iteration).toBe(19);
+    expect(state.toolCallsMade).toBe(40);
+    expect(state.elapsedMs).toBe(120_000);
+    expect(state.cumulative.total_tokens).toBe(500_000);
+  });
+});

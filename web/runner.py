@@ -32,8 +32,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import checkpoint, planner  # noqa: E402
-from agents.journal import Journal, read_journal  # noqa: E402
+from agents import summary as summary_agent  # noqa: E402
+from agents.journal import Journal, REVIEWER_SCOPE, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
+from agents.session import SessionTotals  # noqa: E402
 from agents.tasks import (  # noqa: E402
     bind_plan_to_manifest,
     bind_workspace,
@@ -63,8 +65,9 @@ from cli.run_agent import (  # noqa: E402
     _with_checkpoint_summary,
     build_agent,
 )
-from core import run_log  # noqa: E402
+from core import notify, run_log  # noqa: E402
 from core.config import Settings  # noqa: E402
+from core.metrics import token_totals  # noqa: E402
 from tools.files.checklist import checklist_progress  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from web import events  # noqa: E402
@@ -116,8 +119,19 @@ class Runner:
         #: The sandbox and state target that read this run's plan checklist.
         self._plan_sandbox: Any = None
         self._plan_state = ""
+        #: The plan this run resolved (for the completion summary's step context).
+        self._plan: planner.Plan | None = None
         # The last checklist snapshot emitted, so a tick event carries changes only.
         self._last_checklist = (-1, -1)
+        # Run-wide accounting: one clock and one token total across every phase
+        # (plan + goal + reconcile/review), so the top bar never resets per phase.
+        self._started = 0.0
+        self._usage_total: dict[str, int] = {}
+        self._usage_base: dict[str, int] = {}
+        self._last_iteration = 0
+        self._calls_total = 0
+        self._calls_base = 0
+        self._goal = ""
         # The run's own objects, for the always-emitted finish event.
         self._session: ChatSession | None = None
         self._run: RunResult | None = None
@@ -150,6 +164,40 @@ class Runner:
         # A stop is an explicit no: never leave a card waiting on a stopping run.
         self._approvals.cancel_all()
         self._plan_questions.cancel_all()
+
+    def _stop_only(self) -> TurnControl | None:
+        """A side-effect-free control for phases that honor a stop but not pause/inject."""
+        with self._lock:
+            return TurnControl(action="stop") if self._stop else None
+
+    def _run_elapsed_ms(self) -> float:
+        """Whole-run wall clock from the moment :meth:`run` started."""
+        if not self._started:
+            return 0.0
+        return (time.monotonic() - self._started) * 1000.0
+
+    def _combine_usage(self, progress: LoopProgress) -> dict[str, int]:
+        """The run-wide token total: everything before this loop plus this loop so far.
+
+        Each tool loop restarts its own ``cumulative_usage`` at zero, so a fresh loop
+        (iteration 1) freezes the accumulated total as the new base; iterations of the
+        same loop (and a pause/resume carry, which continues the iteration count) add
+        onto that base.
+        """
+        if progress.iteration <= 1:
+            self._usage_base = dict(self._usage_total)
+        combined = dict(self._usage_base)
+        for key, value in token_totals(progress.cumulative_usage).items():
+            combined[key] = combined.get(key, 0) + value
+        self._usage_total = combined
+        return dict(combined)
+
+    def _combine_calls(self, progress: LoopProgress) -> int:
+        """The run-wide tool-call total: everything before this loop plus this loop."""
+        if progress.iteration <= 1:
+            self._calls_base = self._calls_total
+        self._calls_total = self._calls_base + max(0, int(progress.tool_calls_made or 0))
+        return self._calls_total
 
     def inject(self, text: str) -> None:
         """Queue user direction; it lands as a user turn at the next boundary.
@@ -288,6 +336,10 @@ class Runner:
         self.run_id = record.run_id
         self._approvals.run_id = record.run_id
         self._plan_questions.run_id = record.run_id
+        # A web run notifies through Telegram and the browser — never the desktop
+        # channel (the browser tab is the local surface). Off stays a kill switch.
+        notifier = notify.build_notifier(settings, desktop=False)
+        notifier.thread = layout.task_id
         self._emit(
             events.event(
                 events.KIND_RUN_STARTED,
@@ -338,6 +390,8 @@ class Runner:
         status = "failed"
         error = ""
         started = time.monotonic()
+        self._started = started
+        self._goal = goal_text
         try:
             status = self._execute(
                 workspace_settings,
@@ -372,6 +426,23 @@ class Runner:
         finally:
             if journal is not None:
                 journal.finish(status)
+            total_elapsed_ms = (time.monotonic() - started) * 1000.0
+            usage_total = dict(self._usage_total) or (
+                dict(self._run.usage) if self._run is not None else {}
+            )
+            iterations_total = self._last_iteration or (
+                self._run.iterations if self._run is not None else 0
+            )
+            tool_calls_total = self._calls_total or (
+                self._run.tool_calls_made if self._run is not None else 0
+            )
+            # The record carries the run-wide totals, so a reload hydrates the same
+            # numbers the live run showed (tokens and turn position).
+            record_fields.update(
+                usage=usage_total,
+                iterations=iterations_total,
+                tool_calls_made=tool_calls_total,
+            )
             run_log.finish_record(record, status=status, fields=record_fields)
             update_task_manifest(layout, latest_run=record.run_id)
             if self._session is not None:
@@ -393,12 +464,10 @@ class Runner:
                     status=status,
                     error=error,
                     text=(self._run.text or "") if self._run is not None else "",
-                    iterations=self._run.iterations if self._run is not None else 0,
-                    tool_calls_made=self._run.tool_calls_made if self._run is not None else 0,
-                    elapsed_ms=self._run.elapsed_ms
-                    if self._run is not None and self._run.elapsed_ms is not None
-                    else (time.monotonic() - started) * 1000,
-                    usage=dict(self._run.usage) if self._run is not None else {},
+                    iterations=iterations_total,
+                    tool_calls_made=tool_calls_total,
+                    elapsed_ms=total_elapsed_ms,
+                    usage=usage_total,
                     prefill_tokens_per_second=(
                         self._run.prefill_tokens_per_second if self._run is not None else None
                     ),
@@ -407,7 +476,53 @@ class Runner:
                     ),
                 )
             )
+            self._notify_outcome(
+                notifier, settings, layout.task_id, status, error, total_elapsed_ms
+            )
         return status
+
+    def _notify_outcome(
+        self,
+        notifier: notify.Notifier,
+        settings: Settings,
+        task_id: str,
+        status: str,
+        error: str,
+        elapsed_ms: float,
+    ) -> None:
+        """Send the run's outcome notice (completion summary or failure text) and drain it."""
+        try:
+            final_text = (self._run.text or "") if self._run is not None else ""
+            if status == "completed" and notifier.enabled_for(notify.EVENT_COMPLETION):
+                summary = summary_agent.completion_summary(
+                    settings,
+                    status=status,
+                    goal=self._goal,
+                    final_text=final_text,
+                    plan_text=self._plan.text if self._plan is not None else "",
+                    progress=self._plan_progress(),
+                    error=error,
+                )
+            else:
+                summary = (final_text or error or "").strip()
+            notifier.notify(
+                notify.outcome_message(task_id, status, elapsed_ms / 1000.0, summary)
+            )
+            # The worker exits right after the run: drain the queued send first.
+            notifier.close()
+        except Exception:  # noqa: BLE001 - a notice must never change the run's outcome
+            LOGGER.warning("outcome notification failed", exc_info=True)
+
+    def _plan_progress(self) -> tuple[int, int] | None:
+        """``(done, total)`` checklist counts of this run's plan, for the summary."""
+        if self._plan is None or self._plan_sandbox is None:
+            return None
+        try:
+            progress = checklist_progress(self._plan_sandbox, self._plan.state)
+        except (OSError, ValueError):
+            return None
+        total = int(progress.get("items", 0))
+        return (int(progress.get("checked", 0)), total) if total else None
 
     # -------------------------------------------------------------------- phases
 
@@ -725,6 +840,7 @@ class Runner:
                 on_loop=self._on_loop,
                 on_message=self._on_message,
                 journal=append_entry,
+                control=self._stop_only,
             )
         except Exception as exc:  # noqa: BLE001 - a broken plan phase degrades, never fails
             LOGGER.exception("plan phase crashed")
@@ -758,6 +874,8 @@ class Runner:
         """
         if not settings.llm_agent_plan_interactive:
             return plan, False
+        if self._stop:
+            return plan, False
         try:
             questions = _generate_plan_questions(settings, goal, plan)
         except Exception as exc:  # noqa: BLE001 - the questionnaire never fails the plan
@@ -767,6 +885,10 @@ class Runner:
             return plan, False
         if not questions:
             LOGGER.info("interactive plan: no questions; draft is final")
+            return plan, False
+        if self._stop:
+            # The stop landed while the questions were generated: never open a card.
+            LOGGER.info("interactive plan: stopped before asking; draft is final")
             return plan, False
         LOGGER.info(
             "interactive plan: asking up to %d questions",
@@ -780,6 +902,11 @@ class Runner:
             LOGGER.info("interactive plan: no answers collected; draft is final")
             if not self._stop:
                 self._emit_phase("plan", "completed", text="keeping the draft plan")
+            return plan, False
+        if self._stop:
+            # A stop can win the race against a timeout's recommended answers: never
+            # start an LLM refinement for a run the user already stopped.
+            LOGGER.info("interactive plan: stopped after answers; draft is final")
             return plan, False
         LOGGER.info(
             "interactive plan: refining the draft with %d answers (%d non-recommended)",
@@ -801,6 +928,7 @@ class Runner:
                 on_loop=self._on_loop,
                 on_message=self._on_message,
                 journal=append_entry,
+                control=self._stop_only,
             )
         except Exception as exc:  # noqa: BLE001 - refinement never fails the plan
             LOGGER.warning("interactive plan: plan refinement failed (%s); keeping the draft", exc)
@@ -925,6 +1053,8 @@ class Runner:
                     goal=goal,
                     on_loop=self._on_loop,
                     on_message=self._on_message,
+                    journal=journal_append,
+                    control=self._stop_only,
                 )
                 self._emit_phase("task-review", "completed")
                 for review_label, review in audit_runs or []:
@@ -987,11 +1117,16 @@ class Runner:
         """Mirror a reconciliation/review answer into the transcript, honestly labelled."""
         if journal_append is None or run is None or not (run.text or "").strip():
             return
+        meta: dict[str, Any] = {"kind": kind, "label": label}
+        if kind == "task_review":
+            # The reviewer's own turns and its verdict carry one scope, so the UI
+            # groups them and the evidence builders skip them.
+            meta["scope"] = REVIEWER_SCOPE
         journal_append(
             {
                 "role": "assistant",
                 "content": run.text or "",
-                "meta": {"kind": kind, "label": label},
+                "meta": meta,
             }
         )
 
@@ -1025,7 +1160,15 @@ class Runner:
                 "cold resume failed, starting fresh: %s", exc, exc_info=True
             )
             return
-        session.replace_history(result.messages, usage=result.prompt_usage)
+        session.replace_history(
+            result.messages,
+            usage=result.prompt_usage,
+            totals=SessionTotals(
+                iterations=int(stored.iterations or 0),
+                tool_calls_made=int(stored.tool_calls_made or 0),
+                usage=dict(stored.cumulative_usage or {}),
+            ),
+        )
         self._log(
             "info",
             f"restored conversation from checkpoint run={stored.run_id} "
@@ -1037,6 +1180,7 @@ class Runner:
         """Seed the plan state file and remember the sandbox that reads it."""
         sandbox = _plan_sandbox(settings, layout.storage)
         plan.state = planner.prepare_state(sandbox, plan)
+        self._plan = plan
         self._plan_sandbox = sandbox
         self._plan_state = plan.state
         self._last_checklist = (-1, -1)
@@ -1162,6 +1306,9 @@ class Runner:
         return True
 
     def _on_loop(self, progress: LoopProgress) -> None:
+        usage_total = self._combine_usage(progress)
+        calls_total = self._combine_calls(progress)
+        self._last_iteration = progress.iteration
         self._emit(
             events.event(
                 events.KIND_LOOP,
@@ -1170,13 +1317,17 @@ class Runner:
                 limit=progress.limit,
                 elapsed_ms=progress.elapsed_ms,
                 total_elapsed_ms=progress.total_elapsed_ms,
+                run_elapsed_ms=self._run_elapsed_ms(),
                 usage=progress.usage,
-                cumulative_usage=progress.cumulative_usage,
+                cumulative_usage=usage_total,
                 tool_names=list(progress.tool_names),
+                tool_calls_made=progress.tool_calls_made,
+                run_tool_calls_made=calls_total,
                 text=progress.text,
                 context_tokens=progress.context_tokens,
                 context_source=progress.context_source,
                 context_limit=progress.context_limit,
+                context_messages=progress.messages,
             )
         )
         self._emit_checklist_tick()

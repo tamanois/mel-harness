@@ -311,6 +311,51 @@ textarea {
   color: var(--muted);
 }
 
+/* Task reviewer turns stream in the chat like the executor, marked as reviewer. */
+.bubble-reviewer {
+  border-left: 2px solid var(--hairline);
+  padding-left: 10px;
+}
+
+.reviewer-head {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+/* Copy control at the bottom of a message, with inline copied feedback. */
+.message-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.copy-btn {
+  font-size: 0.68rem;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.8;
+}
+
+.copy-btn:hover,
+.copy-btn:focus-visible {
+  opacity: 1;
+  color: var(--ink);
+}
+
+.copy-btn[data-copied="true"] {
+  opacity: 1;
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 50%, transparent);
+}
+
 .bubble-text p {
   margin: 0 0 8px;
   white-space: pre-wrap;
@@ -680,6 +725,29 @@ textarea {
   animation: pulse 1.6s ease-in-out infinite;
 }
 
+/* Live status chip on a running task row (phase label + beacon). */
+.task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent);
+  font-size: 0.68rem;
+  white-space: nowrap;
+}
+
+.task-status-paused {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+}
+
+.task-status-paused .task-pulse {
+  background: var(--warn);
+  animation: none;
+}
+
 .see-more {
   align-self: center;
   margin-top: 8px;
@@ -862,11 +930,43 @@ textarea {
 }
 
 .mode-chip-field {
+  display: grid;
+  grid-template-columns: auto minmax(120px, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.mode-chip-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  font-size: 0.82rem;
+  gap: 8px;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.mode-chip-close {
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
+.mode-chip-close:hover {
+  color: var(--ink);
+}
+
+.mode-chip-help {
+  grid-column: 1 / -1;
+  font-size: 0.7rem;
+  line-height: 1.35;
   color: var(--muted);
 }
 
@@ -1248,15 +1348,43 @@ textarea {
   list-style: none;
   margin: 6px 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.plan-steps li {
-  padding: 3px 0;
+.plan-step {
+  display: grid;
+  grid-template-columns: 1.6em 1.1em 1fr;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 2px;
+}
+
+.plan-step-number {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--muted);
+  text-align: right;
+}
+
+.plan-check {
+  font-size: 0.82rem;
+  color: var(--muted);
 }
 
 .plan-step-done {
-  color: var(--muted);
-  text-decoration: line-through;
+  color: var(--ink);
+}
+
+.plan-step-done .plan-check {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.plan-step-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .plan-text {

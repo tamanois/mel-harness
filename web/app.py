@@ -115,10 +115,23 @@ class _RunRecord:
         self.worker = worker
         self.task_id = ""
         self.done = False
+        # Live activity derived from the event stream, so the task list can show
+        # which task is running and in which phase without reading disk.
+        self.phase = ""
+        self.paused = False
+        self.finished = False
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_BUFFER)
         self._total = 0
         self._cond = threading.Condition()
         self._pump = threading.Thread(target=self._pump_loop, daemon=True, name=f"pump-{worker_id}")
+
+    @property
+    def activity(self) -> tuple[str, str]:
+        """``(status, phase label)`` of this run: ``"running"``/``"paused"`` or empty."""
+        with self._cond:
+            if self.done or self.finished:
+                return "", ""
+            return ("paused" if self.paused else "running"), self.phase
 
     def start(self) -> None:
         self._pump.start()
@@ -167,11 +180,20 @@ class _RunRecord:
                         self._total += 1
                         payload["seq"] = self._total
                         self._events.append(payload)
-                        if (
-                            payload.get("type") == events.KIND_RUN_STARTED
-                            and payload.get("task_id")
-                        ):
+                        kind = payload.get("type")
+                        if kind == events.KIND_RUN_STARTED and payload.get("task_id"):
                             self.task_id = str(payload["task_id"])
+                        elif kind == events.KIND_PHASE:
+                            if payload.get("status") == "started":
+                                self.phase = str(payload.get("label") or "")
+                        elif kind == events.KIND_LOOP:
+                            # A loop event means a paused run is executing again.
+                            self.paused = False
+                        elif kind == events.KIND_RUN_PAUSED:
+                            self.paused = True
+                        elif kind in (events.KIND_RUN_FINISHED, events.KIND_RUN_STOPPED):
+                            self.phase = ""
+                            self.finished = True
                     self._cond.notify_all()
             if not self.worker.alive:
                 # One last drain of whatever died in the pipe, then close the run.
@@ -190,6 +212,13 @@ class _RunRecord:
                     self.done = True
                     self._cond.notify_all()
                 return
+
+
+def _int_field(value: Any) -> int:
+    """A non-negative int from a persisted JSON field, else 0."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
 
 
 def _tail_lines(path: Path, count: int) -> list[str]:
@@ -411,12 +440,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tasks.sort(key=lambda task: str(task["updated_at"]), reverse=True)
         with app.state.lock:
             live = {
-                record.task_id: record.worker_id
+                record.task_id: record
                 for record in app.state.workers.values()
                 if record.task_id and record.worker.alive
             }
         for task in tasks:
-            task["active_worker_id"] = live.get(str(task["task_id"]), "")
+            record = live.get(str(task["task_id"]))
+            status, activity = record.activity if record is not None else ("", "")
+            task["active_worker_id"] = record.worker_id if record is not None else ""
+            # Live state only: an empty status is a task that is not executing.
+            task["status"] = status
+            task["activity"] = activity
         total = len(tasks)
         start = max(0, int(offset))
         page_size = max(1, min(int(limit), 100))
@@ -596,8 +630,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "run_id": run_id,
             "status": status or "idle",
             "elapsed_ms": latest.get("elapsed_ms"),
-            "iteration": int(loaded.iterations) if loaded is not None else 0,
-            "cumulative_usage": dict(loaded.cumulative_usage) if loaded is not None else {},
+            "iteration": _int_field(fields.get("iterations"))
+            if fields.get("iterations") is not None
+            else (int(loaded.iterations) if loaded is not None else 0),
+            "tool_calls_made": _int_field(fields.get("tool_calls_made")),
+            "context_messages": len(loaded.history) if loaded is not None else 0,
+            "cumulative_usage": dict(fields["usage"])
+            if isinstance(fields.get("usage"), dict)
+            else (dict(loaded.cumulative_usage) if loaded is not None else {}),
             "steps_done": steps_done,
             "steps_total": steps_total,
             "plan_file": str(manifest.get("plan_file") or ""),

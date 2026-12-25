@@ -11,15 +11,19 @@ import { DisplayToggles, ToolVisibilityFields } from "./components/DisplayToggle
 import { MessageList, type ChatMessage } from "./components/MessageList";
 import { PlanPanel } from "./components/PlanPanel";
 import { StatusStrip } from "./components/StatusStrip";
+import { TaskDrawer } from "./components/TaskDrawer";
+import { TaskSidebar } from "./components/TaskSidebar";
 import { ToolActivityCard, summarizeArgs } from "./components/ToolActivityCard";
 import { WorkspacePanel } from "./components/WorkspacePanel";
 import { initialRunState, type ApprovalCard as Card, type RunState } from "./state";
 import { getToolVisibility, setToolVisibility } from "./toolVisibility";
+import { setRunOptions } from "./runOptions";
 import { SettingsPage } from "./components/SettingsPage";
 import {
   getSettingsSurface,
   patchSettings,
   getPlan,
+  getTaskContext,
   listFiles,
   readFile,
   downloadFile,
@@ -32,6 +36,7 @@ vi.mock("./api", () => ({
   getSettingsSurface: vi.fn(),
   patchSettings: vi.fn(),
   getPlan: vi.fn(),
+  getTaskContext: vi.fn(),
   listFiles: vi.fn(),
   readFile: vi.fn(),
   downloadFile: vi.fn(),
@@ -76,6 +81,14 @@ function settingsSurfaceFixture(): SettingsSurface {
         value: true,
         value_set: true,
       }),
+      settingsField("llm_agent_plan_mode", {
+        kind: "choice",
+        group: "Agent",
+        section: "Autonomy",
+        options: ["off", "only", "auto"],
+        option_help: { auto: "Write a plan, then execute it." },
+        value: "off",
+      }),
       settingsField("llm_agent_exec_mode", {
         kind: "choice",
         group: "Agent",
@@ -103,6 +116,8 @@ function settingsSurfaceFixture(): SettingsSurface {
 
 beforeEach(() => {
   localStorage.clear();
+  setRunOptions({});
+  setToolVisibility({ showCalls: true, showArgs: false, showResults: false });
 });
 
 afterEach(() => {
@@ -180,7 +195,7 @@ describe("ToolActivityCard", () => {
     expect(screen.getByTestId("tool-card-result")).toHaveTextContent("ok");
 
     // The global toggles persist.
-    expect(getToolVisibility()).toEqual({ showArgs: true, showResults: true });
+    expect(getToolVisibility()).toEqual({ showCalls: true, showArgs: true, showResults: true });
   });
 
   it("the details button expands even with the toggles off", async () => {
@@ -676,7 +691,7 @@ describe("DisplayToggles", () => {
     expect(getToolVisibility().showArgs).toBe(true);
     expect(getToolVisibility().showResults).toBe(false);
     await userEvent.click(screen.getByTestId("toggle-show-results"));
-    expect(getToolVisibility()).toEqual({ showArgs: true, showResults: true });
+    expect(getToolVisibility()).toEqual({ showCalls: true, showArgs: true, showResults: true });
     // Escape closes the popover.
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByTestId("display-popover")).toBeNull();
@@ -1002,5 +1017,285 @@ describe("SettingsPage", () => {
     await vi.waitFor(() => expect(input).toHaveFocus());
     expect(input).toHaveAttribute("min", "1");
     expect(input).toHaveAttribute("max", "65535");
+  });
+});
+
+describe("ModeChip", () => {
+  it("keeps the chosen overrides across remounts and submits them", async () => {
+    const onSubmit = vi.fn();
+    const first = render(
+      <Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />,
+    );
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-plan_mode"), "auto");
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-task_reviewer_mode"), "review");
+    first.unmount();
+
+    render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("plan=auto");
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("review=review");
+    await userEvent.type(screen.getByLabelText("Message"), "go");
+    await userEvent.click(screen.getByTestId("composer-submit"));
+    expect(onSubmit).toHaveBeenCalledWith("go", {
+      plan_mode: "auto",
+      task_reviewer_mode: "review",
+    });
+  });
+
+  it("closes on the close button, Escape and a click outside", async () => {
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    expect(screen.getByTestId("mode-chip-popover")).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("mode-chip-close"));
+    expect(screen.queryByTestId("mode-chip-popover")).toBeNull();
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByTestId("mode-chip-popover")).toBeNull();
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.click(screen.getByTestId("composer-input"));
+    expect(screen.queryByTestId("mode-chip-popover")).toBeNull();
+  });
+
+  it("explains the selected value with the settings option help", async () => {
+    vi.mocked(getSettingsSurface).mockResolvedValue(settingsSurfaceFixture());
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-plan_mode"), "auto");
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip-help-plan_mode")).toHaveTextContent(
+        "Write a plan, then execute it.",
+      ),
+    );
+    expect(screen.getByTestId("mode-chip-plan_mode")).toHaveAttribute(
+      "title",
+      "Write a plan, then execute it.",
+    );
+  });
+
+  it("clear overrides resets the persisted choice", async () => {
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-exec_mode"), "dangerous");
+    await userEvent.click(screen.getByTestId("mode-chip-clear"));
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("⚙ mode");
+  });
+});
+
+describe("Message copy and reviewer rendering", () => {
+  afterEach(() => {
+    // @ts-expect-error - the test installs the clipboard itself
+    delete navigator.clipboard;
+  });
+
+  it("copies the raw markdown and confirms on the button", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <MessageList
+        messages={[{ role: "assistant", content: "**bold** text\n\n- item", runId: "r1" }]}
+      />,
+    );
+    const button = screen.getByTestId("copy-message");
+    await userEvent.click(button);
+    expect(writeText).toHaveBeenCalledWith("**bold** text\n\n- item");
+    expect(button).toHaveTextContent("copied");
+    expect(button).toHaveAttribute("data-copied", "true");
+  });
+
+  it("hides tool cards when the display toggle is off, shown by default", () => {
+    const messages: Omit<ChatMessage, "key">[] = [
+      {
+        role: "assistant",
+        content: "on it",
+        tool_calls: [{ id: "c1", function: { name: "exec_command", arguments: '{"command":"ls"}' } }],
+        runId: "r1",
+      },
+      { role: "tool", content: "file1", tool_call_id: "c1", runId: "r1" },
+    ];
+    render(<MessageList messages={messages} />);
+    expect(screen.getByTestId("tool-card-name")).toBeInTheDocument();
+    act(() => setToolVisibility({ showCalls: false }));
+    expect(screen.queryByTestId("tool-card-name")).toBeNull();
+    expect(screen.getByText("on it")).toBeInTheDocument();
+  });
+
+  it("renders reviewer turns under a reviewer caption", () => {
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "assistant",
+            content: "checking step 2",
+            runId: "r1",
+            meta: { scope: "task_reviewer", label: "review" },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("reviewer-head")).toHaveTextContent("task reviewer · review");
+    expect(screen.getByTestId("bubble-text")).toHaveTextContent("checking step 2");
+  });
+});
+
+describe("PlanPanel steps", () => {
+  it("numbers the steps and marks done ones with a check", async () => {
+    vi.mocked(getPlan).mockResolvedValue({
+      task_id: "t-1",
+      plan_file: ".task/plans/plan-x.md",
+      plan_state: ".task/plans/plan-x.state.md",
+      text: {
+        path: ".task/plans/plan-x.md",
+        content: "## Steps\n- [x] first\n- [ ] second\n",
+        start_line: 1,
+        end_line: 3,
+        total_lines: 3,
+        truncated: false,
+        size_bytes: 40,
+        binary: false,
+      },
+      steps: [
+        { index: 1, checked: true, text: "first step" },
+        { index: 2, checked: false, text: "second step" },
+      ],
+      done: 1,
+      total: 2,
+    });
+    render(<PlanPanel taskId="t-1" refreshKey="1" />);
+    const list = await screen.findByTestId("plan-steps");
+    const items = list.querySelectorAll("li");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveClass("plan-step-done");
+    expect(items[0].querySelector(".plan-step-number")?.textContent).toBe("1");
+    expect(items[0].querySelector(".plan-check")?.textContent).toBe("✓");
+    expect(items[1].querySelector(".plan-step-number")?.textContent).toBe("2");
+    expect(items[1].querySelector(".plan-check")?.textContent).toBe("○");
+  });
+});
+
+describe("TaskSidebar status", () => {
+  const base = {
+    task_id: "t1",
+    goal: "do the thing",
+    created_at: "2026-12-24T07:00:00",
+    updated_at: "2026-12-24T07:00:00",
+    latest_run: "r1",
+    plan_file: "",
+    active_worker_id: "",
+  };
+
+  function props(tasks: Array<typeof base & { status?: string; activity?: string }>) {
+    return {
+      tasks,
+      total: tasks.length,
+      hasMore: false,
+      activeTaskId: "t1",
+      onSelect: vi.fn(),
+      onNew: vi.fn(),
+      onLoadMore: vi.fn(),
+      onOpenMenu: vi.fn(),
+    };
+  }
+
+  it("shows the live phase only while a run is running", () => {
+    const { rerender } = render(
+      <TaskSidebar
+        {...props([])}
+        tasks={[
+          { ...base, active_worker_id: "w1", status: "running", activity: "task-review" },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("task-status")).toHaveTextContent("reviewing");
+    rerender(
+      <TaskSidebar
+        {...props([])}
+        tasks={[{ ...base, active_worker_id: "", status: "", activity: "" }]}
+      />,
+    );
+    expect(screen.queryByTestId("task-status")).toBeNull();
+    expect(screen.getByTestId("task-row")).toHaveAttribute("data-live", "false");
+  });
+
+  it("shows a paused run as paused", () => {
+    render(
+      <TaskSidebar
+        {...props([])}
+        tasks={[{ ...base, active_worker_id: "w1", status: "paused", activity: "goal" }]}
+      />,
+    );
+    expect(screen.getByTestId("task-status")).toHaveTextContent("paused");
+  });
+});
+
+describe("TaskDrawer context accuracy", () => {
+  it("shows the live model-context counts and the snapshot totals", async () => {
+    vi.mocked(getTaskContext).mockResolvedValue({
+      task_id: "t-1",
+      pointer: {
+        run_id: "r1",
+        status: "completed",
+        summary: "",
+        updated_at: "2026-12-24T07:30:00",
+        schema_version: 1,
+      },
+      snapshot: {
+        run_id: "r1",
+        status: "completed",
+        summary: "",
+        messages: 114,
+        iterations: 20,
+        tool_calls_made: 14,
+        cumulative_usage: { total_tokens: 12_345 },
+        prompt_usage: {},
+        plan_file: "",
+        plan_state: "",
+      },
+    });
+    render(
+      <TaskDrawer
+        taskId="t-1"
+        state={{
+          ...initialRunState(),
+          status: "running",
+          contextMessages: 42,
+          iteration: 3,
+          toolCallsMade: 7,
+          cumulative: { prompt_tokens: 20_000, completion_tokens: 500, total_tokens: 20_500 },
+        }}
+        refreshKey="1"
+        onClose={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByTestId("drawer-tab-context"));
+    expect(screen.getByTestId("context-message-count")).toHaveTextContent("42");
+    expect(screen.getByTestId("context-iteration-count")).toHaveTextContent("3");
+    expect(screen.getByTestId("context-tool-count")).toHaveTextContent("7");
+    expect(screen.getByTestId("context-token-count")).toHaveTextContent("20500");
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("context-snapshot-tools")).toHaveTextContent("14"),
+    );
+    expect(screen.getByTestId("context-snapshot-tokens")).toHaveTextContent("12345");
+    expect(screen.getByTestId("context-snapshot-messages")).toHaveTextContent("114");
+  });
+});
+
+describe("StatusStrip total tokens", () => {
+  it("labels the compact token count as the run total", () => {
+    render(
+      <StatusStrip
+        compact
+        state={{
+          ...initialRunState(),
+          status: "running",
+          cumulative: { prompt_tokens: 900, completion_tokens: 100, total_tokens: 1_000 },
+          elapsedMs: 65_000,
+        }}
+      />,
+    );
+    expect(screen.getByTestId("status-tokens")).toHaveTextContent("1000 total tok");
+    expect(screen.getByTestId("status-elapsed")).toHaveTextContent("1m05s");
   });
 });

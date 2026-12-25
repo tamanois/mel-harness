@@ -1,14 +1,23 @@
-/** The persisted tool-card display toggles. `DisplayToggles` is the header
- *  popover; `ToolVisibilityFields` is the same pair for Settings > Appearance.
+/** The persisted display toggles. `DisplayToggles` is the header popover;
+ *  `ToolVisibilityFields` is the same set for Settings > Appearance.
  *  Both edit the one store in toolVisibility.ts, so they stay in sync. */
 
 import { useEffect, useRef, useState } from "react";
 import { setToolVisibility, useToolVisibility } from "../toolVisibility";
 
 function Fields() {
-  const { showArgs, showResults } = useToolVisibility();
+  const { showCalls, showArgs, showResults } = useToolVisibility();
   return (
     <>
+      <label className="display-toggle">
+        <input
+          type="checkbox"
+          data-testid="toggle-show-calls"
+          checked={showCalls}
+          onChange={(event) => setToolVisibility({ showCalls: event.target.checked })}
+        />
+        <span>Show tool calls</span>
+      </label>
       <label className="display-toggle">
         <input
           type="checkbox"

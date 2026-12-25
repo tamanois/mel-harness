@@ -437,17 +437,19 @@ def _parse_events(raw: str) -> tuple[str, ...]:
     return tuple(name for name in events if name in ALL_EVENTS)
 
 
-def build_notifier(settings: "Settings") -> Notifier:
+def build_notifier(settings: "Settings", *, desktop: bool = True) -> Notifier:
     """Resolve ``notify_*`` settings into a ready :class:`Notifier`.
 
     ``off`` and an unavailable auto environment produce an inert notifier (no
-    channels, no threads); callers keep the same interface either way.
+    channels, no threads); callers keep the same interface either way. ``desktop=False``
+    skips the desktop channel entirely — the web UI notifies through Telegram and the
+    browser instead — while Telegram stays enabled by its own token and chat settings.
     """
     events = _parse_events(settings.notify_events)
     min_seconds = settings.notify_min_seconds
     mode = settings.notify_enabled
     channels: list[Channel] = []
-    if mode == "on" or (mode == "auto" and _desktop_environment_available()):
+    if desktop and (mode == "on" or (mode == "auto" and _desktop_environment_available())):
         try:
             import desktop_notifier  # noqa: F401  (presence check only)
 

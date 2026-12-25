@@ -43,6 +43,9 @@ class WebApprover:
         self._emit = emit
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[threading.Event, list[str]]] = {}
+        # Once a run stops, no card may open again (a stop can land before ``ask``
+        # registers the pending nonce); a later request is denied immediately.
+        self._cancelled = False
         #: Set by the Runner once the run record exists; rides every event.
         self.run_id: str = ""
 
@@ -59,6 +62,8 @@ class WebApprover:
         answer: list[str] = []
         waited = threading.Event()
         with self._lock:
+            if self._cancelled:
+                return DENIED
             self._pending[nonce] = (waited, answer)
         seconds = int(timeout or DEFAULT_TIMEOUT_SECONDS)
         self._emit(
@@ -79,9 +84,12 @@ class WebApprover:
         answered = waited.wait(max(0, seconds))
         with self._lock:
             self._pending.pop(nonce, None)
-            if not answered:
-                return TIMEOUT
-            return answer[0] if answer else TIMEOUT
+            cancelled = self._cancelled
+        if cancelled:
+            return DENIED
+        if not answered:
+            return TIMEOUT
+        return answer[0] if answer else TIMEOUT
 
     # -------------------------------------------------------------- caller side
 
@@ -90,6 +98,8 @@ class WebApprover:
         if decision not in DECISIONS:
             raise ValueError(f"unknown decision: {decision!r}")
         with self._lock:
+            if self._cancelled:
+                return False
             entry = self._pending.get(nonce)
         if entry is None:
             return False
@@ -110,11 +120,28 @@ class WebApprover:
         return True
 
     def cancel_all(self) -> int:
-        """Deny every card still waiting (the run stopped); returns how many."""
+        """Deny every waiting card and refuse any later one (the run stopped)."""
         with self._lock:
+            self._cancelled = True
             nonces = list(self._pending)
         for nonce in nonces:
-            self.resolve(nonce, DENIED)
+            # ``resolve`` refuses after cancel, so land the denial directly.
+            with self._lock:
+                entry = self._pending.pop(nonce, None)
+            if entry is None:
+                continue
+            waited, answer = entry
+            answer.append(DENIED)
+            self._emit(
+                events.event(
+                    events.KIND_APPROVAL_REQUIRED,
+                    self.run_id,
+                    nonce=nonce,
+                    decision=DENIED,
+                    resolved=True,
+                )
+            )
+            waited.set()
         return len(nonces)
 
 

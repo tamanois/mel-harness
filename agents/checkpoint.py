@@ -250,10 +250,24 @@ class RunCheckpoint:
         return record
 
     def save(self, session: Any, status: str) -> Checkpoint:
-        """Snapshot the session's conversation and accounting at ``status``."""
+        """Snapshot the session's conversation and accounting at ``status``.
+
+        The accounting comes from the session's own turn totals, so a normally
+        completed run persists its real iterations, tool calls and tokens (the
+        paused-loop carry is only a fallback for a session without totals).
+        """
         history = list(getattr(session, "history", []) or [])
+        totals = getattr(session, "totals", None)
         pending = getattr(session, "pending_loop", None)
         usage = getattr(session, "prompt_usage", None)
+        if totals is not None:
+            iterations = int(getattr(totals, "iterations", 0) or 0)
+            tool_calls_made = int(getattr(totals, "tool_calls_made", 0) or 0)
+            cumulative_usage = dict(getattr(totals, "usage", {}) or {})
+        else:
+            iterations = int(getattr(pending, "iterations", 0) or 0)
+            tool_calls_made = int(getattr(pending, "tool_calls_made", 0) or 0)
+            cumulative_usage = dict(getattr(pending, "cumulative_usage", {}) or {})
         checkpoint = Checkpoint(
             run_id=self.run_id,
             task_id=self.task_id,
@@ -266,9 +280,9 @@ class RunCheckpoint:
             }
             if usage is not None
             else {},
-            iterations=getattr(pending, "iterations", 0) or 0,
-            tool_calls_made=getattr(pending, "tool_calls_made", 0) or 0,
-            cumulative_usage=dict(getattr(pending, "cumulative_usage", {}) or {}),
+            iterations=iterations,
+            tool_calls_made=tool_calls_made,
+            cumulative_usage=cumulative_usage,
             plan_file=self.plan_file,
             plan_state=self.plan_state,
         )

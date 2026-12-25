@@ -25,6 +25,7 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
   const prefill = speed(state.prefillTokPerSec);
   const decode = speed(state.decodeTokPerSec);
   const elapsed = formatElapsed(state.elapsedMs);
+  const elapsedTitle = "Total run duration from start to now (all phases)";
   const hasTokens = Boolean(
     totals.total_tokens || totals.prompt_tokens || totals.completion_tokens,
   );
@@ -55,11 +56,19 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
       </span>
       {hasTokens &&
         (compact ? (
-          <span className="status-metric status-tokens" data-testid="status-tokens">
-            {totals.total_tokens ? `${totals.total_tokens} tok` : formatUsage(totals)}
+          <span
+            className="status-metric status-tokens"
+            data-testid="status-tokens"
+            title="Total tokens across every request in this run (all phases and turns)"
+          >
+            {totals.total_tokens ? `${totals.total_tokens} total tok` : formatUsage(totals)}
           </span>
         ) : (
-          <span className="status-metric status-tokens" data-testid="status-tokens">
+          <span
+            className="status-metric status-tokens"
+            data-testid="status-tokens"
+            title="Total tokens across every request in this run (all phases and turns)"
+          >
             {formatUsage(totals)}
           </span>
         ))}
@@ -69,7 +78,7 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
         </span>
       )}
       {elapsed && (
-        <span className="status-metric" data-testid="status-elapsed">
+        <span className="status-metric" data-testid="status-elapsed" title={elapsedTitle}>
           {elapsed}
         </span>
       )}

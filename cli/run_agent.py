@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
+from agents import summary as summary_agent  # noqa: E402
 from agents import browser_subagent as browser_subagent_agent  # noqa: E402
 from agents import computer_subagent as computer_subagent_agent  # noqa: E402
 from agents import command_reviewer as command_reviewer_agent  # noqa: E402
@@ -41,7 +42,7 @@ from agents import skill_author as skill_author_agent  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.global_memory import GlobalMemory  # noqa: E402
-from agents.journal import Journal, journal_runs, read_journal  # noqa: E402
+from agents.journal import Journal, REVIEWER_SCOPE, journal_runs, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.skills import SkillStore  # noqa: E402
 from agents.tasks import (  # noqa: E402
@@ -55,7 +56,7 @@ from agents.tasks import (  # noqa: E402
 )
 from client.llm_client import LLMClient  # noqa: E402
 from cli.console import print_compaction_event as _print_compaction_event  # noqa: E402
-from client.tool_loop import LoopProgress  # noqa: E402
+from client.tool_loop import LoopProgress, RunControl  # noqa: E402
 from core import notify  # noqa: E402
 from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
@@ -70,7 +71,7 @@ from core.config import (  # noqa: E402
 )
 from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
-from core.metrics import format_duration, format_usage  # noqa: E402
+from core.metrics import format_duration, format_usage, token_totals  # noqa: E402
 from core.telegram import build_telegram_bot, telegram_chat_for  # noqa: E402
 from core.text import shorten  # noqa: E402
 from tools.browser import (  # noqa: E402
@@ -208,13 +209,9 @@ CONTINUE_PROMPT = (
     "state, then pick up from the first unticked step."
 )
 
-#: Asked of the executor after a completed run when a completion notice is deliverable:
+#: Asked of the summarizer after a completed run when a completion notice is deliverable:
 #: a short what-was-done summary for the notification, not the whole final report.
-COMPLETION_SUMMARY_PROMPT = (
-    "Write a summary of this task for a completion notification: what was done and the "
-    "most important steps taken. Use at most 300 words. Reply with the summary only; "
-    "do not call tools or do new work."
-)
+COMPLETION_SUMMARY_PROMPT = summary_agent.SUMMARY_PROMPT
 
 def _warn_exec_mode(settings: Settings) -> None:
     """Tell the operator how exec commands will be authorized before the run starts."""
@@ -925,12 +922,14 @@ def build_planner_session(
     on_loop: Callable[[LoopProgress], None] | None = None,
     on_message: Callable[[str, Sequence[str]], None] | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset.
 
     ``on_loop``/``on_message`` replace the console observers so a web run can
     stream the planner's turns as events instead of printing them; ``journal``
-    mirrors the planner's assistant/tool messages into the task transcript.
+    mirrors the planner's assistant/tool messages into the task transcript;
+    ``control`` lets a run stop polling at the next assistant-turn boundary.
     """
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
     # Delegation tools reach the planner only when their wiring can work: browser_explore
@@ -967,6 +966,7 @@ def build_planner_session(
         on_loop=on_loop if on_loop is not None else (_print_loop if show_loop else None),
         on_message=on_message if on_message is not None else _message_observer(show_loop),
         on_compaction_event=_print_compaction_event,
+        control=control,
         journal=journal,
     )
 
@@ -1075,6 +1075,9 @@ def _run_evidence(
             continue
         meta = message.get("meta")
         if isinstance(meta, Mapping) and meta.get("kind") in {"plan", "plan_summary"}:
+            continue
+        if isinstance(meta, Mapping) and meta.get("scope") == REVIEWER_SCOPE:
+            # The reviewer never reads its own past turns as executor evidence.
             continue
         content = message.get("content")
         if isinstance(content, str) and content.strip():
@@ -1317,6 +1320,7 @@ def _plan_phase(
     on_loop: Callable[[LoopProgress], None] | None = None,
     on_message: Callable[[str, Sequence[str]], None] | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -1367,6 +1371,7 @@ def _plan_phase(
         on_loop=on_loop,
         on_message=on_message,
         journal=tagged_journal,
+        control=control,
     )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     if tagged_journal is not None and run.text is not None:
@@ -1839,6 +1844,8 @@ def _task_review(
     goal: str = "",
     on_loop: Callable[[LoopProgress], None] | None = None,
     on_message: Callable[[str, Sequence[str]], None] | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> list[tuple[str, RunResult]]:
     """Verify the finished work with the task reviewer, optionally fixing and re-verifying.
 
@@ -1850,6 +1857,10 @@ def _task_review(
     ``fix`` mode feeds that prose back to the executor and re-verifies, up to
     ``llm_agent_task_reviewer_max_rounds``. A non-completed review or aborted fix turn
     falls back to the deterministic reconciliation, so ticks are never lost.
+
+    ``journal`` mirrors the reviewer's own assistant/tool turns into the task transcript
+    tagged ``meta.scope = REVIEWER_SCOPE``; ``control`` lets a stop take effect at the
+    next assistant-turn boundary inside the review instead of after its whole budget.
     """
     sandbox = _plan_sandbox(settings, task_root)
     _done, total, _ = (
@@ -1911,6 +1922,11 @@ def _task_review(
     phases: list[tuple[str, RunResult]] = []
     needs_reconcile = False
 
+    def stopped() -> bool:
+        """True when the run's stop control already asked for a stop."""
+        decision = control() if control is not None else None
+        return bool(decision is not None and getattr(decision, "action", "") == "stop")
+
     def review(label: str) -> tuple[bool, RunResult]:
         if has_plan and plan is not None:
             current, current_total, _ = planner.plan_progress(sandbox, plan.state)
@@ -1948,6 +1964,8 @@ def _task_review(
                 else _message_observer(show_loop)
             ),
             on_compaction_event=_print_compaction_event,
+            journal=_review_journal(journal, label),
+            control=control,
         )
         run = _review_turn(
             reviewer,
@@ -1978,6 +1996,7 @@ def _task_review(
         and review_run.status is RunStatus.COMPLETED
         and fix_mode
         and not complete
+        and not stopped()
         and round_number < rounds_left
     ):
         round_number += 1
@@ -2005,6 +2024,7 @@ def _task_review(
         session is not None
         and has_plan
         and plan is not None
+        and not stopped()
         and (review_run.status is not RunStatus.COMPLETED or needs_reconcile)
     ):
         # The audit failed (or a fix turn aborted): recover whatever ticks are provable.
@@ -2018,6 +2038,80 @@ def _task_review(
         after, total_after = 0, 0
     LOGGER.info("plan task review done=%d/%d", after, total_after)
     return phases
+
+
+def _review_journal(
+    journal: Callable[[Mapping[str, Any]], None] | None, label: str
+) -> Callable[[Mapping[str, Any]], None] | None:
+    """Tag the reviewer's own turns with ``meta.scope`` and mirror them as transcript.
+
+    An existing ``meta.kind`` (a guard notice) is preserved; only the scope and the
+    review label are added, so the UI can group the turns as reviewer activity.
+    """
+    if journal is None:
+        return None
+
+    def append(entry: Mapping[str, Any]) -> None:
+        meta = dict(entry.get("meta") or {})
+        meta["scope"] = REVIEWER_SCOPE
+        meta["label"] = label
+        journal({**entry, "meta": meta})
+
+    return append
+
+
+def _journal_answer(
+    journal: Callable[[Mapping[str, Any]], None] | None, run: RunResult | None
+) -> None:
+    """Mirror one agent's final answer into the transcript (the tool loop journals
+    only its tool turns), so a task's journal is a complete conversation."""
+    if journal is None or run is None or run.text is None:
+        return
+    journal({"role": "assistant", "content": run.text})
+
+
+def _journal_verdict(
+    journal: Callable[[Mapping[str, Any]], None] | None,
+    phases: Sequence[tuple[str, RunResult]],
+) -> None:
+    """Mirror the closing audit's answers into the transcript, like the web runner.
+
+    The reviewer's own tool turns stream with ``meta.scope``; this adds its final
+    prose (and a deterministic reconciliation) with the same labels the web runner
+    uses, so the journal reads as one transcript whichever entry point ran it.
+    """
+    if journal is None:
+        return
+    for label, run in phases:
+        text = run.text or ""
+        if not text.strip():
+            continue
+        kind = "reconcile" if label == "reconcile" else "task_review"
+        meta: dict[str, Any] = {"kind": kind, "label": label}
+        if kind == "task_review":
+            meta["scope"] = REVIEWER_SCOPE
+        journal({"role": "assistant", "content": text, "meta": meta})
+
+
+def _record_run_totals(
+    record_fields: dict[str, Any], results: Sequence[RunResult | None]
+) -> None:
+    """Write the run-wide totals into the invocation record's ``fields`` (web parity).
+
+    ``usage`` sums every phase's tokens, ``tool_calls_made`` counts the whole run and
+    ``iterations`` is the last phase's turn count — the numbers the status strip shows.
+    """
+    usage: dict[str, int] = {}
+    calls = 0
+    iterations = 0
+    for result in results:
+        if result is None:
+            continue
+        for key, value in token_totals(result.usage).items():
+            usage[key] = usage.get(key, 0) + value
+        calls += max(0, int(result.tool_calls_made or 0))
+        iterations = int(result.iterations or 0)
+    record_fields.update(usage=usage, tool_calls_made=calls, iterations=iterations)
 
 
 def _report_total(phases: list[tuple[str, RunResult]]) -> None:
@@ -2134,37 +2228,82 @@ def _goal_source(settings: Settings) -> str:
     return "resume" if _resume_requested(settings) else "unknown"
 
 
+def _plan_progress_pair(
+    settings: Settings, plan: planner.Plan | None, task_root: Any
+) -> tuple[int, int] | None:
+    """``(done, total)`` checklist counts for the summary, or ``None`` without a plan."""
+    if plan is None:
+        return None
+    try:
+        sandbox = _plan_sandbox(settings, task_root)
+        done, total, _ = planner.plan_progress(sandbox, plan.state)
+    except (OSError, ValueError):
+        return None
+    return (done, total) if total else None
+
+
 def _completion_summary(
-    session: ChatSession,
-    run: RunResult,
+    settings: Settings,
+    run: RunResult | None,
     *,
-    fields: dict[str, Any],
+    goal: str = "",
+    plan: planner.Plan | None = None,
+    task_root: Any = None,
+    error: str = "",
     notifier: notify.Notifier | None,
 ) -> str:
-    """A short what-was-done summary for the completion notice.
+    """A short what-was-done summary for the completion notice (see ``agents.summary``).
 
-    When a completion notice can actually be delivered, the executor is asked for a
-    <=300-word summary of the work and its key steps; otherwise, or when that turn
-    fails, the run's own final report (or error) is the fallback. Never fails the run.
+    Only a completed run whose completion notice would actually be delivered asks the
+    summarizer; otherwise — or when that call fails — the run's own final report (or
+    error) is the fallback. It runs on its own context, so asking never changes the
+    executor's conversation or the transcript, and it never fails the run.
     """
-    fallback = run.text or run.error or ""
-    if run.status is not RunStatus.COMPLETED:
+    final_text = (run.text or "") if run is not None else ""
+    run_error = ((run.error or "") if run is not None else "") or error
+    status = run.status.value if run is not None else "failed"
+    fallback = (final_text or run_error or "").strip()
+    if run is None or run.status is not RunStatus.COMPLETED:
         return fallback
     if notifier is None or not notifier.enabled_for(notify.EVENT_COMPLETION):
         return fallback
     try:
-        summary_run = _turn(session, COMPLETION_SUMMARY_PROMPT, label="summary", fields=fields)
-    except Exception as exc:  # noqa: BLE001 - the summary must never fail the run
+        return summary_agent.completion_summary(
+            settings,
+            status=status,
+            goal=goal,
+            final_text=final_text,
+            plan_text=plan.text if plan is not None else "",
+            progress=_plan_progress_pair(settings, plan, task_root),
+            error=run_error,
+        )
+    except Exception as exc:  # noqa: BLE001 - a summary must never fail the run
         LOGGER.warning("completion summary failed (%s); using the final report", exc)
         return fallback
-    text = (summary_run.text or "").strip()
-    if summary_run.status is RunStatus.COMPLETED and text:
-        return text
-    LOGGER.warning(
-        "completion summary ended status=%s; using the final report",
-        summary_run.status.value,
+
+
+def _plan_only_summary(
+    settings: Settings,
+    plan_run: RunResult | None,
+    plan: planner.Plan | None,
+    *,
+    goal: str,
+    task_root: Any,
+    notifier: notify.Notifier | None,
+) -> str:
+    """The completion summary of a plan-only run: the planner's own answer is the work."""
+    run = plan_run or RunResult(
+        status=RunStatus.COMPLETED,
+        text=(plan.text if plan is not None else ""),
     )
-    return fallback
+    return _completion_summary(
+        settings,
+        run,
+        goal=goal,
+        plan=plan,
+        task_root=task_root,
+        notifier=notifier,
+    )
 
 
 def _run_goal(
@@ -2327,6 +2466,15 @@ def _run_goal(
                             f"task {layout.task_id}; resume it later with: "
                             f"--resume --task-id {layout.task_id}"
                         )
+                        summary = _plan_only_summary(
+                            workspace_settings,
+                            plan_run,
+                            plan,
+                            goal=goal,
+                            task_root=layout.storage,
+                            notifier=notifier,
+                        )
+                        _record_run_totals(record_fields, [plan_run])
                         status = "completed"
                         return 0
             else:
@@ -2391,8 +2539,35 @@ def _run_goal(
                     fields=fields,
                 )
                 _report(run)
+                _journal_answer(journal.append if journal is not None else None, run)
+                # A reviewer can audit a plan-less task against its goal: with the
+                # task reviewer on, the closing audit runs here exactly like the web
+                # runner's (the deterministic reconciliation needs a plan).
+                plan_phases: list[tuple[str, RunResult]] = []
+                if (
+                    run.status is RunStatus.COMPLETED
+                    and workspace_settings.llm_agent_task_reviewer_mode != "off"
+                ):
+                    plan_phases = _task_review(
+                        session,
+                        workspace_settings,
+                        None,
+                        task_root=layout.storage,
+                        fields=fields,
+                        memory_store=memory_store,
+                        global_memory=global_memory,
+                        skills=skills,
+                        evidence_messages=evidence_messages,
+                        goal=goal,
+                        journal=journal.append if journal is not None else None,
+                    )
+                    _journal_verdict(journal.append if journal is not None else None, plan_phases)
+                    phases: list[tuple[str, RunResult]] = [("goal", run), *plan_phases]
+                    if len(phases) > 1:
+                        _report_total(phases)
+                _record_run_totals(record_fields, [run, *[item for _, item in plan_phases]])
                 summary = _completion_summary(
-                    session, run, fields=fields, notifier=notifier
+                    workspace_settings, run, goal=goal, notifier=notifier
                 )
                 status = run.status.value
                 return 0 if run.status is RunStatus.COMPLETED else 1
@@ -2451,6 +2626,15 @@ def _run_goal(
                         f"task {layout.task_id}; resume it later with: "
                         f"--resume --task-id {layout.task_id}"
                     )
+                    summary = _plan_only_summary(
+                        workspace_settings,
+                        plan_run,
+                        plan,
+                        goal=goal,
+                        task_root=layout.storage,
+                        notifier=notifier,
+                    )
+                    _record_run_totals(record_fields, [plan_run])
                     status = "completed"
                     return 0
 
@@ -2505,6 +2689,7 @@ def _run_goal(
             fields=fields,
         )
         _report(run)
+        _journal_answer(journal.append if journal is not None else None, run)
 
         plan_phases: list[tuple[str, RunResult]] = []
         if run.status is RunStatus.COMPLETED:
@@ -2527,7 +2712,9 @@ def _run_goal(
                     skills=skills,
                     evidence_messages=evidence_messages,
                     goal=goal,
+                    journal=journal.append if journal is not None else None,
                 )
+        _journal_verdict(journal.append if journal is not None else None, plan_phases)
 
         if plan is not None:
             _report_plan_status(workspace_settings, plan, task_root=layout.storage)
@@ -2539,8 +2726,16 @@ def _run_goal(
         phases.extend(plan_phases)
         if len(phases) > 1:
             _report_total(phases)
+        _record_run_totals(record_fields, [result for _, result in phases])
 
-        summary = _completion_summary(session, run, fields=fields, notifier=notifier)
+        summary = _completion_summary(
+            workspace_settings,
+            run,
+            goal=goal,
+            plan=plan,
+            task_root=layout.storage,
+            notifier=notifier,
+        )
         status = run.status.value
         return 0 if run.status is RunStatus.COMPLETED else 1
     finally:
@@ -2594,6 +2789,8 @@ def _review_only(
     )
     status = "aborted"
     summary = ""
+    journal: Journal | None = None
+    record_fields: dict[str, Any] = {}
     try:
         plan = _load_existing_plan(
             workspace_settings,
@@ -2617,6 +2814,15 @@ def _review_only(
             else ""
         )
         evidence_messages = read_journal(container_sandbox, journal_directory)
+        # A review-only run journals its own reviewer turns too, so the audit shows
+        # up in the task's transcript (web) alongside the executor's earlier work.
+        journal = _journal_observer(
+            container_sandbox,
+            journal_directory,
+            run_id=record.run_id,
+            task_id=layout.task_id,
+        )
+        journal_append = journal.append if journal is not None else None
         memory_store = (
             MemoryStore(
                 container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
@@ -2672,7 +2878,10 @@ def _review_only(
             skills=skills,
             evidence_messages=evidence_messages,
             goal=goal,
+            journal=journal_append,
         )
+        _journal_verdict(journal_append, phases)
+        _record_run_totals(record_fields, [result for _, result in phases])
 
         if plan is not None:
             _report_plan_status(workspace_settings, plan, task_root=layout.storage)
@@ -2680,10 +2889,19 @@ def _review_only(
             status = "failed"
             return 1
         status = phases[-1][1].status.value
-        summary = phases[-1][1].text or phases[-1][1].error or ""
+        summary = _completion_summary(
+            workspace_settings,
+            phases[-1][1],
+            goal=goal,
+            plan=plan,
+            task_root=layout.storage,
+            notifier=notifier,
+        )
         return 0 if phases[-1][1].status is RunStatus.COMPLETED else 1
     finally:
-        run_log.finish_record(record, status=status)
+        if journal is not None:
+            journal.finish(status)
+        run_log.finish_record(record, status=status, fields=record_fields)
         update_task_manifest(layout, latest_run=record.run_id)
         if notifier is not None:
             notifier.notify(

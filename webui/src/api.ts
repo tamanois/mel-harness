@@ -1,6 +1,7 @@
 /** REST + SSE client. The bearer token rides every /api call (single user). */
 
 import { parseEvent, type RunEvent } from "./events";
+import type { RunOptions as ModeOptions } from "./runOptions";
 
 const TOKEN_KEY = "webui.auth_token";
 
@@ -13,6 +14,10 @@ export interface TaskInfo {
   plan_file: string;
   /** The live worker for this task, or "" when nothing is running. */
   active_worker_id: string;
+  /** Live run state: "running" | "paused" | "" (nothing executing). */
+  status?: string;
+  /** The live run's phase label (plan, goal, task-review, reconcile), when reported. */
+  activity?: string;
 }
 
 /** The paginated task list envelope (`GET /api/tasks`). */
@@ -147,12 +152,9 @@ export interface FileList {
 }
 
 /** Per-run autonomy overrides, validated server-side against fixed tuples. */
-export interface RunOptions {
+export interface RunOptions extends ModeOptions {
   replan?: boolean;
   review_only?: boolean;
-  exec_mode?: string;
-  plan_mode?: string;
-  task_reviewer_mode?: string;
 }
 
 export class ApiError extends Error {
@@ -254,6 +256,8 @@ export interface TaskStatusSummary {
   status: string;
   elapsed_ms: number | null;
   iteration: number;
+  tool_calls_made?: number;
+  context_messages?: number;
   cumulative_usage: Record<string, number>;
   steps_done: number;
   steps_total: number;

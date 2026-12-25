@@ -95,6 +95,28 @@ class PlanQuestionerTests(unittest.TestCase):
         self.assertIsNone(result[0])
         self.assertTrue(emitted[-1]["cancelled"])
 
+    def test_cancel_before_ask_never_opens_a_card(self) -> None:
+        emitted: list[dict[str, Any]] = []
+        questioner = PlanQuestioner(emitted.append)
+        self.assertEqual(questioner.cancel_all(), 0)
+        self.assertIsNone(questioner.ask(_questions(), timeout=30))
+        self.assertEqual(emitted, [])
+
+    def test_resolve_after_cancel_is_refused(self) -> None:
+        emitted: list[dict[str, Any]] = []
+        questioner = PlanQuestioner(emitted.append)
+        result: list[Any] = []
+        thread = threading.Thread(
+            target=lambda: result.append(questioner.ask(_questions(), timeout=30))
+        )
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        card = _wait_emitted(emitted)
+        questioner.cancel_all()
+        thread.join(5)
+        self.assertIsNone(result[0])
+        self.assertFalse(questioner.resolve(card["nonce"], []))
+
     def test_no_questions_returns_none_without_emitting(self) -> None:
         emitted: list[dict[str, Any]] = []
         questioner = PlanQuestioner(emitted.append)

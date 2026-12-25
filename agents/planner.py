@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agents.agent import Agent
+from agents.journal import REVIEWER_SCOPE
 from client.llm_client import LLMClient
 from core.config import Settings, vision_settings
 from core.text import shorten, slug
@@ -157,6 +158,8 @@ def conversation_digest(
             "plan",
             "plan_summary",
         }:
+            continue
+        if isinstance(meta, Mapping) and meta.get("scope") == REVIEWER_SCOPE:
             continue
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():

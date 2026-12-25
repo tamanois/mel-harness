@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from agents import checkpoint
+from agents import RunResult, RunStatus, checkpoint
 from agents.agent import Agent
+from agents.planner import Plan, PlanOption, PlanQuestion
 from agents.tasks import resolve_task
 from client import llm_client as llm_client_module
+from client.tool_loop import LoopProgress
 from core.config import Settings
 from tools.spec import ToolSet, ToolSpec
 from web import events
@@ -325,3 +329,240 @@ class ColdResumeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _RecordingChannel:
+    """A notifier channel that records what it was asked to deliver."""
+
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+        self.closed = False
+
+    def send(self, notification: Any) -> None:
+        self.sent.append(notification)
+
+    def close(self, timeout: float = 2.0) -> None:
+        self.closed = True
+
+
+class RunTotalsTests(unittest.TestCase):
+    """Run-wide accounting, stop handling and the reviewer/notification wiring."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.emitter = _Emitter(self)
+
+    def _events(self, kind: str) -> list[dict[str, Any]]:
+        return [payload for payload in self.emitter.events if payload["type"] == kind]
+
+    def _wait_for_event(self, kind: str) -> dict[str, Any]:
+        for _ in range(200):
+            items = self._events(kind)
+            if items:
+                return items[0]
+            time.sleep(0.02)
+        self.fail(f"no {kind} event was emitted")
+
+    def test_loop_and_finish_events_carry_run_wide_totals(self) -> None:
+        responses = [
+            _Response(_Message("checking", [_ToolCall("c1", "noop")])),
+            _Response(_Message("checking", [_ToolCall("c2", "noop")])),
+            _final("done!"),
+        ]
+        runner = runner_module.Runner(_settings(self.agent_dir), self.emitter)
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            status = runner.run("do the thing")
+
+        self.assertEqual(status, "completed")
+        loops = self._events(events.KIND_LOOP)
+        self.assertEqual(len(loops), 3)
+        # Each request reported 14 tokens (11 prompt + 3 completion).
+        self.assertEqual(loops[-1]["cumulative_usage"]["total_tokens"], 42)
+        # Each loop event is emitted after that turn's tool calls ran.
+        self.assertEqual([payload["run_tool_calls_made"] for payload in loops], [1, 2, 2])
+        self.assertGreaterEqual(loops[-1]["context_messages"], 2)
+        self.assertGreaterEqual(loops[-1]["run_elapsed_ms"], 0)
+        finished = self._events(events.KIND_RUN_FINISHED)[0]
+        self.assertEqual(finished["usage"]["total_tokens"], 42)
+        self.assertEqual(finished["tool_calls_made"], 2)
+        self.assertEqual(finished["iterations"], 3)
+        self.assertGreater(finished["elapsed_ms"], 0)
+        # The run record holds the same totals, so a reload hydrates them.
+        record_path = next((Path(self.agent_dir) / "tasks").glob("*/runtime/runs/*.json"))
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        self.assertEqual(record["fields"]["usage"]["total_tokens"], 42)
+        self.assertEqual(record["fields"]["iterations"], 3)
+
+    def test_usage_accumulates_across_loops_and_phases(self) -> None:
+        runner = runner_module.Runner(_settings(self.agent_dir), self.emitter)
+
+        def progress(iteration: int, total: int) -> LoopProgress:
+            return LoopProgress(
+                iteration=iteration,
+                limit=5,
+                elapsed_ms=1.0,
+                total_elapsed_ms=1.0,
+                usage={},
+                cumulative_usage={"prompt_tokens": total, "total_tokens": total},
+                tool_names=[],
+                text="",
+                tool_calls_made=0,
+            )
+
+        self.assertEqual(runner._combine_usage(progress(1, 10))["total_tokens"], 10)
+        self.assertEqual(runner._combine_usage(progress(2, 25))["total_tokens"], 25)
+        # A fresh loop restarts its per-loop counter: the run total keeps what came before.
+        self.assertEqual(runner._combine_usage(progress(1, 5))["total_tokens"], 30)
+        self.assertEqual(runner._combine_usage(progress(2, 9))["total_tokens"], 34)
+        self.assertEqual(runner._combine_usage(progress(1, 1))["total_tokens"], 35)
+
+    def test_stop_before_questions_never_opens_a_card(self) -> None:
+        settings = _settings(self.agent_dir, llm_agent_plan_interactive=True)
+        runner = runner_module.Runner(settings, self.emitter)
+        runner.stop()
+        plan = Plan(path=".task/plans/p.md", text="## Steps\n- [ ] one\n")
+        with mock.patch.object(runner_module, "_generate_plan_questions") as generate:
+            refined, changed = runner._interactive_refine(settings, "goal", plan, task_root=None)
+        generate.assert_not_called()
+        self.assertEqual((refined, changed), (plan, False))
+        self.assertEqual(self._events(events.KIND_PLAN_QUESTIONS), [])
+
+    def test_stop_cancels_a_waiting_question_card(self) -> None:
+        settings = _settings(
+            self.agent_dir,
+            llm_agent_plan_interactive=True,
+            llm_agent_plan_answer_timeout=30,
+        )
+        runner = runner_module.Runner(settings, self.emitter)
+        plan = Plan(path=".task/plans/p.md", text="## Steps\n- [ ] one\n")
+        questions = [PlanQuestion(question="Which?", options=(PlanOption("A", True),))]
+        outcome: list[Any] = []
+        thread = threading.Thread(
+            target=lambda: outcome.append(
+                runner._interactive_refine(settings, "goal", plan, task_root=None)
+            ),
+            daemon=True,
+        )
+        with mock.patch.object(
+            runner_module, "_generate_plan_questions", return_value=questions
+        ), mock.patch.object(runner_module, "_plan_phase") as refine:
+            thread.start()
+            card = self._wait_for_event(events.KIND_PLAN_QUESTIONS)
+            runner.stop()
+            thread.join(10)
+        refine.assert_not_called()
+        self.assertEqual(outcome[0], (plan, False))
+        cancelled = [
+            payload
+            for payload in self._events(events.KIND_PLAN_QUESTIONS)
+            if payload.get("cancelled")
+        ]
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual(cancelled[0]["nonce"], card["nonce"])
+        self.assertTrue(cancelled[0]["resolved"])
+
+    def test_the_closing_review_journals_with_reviewer_scope_and_stop_control(self) -> None:
+        audit = [
+            (
+                "review",
+                RunResult(status=RunStatus.COMPLETED, text="Both steps verified.", iterations=2),
+            )
+        ]
+        seen: dict[str, Any] = {}
+
+        def fake_task_review(session: Any, settings: Any, plan: Any, **kwargs: Any) -> Any:
+            seen.update(kwargs)
+            return audit
+
+        runner = runner_module.Runner(
+            _settings(self.agent_dir, llm_agent_task_reviewer_mode="review"), self.emitter
+        )
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", return_value=_final()), \
+                mock.patch.object(runner_module, "_task_review", side_effect=fake_task_review):
+            status = runner.run("do the thing")
+
+        self.assertEqual(status, "completed")
+        self.assertTrue(callable(seen.get("journal")))
+        self.assertTrue(callable(seen.get("control")))
+        review_events = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "task_review"
+        ]
+        self.assertEqual(len(review_events), 1)
+        self.assertEqual(review_events[0]["meta"]["scope"], "task_reviewer")
+        self.assertEqual(review_events[0]["meta"]["label"], "review")
+
+    def test_a_completed_web_run_notifies_telegram_only_with_a_summary(self) -> None:
+        channel = _RecordingChannel()
+        built: list[bool] = []
+
+        def fake_build(settings: Any, *, desktop: bool = True) -> Any:
+            built.append(desktop)
+            return runner_module.notify.Notifier(
+                [channel],
+                events=runner_module.notify._parse_events(settings.notify_events),
+                min_seconds=settings.notify_min_seconds,
+            )
+
+        runner = runner_module.Runner(
+            _settings(self.agent_dir, notify_min_seconds=0), self.emitter
+        )
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(
+                    llm_client_module, "completion", return_value=_final("all done")
+                ), \
+                mock.patch.object(
+                    runner_module.summary_agent,
+                    "completion_summary",
+                    return_value="Short summary of the work",
+                ) as summarizer, \
+                mock.patch.object(runner_module.notify, "build_notifier", side_effect=fake_build):
+            status = runner.run("do the thing")
+
+        self.assertEqual(status, "completed")
+        self.assertEqual(built, [False])
+        summarizer.assert_called_once()
+        completions = [
+            notice
+            for notice in channel.sent
+            if notice.event == runner_module.notify.EVENT_COMPLETION
+        ]
+        self.assertEqual(len(completions), 1)
+        self.assertIn("Short summary of the work", completions[0].message)
+        self.assertTrue(channel.closed)
+
+    def test_a_failed_web_run_notifies_the_failure_without_a_summary(self) -> None:
+        channel = _RecordingChannel()
+
+        def fake_build(settings: Any, *, desktop: bool = True) -> Any:
+            return runner_module.notify.Notifier(
+                [channel],
+                events=runner_module.notify._parse_events(settings.notify_events),
+                min_seconds=settings.notify_min_seconds,
+            )
+
+        runner = runner_module.Runner(self.agent_dir and _settings(self.agent_dir), self.emitter)
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(
+                    llm_client_module, "completion", side_effect=RuntimeError("provider down")
+                ), \
+                mock.patch.object(
+                    runner_module.summary_agent, "completion_summary"
+                ) as summarizer, \
+                mock.patch.object(runner_module.notify, "build_notifier", side_effect=fake_build):
+            status = runner.run("do the thing")
+
+        self.assertEqual(status, "failed")
+        summarizer.assert_not_called()
+        failures = [
+            notice for notice in channel.sent if notice.event == runner_module.notify.EVENT_FAILURE
+        ]
+        self.assertEqual(len(failures), 1)
+        self.assertTrue(channel.closed)

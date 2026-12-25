@@ -55,16 +55,23 @@ export function PlanPanel({
           {nextStep ? <span className="plan-next"> next: {nextStep.text}</span> : null}
         </summary>
         {plan.total > 0 && (
-          <ul className="plan-steps" data-testid="plan-steps">
-            {plan.steps.map((step) => (
-              <li key={step.index} className={step.checked ? "plan-step-done" : undefined}>
+          <ol className="plan-steps" data-testid="plan-steps">
+            {plan.steps.map((step, position) => (
+              <li
+                key={step.index}
+                className={step.checked ? "plan-step plan-step-done" : "plan-step"}
+                data-checked={step.checked ? "true" : "false"}
+              >
+                <span className="plan-step-number" aria-hidden>
+                  {step.index || position + 1}
+                </span>
                 <span className="plan-check" aria-hidden>
-                  {step.checked ? "☑" : "☐"}
-                </span>{" "}
-                {step.text}
+                  {step.checked ? "✓" : "○"}
+                </span>
+                <span className="plan-step-text">{step.text}</span>
               </li>
             ))}
-          </ul>
+          </ol>
         )}
         <div className="plan-text plan-document" data-testid="plan-text">
           <Markdown text={plan.text.content} />

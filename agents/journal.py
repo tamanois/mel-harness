@@ -23,6 +23,11 @@ RUN_START = "run_start"
 RUN_END = "run_end"
 _MARKER_TYPES = (RUN_START, RUN_END)
 
+#: ``meta.scope`` on every entry the task reviewer's own turns produce. It lets the
+#: transcript tag them as reviewer activity and lets the evidence/digest builders skip
+#: them, so the reviewer never reads its own past turns as executor evidence.
+REVIEWER_SCOPE = "task_reviewer"
+
 
 class Journal:
     """Append one JSON line per context message to a run-scoped file.

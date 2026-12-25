@@ -19,6 +19,7 @@ from client.context import PromptUsage
 from client.llm_client import LLMClient, LLMResult
 from client.tool_loop import Compaction, LoopProgress, LoopState, MessageCallback, RunControl
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
+from core.metrics import token_totals
 
 
 def _elapsed_ms(reported: float | None, started: float) -> float:
@@ -59,6 +60,39 @@ class RunResult:
 
 
 @dataclass(slots=True)
+class SessionTotals:
+    """Cumulative accounting across every turn a session has run.
+
+    This is the accounting the conversation itself carries (the checkpoint the
+    next resume starts from), not the run-wide total across phases: a planner or
+    reviewer runs on its own session.
+    """
+
+    iterations: int = 0
+    tool_calls_made: int = 0
+    usage: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "iterations": self.iterations,
+            "tool_calls_made": self.tool_calls_made,
+            "usage": dict(self.usage),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> "SessionTotals":
+        source = data if isinstance(data, Mapping) else {}
+        usage = source.get("usage")
+        return cls(
+            iterations=max(0, int(source.get("iterations") or 0)),
+            tool_calls_made=max(0, int(source.get("tool_calls_made") or 0)),
+            usage={k: int(v) for k, v in usage.items() if isinstance(v, int)}
+            if isinstance(usage, Mapping)
+            else {},
+        )
+
+
+@dataclass(slots=True)
 class ChatSession:
     """Runs one agent turn per user message, committing the resulting transcript.
 
@@ -82,6 +116,8 @@ class ChatSession:
     control: RunControl | None = None
     history: list[dict[str, Any]] = field(init=False, default_factory=list)
     _loop_state: LoopState | None = field(init=False, default=None)
+    # Assistant turns, tool calls and tokens accumulated across this session's turns.
+    totals: SessionTotals = field(init=False, default_factory=SessionTotals)
     # The provider's real prompt-count anchor for the conversation this session
     # is growing; shared across turns and replaced on reset.
     prompt_usage: PromptUsage = field(init=False, default_factory=PromptUsage)
@@ -120,33 +156,42 @@ class ChatSession:
                     tool_calls_made=exc.tool_calls_made,
                     cumulative_usage=dict(exc.usage),
                 )
-            return RunResult(
-                status=RunStatus.ABORTED,
-                messages=self.history,
-                stop_reason=exc.stop_reason,
-                error=str(exc),
-                iterations=exc.iterations,
-                tool_calls_made=exc.tool_calls_made,
-                elapsed_ms=_elapsed_ms(exc.elapsed_ms, started),
-                usage=dict(exc.usage),
+            return self._finish(
+                RunResult(
+                    status=RunStatus.ABORTED,
+                    messages=self.history,
+                    stop_reason=exc.stop_reason,
+                    error=str(exc),
+                    iterations=exc.iterations,
+                    tool_calls_made=exc.tool_calls_made,
+                    elapsed_ms=_elapsed_ms(exc.elapsed_ms, started),
+                    usage=dict(exc.usage),
+                ),
+                carry,
             )
         except LLMContextLengthError as exc:
             # Fatal for the turn, but the loop's real progress is still worth reporting.
-            return RunResult(
-                status=RunStatus.FAILED,
-                error=str(exc),
-                iterations=exc.iterations,
-                tool_calls_made=exc.tool_calls_made,
-                elapsed_ms=_elapsed_ms(exc.elapsed_ms, started),
-                usage=dict(exc.usage),
+            return self._finish(
+                RunResult(
+                    status=RunStatus.FAILED,
+                    error=str(exc),
+                    iterations=exc.iterations,
+                    tool_calls_made=exc.tool_calls_made,
+                    elapsed_ms=_elapsed_ms(exc.elapsed_ms, started),
+                    usage=dict(exc.usage),
+                ),
+                carry,
             )
         except LLMError as exc:
             # Provider/boundary failure: leave history unchanged so the turn
             # can be retried.
-            return RunResult(
-                status=RunStatus.FAILED,
-                error=str(exc),
-                elapsed_ms=_elapsed_ms(None, started),
+            return self._finish(
+                RunResult(
+                    status=RunStatus.FAILED,
+                    error=str(exc),
+                    elapsed_ms=_elapsed_ms(None, started),
+                ),
+                carry,
             )
 
         # The tool-loop transcript excludes the final assistant answer (it lives
@@ -156,27 +201,48 @@ class ChatSession:
         else:
             transcript = [*messages, {"role": "assistant", "content": result.text}]
         self.history = transcript
-        return RunResult(
-            status=RunStatus.COMPLETED,
-            text=result.text,
-            messages=transcript,
-            iterations=result.iterations,
-            tool_calls_made=result.tool_calls_made,
-            elapsed_ms=_elapsed_ms(result.elapsed_ms, started),
-            usage=dict(result.cumulative_usage),
-            prefill_tokens_per_second=result.prefill_tokens_per_second,
-            decode_tokens_per_second=result.decode_tokens_per_second,
-            compactions=result.compactions,
+        return self._finish(
+            RunResult(
+                status=RunStatus.COMPLETED,
+                text=result.text,
+                messages=transcript,
+                iterations=result.iterations,
+                tool_calls_made=result.tool_calls_made,
+                elapsed_ms=_elapsed_ms(result.elapsed_ms, started),
+                usage=dict(result.cumulative_usage),
+                prefill_tokens_per_second=result.prefill_tokens_per_second,
+                decode_tokens_per_second=result.decode_tokens_per_second,
+                compactions=result.compactions,
+            ),
+            carry,
         )
+
+    def _finish(self, result: RunResult, carry: LoopState | None) -> RunResult:
+        """Add one turn's accounting (minus any carried part) to the session totals."""
+        prior_iterations = carry.iterations if carry is not None else 0
+        prior_calls = carry.tool_calls_made if carry is not None else 0
+        prior_usage = token_totals(carry.cumulative_usage if carry is not None else None)
+        self.totals.iterations += max(0, int(result.iterations) - prior_iterations)
+        self.totals.tool_calls_made += max(0, int(result.tool_calls_made) - prior_calls)
+        for key, value in token_totals(result.usage).items():
+            delta = value - prior_usage.get(key, 0)
+            if delta > 0:
+                self.totals.usage[key] = self.totals.usage.get(key, 0) + delta
+        return result
 
     def reset(self) -> None:
         """Drop the conversation, keeping only the system message."""
         self.history = self._seed()
         self._loop_state = None
+        self.totals = SessionTotals()
         self.prompt_usage = PromptUsage()
 
     def replace_history(
-        self, messages: Sequence[dict[str, Any]], *, usage: PromptUsage | None = None
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        usage: PromptUsage | None = None,
+        totals: SessionTotals | None = None,
     ) -> list[dict[str, Any]]:
         """Adopt ``messages`` as the conversation, re-rooted to this agent's system.
 
@@ -184,7 +250,8 @@ class ChatSession:
         system message is replaced with the agent's current one (tools and
         instructions may have changed since the snapshot), any dangling tail — an
         assistant ``tool_calls`` message whose results were never appended — is
-        dropped, and the loop state resets. The sanitized history is returned.
+        dropped, and the loop state resets. ``totals`` seeds the accounting the
+        resumed conversation continues from. The sanitized history is returned.
         """
         seed = self._seed()
         system = seed[0] if seed else None
@@ -192,6 +259,7 @@ class ChatSession:
         body = _drop_dangling_tool_calls(body)
         self.history = [system, *body] if system is not None else body
         self._loop_state = None
+        self.totals = totals if totals is not None else SessionTotals()
         self.prompt_usage = usage if usage is not None else PromptUsage()
         return [dict(message) for message in self.history]
 

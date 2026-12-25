@@ -332,8 +332,13 @@ UI pieces:
 - **Workspace panel** — read-only workspace and `.task/` evidence browser with byte-for-byte
   download.
 - **Task reviewer** — `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` audits after a run, plan or not.
-- **Notices & overrides** — internal prompts render as centered warnings; the start panel can
-  override exec/plan/reviewer mode, replan and review-only for one worker without touching `.env`.
+  Its own turns stream into the chat under a reviewer caption, and its final assessment is one
+  labelled block; the evidence prompt stays hidden.
+- **Notices & overrides** — internal prompts render as centered warnings; the mode chip overrides
+  exec/plan/reviewer mode for later runs until you clear it (persisted in this browser), and the
+  task menu adds replan and review-only for one worker without touching `.env`.
+- **Display toggles** — show tool calls (on by default), tool arguments and tool results, persisted
+  per browser; every agent message carries a copy button for its raw markdown.
 
 ## Results
 
@@ -435,7 +440,8 @@ Linux and `NSUserNotification` on macOS) and send the same events to Telegram, a
   notice carries only risk and purpose, never the command text.
 - **Approved without review** — rear-view for `permissive` mode when a timeout meant "yes".
 - **Run completed / failed** — one outcome notice per run with task id, elapsed time, and for a
-  completed run a short executor-written summary (≤300 words). Failures carry the error. Approval,
+  completed run a short summary (≤300 words) written by one dedicated, tools-free summariser call
+  that never enters the task's conversation. Failures carry the error. Approval,
   rear-view and failure notices are critical so they survive quiet modes.
 
 Settings:
@@ -470,6 +476,14 @@ you explicitly ask for a file, it uploads that workspace or `.task/` file to Tel
 subject to the sandbox rules (any host path in `full` mode), a 48 MiB cap and the per-run
 `TELEGRAM_MAX_SENDS` budget. Bot tokens are never logged or included in error messages; upload
 failures come back to the model as tool errors, never raised.
+
+### Web UI notifications
+
+Runs started from the web UI send the same completion/failure outcome over Telegram (with the same
+summary), but never raise desktop pop-ups — the browser tab is the local surface. The SPA also
+offers opt-in in-browser notifications (side menu → **Browser notifications**): once enabled and
+the browser permission granted, a notification appears when a watched run finishes while the tab
+is hidden. `NOTIFY_ENABLED=off` stays the global kill switch for Telegram too.
 
 ## Project layout
 
