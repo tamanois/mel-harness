@@ -1,11 +1,10 @@
-"""Append-only working memory: findings, decisions and open questions.
+"""Append-only task working notes: findings, decisions and open questions.
 
 The model records what it learned; the runtime guarantees persistence and
 provenance. Records are append-only, so a correction is a new record that points
-at the one it supersedes rather than an overwrite that erases the history.
-
-No vector store, no embeddings, no relevance scoring: the model decides what
-matters and the store only has to not lose it.
+at the one it supersedes rather than an overwrite that erases the history. The
+store is scoped to one task's runtime; durable cross-run memory lives in a
+separate store (:mod:`agents.global_memory`).
 """
 
 from __future__ import annotations

@@ -13,6 +13,7 @@ from agents.task_reviewer import (
     TASK_REVIEWER_FINAL_TURN_MESSAGE,
     TASK_REVIEWER_INSTRUCTIONS,
     TASK_REVIEWER_POLICY,
+    TASK_REVIEWER_TOOL_INSTRUCTIONS,
     TASK_REVIEWER_TOOL_NAMES,
     build_task_reviewer,
     feedback_prompt,
@@ -83,7 +84,7 @@ class _SettingsCase(unittest.TestCase):
 
 class TaskReviewerBuildTests(_SettingsCase):
     def test_the_reviewer_gets_its_file_and_checklist_tools(self) -> None:
-        agent = self._build()
+        agent = self._build(llm_agent_tool_disabled="")
         names = {tool["function"]["name"] for tool in agent.tools or []}
 
         self.assertEqual(
@@ -105,13 +106,21 @@ class TaskReviewerBuildTests(_SettingsCase):
             "delete_path",
             "move_path",
             "exec_command",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
         ):
             self.assertNotIn(forbidden, names)
 
+    def test_without_a_plan_the_reviewer_has_no_checklist_tools(self) -> None:
+        agent = build_task_reviewer(self._settings(llm_agent_tool_disabled=""))
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertEqual(names, {"list_files", "search_names", "search_content", "read_file"})
+        self.assertEqual(set(agent.handlers or {}), names)
+
     def test_a_caller_toolset_adds_investigate(self) -> None:
         agent = build_task_reviewer(
-            self._settings(),
+            self._settings(llm_agent_tool_disabled=""),
             plan_target=".task/plans/plan.md",
             state_target=".task/plans/plan.state.md",
             extra_toolsets=(_investigate_toolset(),),
@@ -132,6 +141,28 @@ class TaskReviewerBuildTests(_SettingsCase):
 
         self.assertIn("describe_image", names)
         self.assertIn("describe_image", agent.handlers or {})
+
+    def test_a_caller_toolset_adds_global_memory_recall(self) -> None:
+        schema = {
+            "type": "function",
+            "function": {
+                "name": "global_memory_recall",
+                "description": "recall durable memory",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        recall = ToolSet.of(ToolSpec.from_schema(schema, lambda **_: {}))
+        agent = build_task_reviewer(
+            self._settings(),
+            plan_target=".task/plans/plan.md",
+            state_target=".task/plans/plan.state.md",
+            extra_toolsets=(recall,),
+        )
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertIn("global_memory_recall", names)
+        self.assertIn("global_memory_recall", agent.handlers or {})
+        self.assertNotIn("global_memory_remember", names)
 
     def test_the_declared_names_match_the_policy(self) -> None:
         # Adding a capability means adding its name here and passing its toolset.
@@ -195,13 +226,25 @@ class TaskReviewerBuildTests(_SettingsCase):
         self.assertEqual(names, ["read_file"])
 
     def test_the_instructions_verify_ticks_and_allow_investigation(self) -> None:
-        text = TASK_REVIEWER_INSTRUCTIONS
+        text = TASK_REVIEWER_INSTRUCTIONS + "\n" + "\n".join(
+            TASK_REVIEWER_TOOL_INSTRUCTIONS.values()
+        )
 
         self.assertIn("ticked or unticked", text)
         self.assertIn("checked=false", text)
         self.assertIn("investigate", text)
         self.assertIn("evidence directory", text)
         self.assertIn("JSON", text)  # explicitly told not to use it
+
+    def test_a_disabled_tool_loses_its_prompt_fragment(self) -> None:
+        agent = self._build(llm_agent_tool_disabled="investigate,checklist_status")
+        names = {tool["function"]["name"] for tool in agent.tools or []}
+
+        self.assertNotIn("investigate", names)
+        self.assertNotIn("checklist_status", names)
+        self.assertNotIn("Call investigate", agent.instructions)
+        self.assertNotIn("checklist_status", agent.instructions)
+        self.assertIn("checked=false", agent.instructions)
 
     def test_the_evidence_directory_reaches_the_context_notes(self) -> None:
         agent = build_task_reviewer(
@@ -240,11 +283,19 @@ class TaskReviewerBuildTests(_SettingsCase):
         state = agent.handlers["read_file"](".task/plans/plan.state.md")
         report = agent.handlers["read_file"]("report.md")
 
-        self.assertIn("one", state["content"])
-        self.assertIn("done", report["content"])
+        self.assertIn("one", state)
+        self.assertIn("done", report)
 
 
 class TaskReviewPromptTests(unittest.TestCase):
+    def test_a_plan_less_prompt_reviews_against_the_goal(self) -> None:
+        prompt = task_review_prompt("", "", goal="ship the report", evidence="[user] did it")
+
+        self.assertIn("without a plan", prompt)
+        self.assertIn("Goal: ship the report", prompt)
+        self.assertIn("did it", prompt)
+        self.assertNotIn("checklist_status", prompt)
+        self.assertNotIn("Checklist:", prompt)
     def test_the_prompt_names_the_files_and_the_verification_rules(self) -> None:
         text = task_review_prompt(
             ".task/plans/plan.md",

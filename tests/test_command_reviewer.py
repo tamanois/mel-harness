@@ -116,7 +116,9 @@ class CommandReviewerAgentTests(unittest.TestCase):
             "create_directory",
             "delete_path",
             "move_path",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
+            "global_memory_recall",
             "investigate",
             "web_fetch",
         ):
@@ -178,6 +180,18 @@ class CommandReviewerAgentTests(unittest.TestCase):
             call.call_args.kwargs["response_format"], {"type": "json_object"}
         )
 
+    def test_disabled_removes_read_file_and_its_prompt(self) -> None:
+        offered = build_command_reviewer(_settings(), self.workspace)
+        self.assertIn("read_file", offered.instructions)
+
+        agent = build_command_reviewer(
+            _settings(llm_agent_tool_disabled="read_file"), self.workspace
+        )
+
+        self.assertFalse(agent.tools)
+        self.assertIsNone(agent.handlers)
+        self.assertNotIn("read_file", agent.instructions)
+
     def test_only_cannot_widen_the_policy(self) -> None:
         agent = build_command_reviewer(
             _settings(llm_agent_tool_only="exec_command,read_file"), self.workspace
@@ -202,7 +216,7 @@ class CommandReviewerAgentTests(unittest.TestCase):
 
         result = agent.handlers["read_file"]("solver.py")
 
-        self.assertIn("print('hi')", result["content"])
+        self.assertIn("print('hi')", result)
 
     def test_the_reviewing_loop_installs_both_stop_conditions(self) -> None:
         agent = build_command_reviewer(_settings(), self.workspace)

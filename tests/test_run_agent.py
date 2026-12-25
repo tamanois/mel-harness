@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -15,9 +16,13 @@ from unittest import mock
 from agents import RunResult, RunStatus, investigator, planner
 from agents.evidence import EvidenceSink
 from agents.memory import MemoryStore
+from agents.skills import SkillStore
 from agents.tasks import TaskLayout
+from chromadb.api.types import EmbeddingFunction
 from cli import run_agent
 from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
+from tools.skill import SAVE_SKILL_DELEGATION_INSTRUCTIONS, SKILLS_INSTRUCTIONS
+from tools.global_memory import MEMORY_FALLBACK_QUERY, MEMORY_QUERY_MAX_CHARS
 from client.tool_loop import Compaction, LoopProgress
 from core.config import Settings
 from tools import web as web_tools
@@ -83,6 +88,30 @@ def _computer_toolset(*names: str) -> ToolSet:
     )
 
 
+class _FakeGlobalMemory:
+    """In-memory stand-in for the Chroma store used by build_agent tests."""
+
+    def __init__(
+        self,
+        results: list[dict[str, Any]] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.results = list(results or [])
+        self.error = error
+        self.queries: list[str] = []
+
+    def recall(self, query: str) -> dict[str, Any]:
+        self.queries.append(query)
+        if self.error is not None:
+            raise self.error
+        return {
+            "action": "recall",
+            "results": list(self.results),
+            "count": len(self.results),
+            "truncated": False,
+        }
+
+
 class BuildAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -90,28 +119,35 @@ class BuildAgentTests(unittest.TestCase):
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
 
     def test_tools_are_enabled_by_default(self) -> None:
-        agent = build_agent(
-            _settings(
-                llm_agent_dir=self.agent_dir,
-                web_search_url="http://searx.test/search",
-                web_fetch_url="http://crawler.test/fetch",
-            ),
-            runtime_root=Path(self._tmp.name),
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            web_search_url="http://searx.test/search",
+            web_fetch_url="http://crawler.test/fetch",
         )
+        agent = build_agent(settings, runtime_root=Path(self._tmp.name))
         self.assertIsNotNone(agent.tools)
         names = [tool["function"]["name"] for tool in agent.tools]
+        disabled = {
+            name.strip()
+            for name in settings.llm_agent_tool_disabled.split(",")
+            if name.strip()
+        }
         expected = [
-            tool["function"]["name"]
-            for tool in [
-                web_tools.GET_TIME_TOOL,
-                web_tools.WEB_SEARCH_TOOL,
-                web_tools.WEB_FETCH_TOOL,
-                web_tools.BROWSER_FETCH_TOOL,
-                *TOOL_SCHEMAS,
-                DESCRIBE_IMAGE_TOOL,
-                EXEC_TOOL,
-                JOB_TOOL,
+            name
+            for name in [
+                tool["function"]["name"]
+                for tool in [
+                    web_tools.GET_TIME_TOOL,
+                    web_tools.WEB_SEARCH_TOOL,
+                    web_tools.WEB_FETCH_TOOL,
+                    web_tools.BROWSER_FETCH_TOOL,
+                    *TOOL_SCHEMAS,
+                    DESCRIBE_IMAGE_TOOL,
+                    EXEC_TOOL,
+                    JOB_TOOL,
+                ]
             ]
+            if name not in disabled
         ]
         self.assertEqual(names, expected)
         self.assertIn("exec_command", names)
@@ -238,6 +274,25 @@ class BuildAgentTests(unittest.TestCase):
         names = [tool["function"]["name"] for tool in agent.tools or []]
         self.assertNotIn("browser_explore", names)
 
+    def test_browser_is_not_spawned_when_the_tool_is_disabled(self) -> None:
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ) as spawn:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+                    llm_agent_tool_disabled="browser_explore",
+                )
+            )
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("browser_explore", names)
+        self.assertNotIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["browser_explore"], agent.instructions
+        )
+
     def test_browser_is_not_spawned_when_only_omits_it(self) -> None:
         with mock.patch.object(
             run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
@@ -257,7 +312,11 @@ class BuildAgentTests(unittest.TestCase):
             run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
         ):
             agent = build_agent(
-                _settings(llm_agent_dir=self.agent_dir, computer_mcp_command="cua-driver mcp")
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    computer_mcp_command="cua-driver mcp",
+                    llm_agent_tool_disabled="",
+                )
             )
 
         names = [tool["function"]["name"] for tool in agent.tools or []]
@@ -267,7 +326,11 @@ class BuildAgentTests(unittest.TestCase):
         self.assertIn(run_agent.COMPUTER_DELEGATION_INSTRUCTIONS, agent.instructions)
 
     def test_the_executor_delegates_computer_use(self) -> None:
-        settings = _settings(llm_agent_dir=self.agent_dir, computer_mcp_command="cua-driver mcp")
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            computer_mcp_command="cua-driver mcp",
+            llm_agent_tool_disabled="",
+        )
         with mock.patch.object(
             run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
         ):
@@ -306,6 +369,42 @@ class BuildAgentTests(unittest.TestCase):
             )
 
         spawn.assert_not_called()
+
+    def test_computer_is_not_spawned_when_the_tool_is_disabled(self) -> None:
+        with mock.patch.object(
+            run_agent, "computer_tools", return_value=_computer_toolset("get_window_state")
+        ) as spawn:
+            agent = build_agent(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    computer_mcp_command="cua-driver mcp",
+                    llm_agent_tool_disabled="computer_use",
+                )
+            )
+
+        spawn.assert_not_called()
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("computer_use", names)
+        self.assertNotIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["computer_use"], agent.instructions
+        )
+
+    def test_a_disabled_tool_removes_its_prompt_but_keeps_its_sibling(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_disabled="job",
+            ),
+            runtime_root=Path(self._tmp.name),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("job", names)
+        self.assertIn("exec_command", names)
+        self.assertNotIn(run_agent.EXECUTOR_TOOL_INSTRUCTIONS["job"], agent.instructions)
+        self.assertIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["exec_command"], agent.instructions
+        )
 
     def test_disabled_exec_mode_is_not_offered(self) -> None:
         agent = build_agent(
@@ -421,7 +520,7 @@ class BuildAgentTests(unittest.TestCase):
             handlers["write_file"](path="./plans/p.state.md", content="wipe")
         with self.assertRaises(ValueError):
             handlers["edit_file"](
-                path="plans/p.md", start_line=1, end_line=1, content="x"
+                path="plans/p.md", old_string="x", new_string="y"
             )
 
         # Any other path still works, and the protected files were never created.
@@ -475,21 +574,25 @@ class BuildAgentTests(unittest.TestCase):
         )
 
     def test_instructions_default_and_override(self) -> None:
-        self.assertEqual(
-            build_agent(
-                _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited")
-            ).instructions,
-            DEFAULT_INSTRUCTIONS,
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="limited")
         )
-        self.assertEqual(
-            build_agent(
-                _settings(
-                    llm_agent_dir=self.agent_dir,
-                    llm_agent_access_mode="limited",
-                    llm_agent_instructions="Be terse",
-                ),
-            ).instructions,
-            "Be terse",
+        self.assertTrue(agent.instructions.startswith(DEFAULT_INSTRUCTIONS))
+        self.assertIn(run_agent.EXECUTOR_TOOL_INSTRUCTIONS["read_file"], agent.instructions)
+        self.assertNotIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["browser_explore"], agent.instructions
+        )
+        override = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_access_mode="limited",
+                llm_agent_instructions="Be terse",
+            ),
+        )
+        self.assertTrue(override.instructions.startswith("Be terse"))
+        self.assertNotIn(DEFAULT_INSTRUCTIONS, override.instructions)
+        self.assertIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["read_file"], override.instructions
         )
 
     def test_configured_root_is_used_by_file_handlers(self) -> None:
@@ -532,12 +635,137 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_a_memory_store_brings_its_tools(self) -> None:
         store = MemoryStore(PathSandbox(self.agent_dir), "memory")
-        agent = build_agent(_settings(llm_agent_dir=self.agent_dir), memory_store=store)
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_disabled=""),
+            memory_store=store,
+        )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
-        self.assertIn("memory", names)
+        self.assertIn("task_working_notes", names)
         self.assertIn("investigate", names)
         self.assertEqual(set(agent.handlers or {}), set(names))
+
+    def test_a_global_memory_store_brings_its_tools(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir), global_memory=mock.Mock()
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("global_memory_remember", names)
+        self.assertIn("global_memory_recall", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+        self.assertIn("global_memory_recall", agent.instructions)
+
+    def test_durable_memory_is_recalled_into_the_executor_instructions(self) -> None:
+        store = _FakeGlobalMemory(
+            [{"id": "r1", "kind": "preference", "content": "User prefers concise answers"}]
+        )
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir),
+            global_memory=store,
+            goal="migrate the database",
+        )
+
+        self.assertEqual(store.queries, ["migrate the database"])
+        self.assertIn("UNVERIFIED", agent.instructions)
+        self.assertIn("User prefers concise answers (id=r1)", agent.instructions)
+        # The recalled block sits after the tool prompts.
+        self.assertLess(
+            agent.instructions.index(run_agent.GLOBAL_MEMORY_INSTRUCTIONS),
+            agent.instructions.index("UNVERIFIED"),
+        )
+
+    def test_goal_less_run_recalls_profile_facts_with_the_fallback_query(self) -> None:
+        store = _FakeGlobalMemory([])
+        build_agent(_settings(llm_agent_dir=self.agent_dir), global_memory=store)
+
+        self.assertEqual(store.queries, [MEMORY_FALLBACK_QUERY])
+
+    def test_empty_recall_adds_no_memory_block(self) -> None:
+        store = _FakeGlobalMemory([])
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir), global_memory=store, goal="anything"
+        )
+
+        self.assertEqual(len(store.queries), 1)
+        self.assertNotIn("UNVERIFIED", agent.instructions)
+
+    def test_long_goal_is_truncated_for_the_recall_query(self) -> None:
+        store = _FakeGlobalMemory([])
+        build_agent(
+            _settings(llm_agent_dir=self.agent_dir),
+            global_memory=store,
+            goal="x" * (MEMORY_QUERY_MAX_CHARS + 500),
+        )
+
+        self.assertEqual(store.queries, ["x" * MEMORY_QUERY_MAX_CHARS])
+
+    def test_auto_recall_can_be_disabled(self) -> None:
+        store = _FakeGlobalMemory(
+            [{"id": "r1", "kind": "preference", "content": "User prefers concise answers"}]
+        )
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_global_memory_auto_recall=False,
+            ),
+            global_memory=store,
+            goal="migrate the database",
+        )
+
+        self.assertEqual(store.queries, [])
+        self.assertNotIn("User prefers concise answers", agent.instructions)
+
+    def test_auto_recall_respects_tool_policy(self) -> None:
+        for option in ("llm_agent_tool_deny", "llm_agent_tool_disabled"):
+            with self.subTest(option=option):
+                store = _FakeGlobalMemory(
+                    [
+                        {
+                            "id": "r1",
+                            "kind": "preference",
+                            "content": "User prefers concise answers",
+                        }
+                    ]
+                )
+                agent = build_agent(
+                    _settings(
+                        llm_agent_dir=self.agent_dir,
+                        **{option: "global_memory_recall"},
+                    ),
+                    global_memory=store,
+                    goal="migrate the database",
+                )
+
+                self.assertEqual(store.queries, [])
+                self.assertNotIn("User prefers concise answers", agent.instructions)
+
+    def test_recall_failure_is_logged_and_never_fails_the_build(self) -> None:
+        store = _FakeGlobalMemory(error=RuntimeError("chroma down"))
+        with self.assertLogs("agent.run", level="WARNING") as logs:
+            agent = build_agent(
+                _settings(llm_agent_dir=self.agent_dir),
+                global_memory=store,
+                goal="migrate the database",
+            )
+
+        self.assertNotIn("UNVERIFIED", agent.instructions)
+        self.assertTrue(any("auto-recall failed" in line for line in logs.output))
+
+    def test_subagents_do_not_get_global_memory(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir)
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        toolset = run_agent.build_toolset(
+            settings,
+            file_tools,
+            evidence,
+            global_memory=mock.Mock(),
+            with_exec=False,
+        )
+
+        self.assertNotIn("global_memory_remember", toolset.names)
+        self.assertNotIn("global_memory_recall", toolset.names)
 
     def test_deny_wins_over_only(self) -> None:
         agent = build_agent(
@@ -553,16 +781,49 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_denying_every_tool_leaves_a_plain_chat_agent(self) -> None:
         blocked = (
-            "exec_command,memory,investigate,get_time,web_search,web_fetch,browser_fetch,list_files,"
-            "search_names,search_content,read_file,write_file,edit_file,create_directory,"
-            "delete_path,move_path,describe_image"
+            "exec_command,task_working_notes,investigate,get_time,web_search,web_fetch,"
+            "browser_fetch,list_files,search_names,search_content,read_file,write_file,"
+            "edit_file,create_directory,delete_path,move_path,describe_image,"
+            "global_memory_remember,global_memory_recall"
         )
         agent = build_agent(
-            _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_deny=blocked)
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_access_mode="limited",
+                llm_agent_tool_deny=blocked,
+            )
         )
 
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
+        # No tool is offered, so no tool fragment reaches the system prompt either.
+        self.assertEqual(agent.instructions, DEFAULT_INSTRUCTIONS)
+
+    def test_disabled_global_memory_removes_tools_and_prompt(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_tool_disabled="global_memory_recall,global_memory_remember",
+            ),
+            global_memory=mock.Mock(),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("global_memory_remember", names)
+        self.assertNotIn("global_memory_recall", names)
+        self.assertNotIn(run_agent.GLOBAL_MEMORY_INSTRUCTIONS, agent.instructions)
+
+    def test_disabled_global_memory_is_not_opened(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_tool_disabled="global_memory_recall,global_memory_remember",
+        )
+
+        with mock.patch.object(run_agent.GlobalMemory, "from_settings") as open_store:
+            store = run_agent._global_memory(settings)
+
+        self.assertIsNone(store)
+        open_store.assert_not_called()
 
     def test_cli_flags_parse_through_settings(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -592,6 +853,126 @@ class BuildAgentTests(unittest.TestCase):
         self.assertTrue(settings.llm_agent_verbose_loop)
 
 
+class SkillsWiringTests(unittest.TestCase):
+    """The skills library wiring: executor tools, the author guard and the gate."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def _store(self) -> SkillStore:
+        return SkillStore(self.agent_dir / "skills", embedding_function=_FakeSkillEmbeddings())
+
+    def test_a_skills_store_brings_its_tools(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True),
+            skills=self._store(),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("skills", names)
+        self.assertIn("save_skill", names)
+        self.assertEqual(set(agent.handlers or {}), set(names))
+        self.assertIn(SKILLS_INSTRUCTIONS, agent.instructions)
+        self.assertIn(SAVE_SKILL_DELEGATION_INSTRUCTIONS, agent.instructions)
+
+    def test_creation_off_drops_save_skill_and_its_prompt(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True, llm_agent_skill_creation="off"),
+            skills=self._store(),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("skills", names)
+        self.assertNotIn("save_skill", names)
+        self.assertNotIn(SAVE_SKILL_DELEGATION_INSTRUCTIONS, agent.instructions)
+        self.assertIn(SKILLS_INSTRUCTIONS, agent.instructions)
+
+    def test_subagents_do_not_get_save_skill(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True)
+        file_tools = FileTools(settings.llm_agent_dir)
+        evidence = EvidenceSink(file_tools.sandbox, settings.llm_agent_evidence_dir)
+        toolset = run_agent.build_toolset(
+            settings,
+            file_tools,
+            evidence,
+            skills=self._store(),
+            with_exec=False,
+        )
+
+        self.assertIn("skills", toolset.names)
+        self.assertNotIn("save_skill", toolset.names)
+
+    def test_skills_are_on_by_default(self) -> None:
+        store = run_agent._skills(_settings(llm_agent_dir=self.agent_dir))
+
+        self.assertIsInstance(store, SkillStore)
+
+    def test_skills_can_be_switched_off(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=False)
+
+        self.assertIsNone(run_agent._skills(settings))
+
+    def test_disabled_skills_is_not_opened(self) -> None:
+        settings = _settings(llm_agent_skills=True, llm_agent_tool_disabled="skills,save_skill")
+
+        with mock.patch.object(SkillStore, "from_settings") as open_store:
+            store = run_agent._skills(settings)
+
+        self.assertIsNone(store)
+        open_store.assert_not_called()
+
+    def test_the_author_runner_refreshes_the_store(self) -> None:
+        store = self._store()
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True)
+        runner = run_agent._skill_author(settings, store)
+
+        def fake_send(prompt: str) -> RunResult:
+            skill_dir = store.path / "fresh-skill"
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: fresh-skill\ndescription: Written by the author.\n---\nbody\n",
+                encoding="utf-8",
+            )
+            return RunResult(text="done", status=RunStatus.COMPLETED)
+
+        with mock.patch.object(run_agent, "ChatSession") as session_cls:
+            session_cls.return_value.send.side_effect = fake_send
+            runner("author it")
+
+        self.assertEqual([item["name"] for item in store.list_skills()["skills"]], ["fresh-skill"])
+
+
+class _FakeSkillEmbeddings(EmbeddingFunction):
+    """Deterministic word-hash embeddings so the wiring tests stay offline."""
+
+    def __init__(self) -> None:
+        pass
+
+    def __call__(self, input):  # noqa: A002 - Chroma's protocol name
+        vectors = []
+        for text in input:
+            vector = [0.0] * 16
+            for word in str(text).lower().split():
+                digest = hashlib.md5(word.encode("utf-8")).digest()
+                vector[digest[0] % 16] += 1.0
+            norm = sum(value * value for value in vector) ** 0.5 or 1.0
+            vectors.append([value / norm for value in vector])
+        return vectors
+
+    @staticmethod
+    def name() -> str:
+        return "test-fake-skills"
+
+    def get_config(self) -> dict:
+        return {}
+
+    @staticmethod
+    def build_from_config(config) -> "_FakeSkillEmbeddings":
+        return _FakeSkillEmbeddings()
+
+
 class SubagentPolicyTests(unittest.TestCase):
     """The delegated investigation gets the same builder under a read-only policy."""
 
@@ -607,7 +988,11 @@ class SubagentPolicyTests(unittest.TestCase):
         return run_agent._investigator_agent(settings, file_tools, evidence)
 
     def test_subagent_is_read_only_and_has_no_shell(self) -> None:
-        agent = self._agent(llm_agent_exec_mode="manual", web_search_url="http://s/search")
+        agent = self._agent(
+            llm_agent_exec_mode="manual",
+            web_search_url="http://s/search",
+            llm_agent_tool_disabled="",
+        )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
         self.assertEqual(
@@ -621,14 +1006,18 @@ class SubagentPolicyTests(unittest.TestCase):
             "create_directory",
             "delete_path",
             "move_path",
-            "memory",
+            "task_working_notes",
+            "global_memory_remember",
+            "global_memory_recall",
             "investigate",
         ):
             self.assertNotIn(forbidden, names)
         self.assertEqual(set(agent.handlers or {}), set(names))
 
     def test_deny_reaches_the_subagent(self) -> None:
-        agent = self._agent(llm_agent_tool_deny="list_files,read_file")
+        agent = self._agent(
+            llm_agent_tool_deny="list_files,read_file", llm_agent_tool_disabled=""
+        )
         names = [tool["function"]["name"] for tool in agent.tools or []]
 
         self.assertNotIn("list_files", names)
@@ -920,6 +1309,32 @@ class BuildSessionTests(unittest.TestCase):
             "plans/p.md",
         )
         self.assertEqual(session.client.model_name, "openai/executor")
+
+    def test_planner_session_gets_the_browser_prompt_only_while_offered(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            browser_mcp_command="npx --yes @playwright/mcp@0.0.86 --browser chromium",
+        )
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
+            session = run_agent.build_planner_session(settings, "plans/p.md")
+        self.assertIn(run_agent.BROWSER_DELEGATION_INSTRUCTIONS, session.agent.instructions)
+
+        with mock.patch.object(
+            run_agent, "browser_tools", return_value=_browser_toolset("browser_navigate")
+        ):
+            disabled = run_agent.build_planner_session(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    browser_mcp_command=settings.browser_mcp_command,
+                    llm_agent_tool_disabled="browser_explore",
+                ),
+                "plans/p.md",
+            )
+        self.assertNotIn(
+            run_agent.BROWSER_DELEGATION_INSTRUCTIONS, disabled.agent.instructions
+        )
 
     def test_plan_banner_fields_report_the_planner_model_and_budgets(self) -> None:
         fields = run_agent._plan_fields(
@@ -1288,6 +1703,64 @@ class PlanPhaseTests(unittest.TestCase):
         assert plan is not None
         self.assertEqual(plan.text, "# refined\n")
 
+    def test_plan_phase_tags_the_planner_journal_entries(self) -> None:
+        session = self._session(file_text="# Plan\n", answer="# Plan\n")
+        captured: list[dict[str, Any]] = []
+
+        def build(settings: Settings, plan_target: str, **kwargs: Any) -> Any:
+            session.plan_target = plan_target
+            kwargs["journal"]({"role": "assistant", "content": "planning"})
+            kwargs["journal"](
+                {"role": "user", "content": "guard", "meta": {"kind": "notice"}}
+            )
+            return session
+
+        with mock.patch.object(run_agent, "build_planner_session", side_effect=build), \
+                redirect_stdout(io.StringIO()):
+            run_agent._plan_phase(
+                self._settings(), "goal", report_text=False, journal=captured.append
+            )
+
+        # Every planner turn is tagged as a plan entry; an existing kind survives.
+        self.assertEqual(captured[0]["meta"]["kind"], "plan")
+        self.assertEqual(captured[0]["meta"]["attempt"], "draft")
+        self.assertEqual(captured[1]["meta"]["kind"], "notice")
+        # The planner's final answer (its plan) is mirrored as a tagged entry too.
+        self.assertEqual(captured[-1]["content"], "# Plan\n")
+        self.assertEqual(captured[-1]["meta"]["kind"], "plan")
+        self.assertEqual(captured[-1]["meta"]["attempt"], "draft")
+        self.assertIs(captured[-1]["meta"]["final"], True)
+
+    def test_plan_phase_names_refine_and_revise_attempts(self) -> None:
+        base = planner.Plan(path="plans/p.md", text="# base", state="plans/p.state.md")
+        revise_captured: list[dict[str, Any]] = []
+        session = self._session(file_text="# revised\n", answer="# revised\n")
+        with self._patched(session), redirect_stdout(io.StringIO()):
+            run_agent._plan_phase(
+                self._settings(),
+                "goal",
+                report_text=False,
+                target=base.path,
+                base=base,
+                journal=revise_captured.append,
+            )
+        self.assertEqual(revise_captured[-1]["meta"]["attempt"], "revise")
+
+        refine_captured: list[dict[str, Any]] = []
+        answers = [planner.PlanAnswer("q", "JSON", "option", True)]
+        session = self._session(file_text="# refined\n", answer="# refined\n")
+        with self._patched(session), redirect_stdout(io.StringIO()):
+            run_agent._plan_phase(
+                self._settings(),
+                "goal",
+                report_text=False,
+                target=base.path,
+                base=base,
+                answers=answers,
+                journal=refine_captured.append,
+            )
+        self.assertEqual(refine_captured[-1]["meta"]["attempt"], "refine")
+
     def test_plan_status_comes_from_the_state_file(self) -> None:
         path = self.agent_dir / "plans" / "p.state.md"
         path.parent.mkdir(parents=True)
@@ -1410,6 +1883,34 @@ class CollectAnswersTests(unittest.TestCase):
         self.assertEqual(answers[0].source, "recommended")
         self.assertEqual(answers[1].source, "option")
 
+    def test_back_returns_to_the_previous_question_with_its_answer_kept(self) -> None:
+        questions = self._questions() * 2
+        questions[1] = planner.PlanQuestion(
+            question="Which target?",
+            options=(planner.PlanOption("README", True), planner.PlanOption("WELCOME")),
+        )
+        values = iter(["2", "b", "1", "2"])
+        out = io.StringIO()
+
+        with redirect_stdout(out):
+            answers = run_agent._collect_answers(questions, input_fn=lambda _: next(values))
+
+        # Q1 picks option 2; Q2 goes Back to Q1 which shows its current answer and
+        # accepts option 1; Next returns to Q2 and keeps the pending WELCOME choice.
+        self.assertEqual([answer.answer for answer in answers], ["Markdown", "WELCOME"])
+        self.assertIn("current answer: JSON", out.getvalue())
+        self.assertIn("back to the previous question.", out.getvalue())
+
+    def test_back_at_the_first_question_stays_put(self) -> None:
+        values = iter(["back", ""])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            answers = run_agent._collect_answers(
+                self._questions(), input_fn=lambda _: next(values)
+            )
+        self.assertEqual(answers[0].answer, "Markdown")
+        self.assertIn("no previous question.", out.getvalue())
+
     def test_the_reader_blocks_when_the_timeout_is_disabled(self) -> None:
         self.assertIs(run_agent._prompt_reader(0), input)
 
@@ -1458,7 +1959,7 @@ class InteractivePlanRefinementTests(unittest.TestCase):
         stdin.isatty.return_value = False
         with mock.patch("sys.stdin", stdin), \
                 mock.patch.object(run_agent, "_generate_plan_questions") as generate, \
-                self.assertLogs("agent.run", level="WARNING") as logs, \
+                self.assertLogs("agent.run", level="INFO") as logs, \
                 redirect_stderr(io.StringIO()):
             result = run_agent._interactive_plan_refinement(
                 _settings(), self.goal, self.draft
@@ -1608,6 +2109,117 @@ class InteractivePlanRefinementTests(unittest.TestCase):
         )
 
 
+class PlanSummaryTests(unittest.TestCase):
+    def _plan(self) -> planner.Plan:
+        return planner.Plan(
+            path=".task/plans/plan-x.md",
+            text="## Goal\n\nShip it.\n\n## Steps\n1. one\n2. two\n",
+        )
+
+    def test_generate_plan_summary_asks_the_planner_model_with_context(self) -> None:
+        settings = _settings()
+        plan = self._plan()
+        client = mock.Mock()
+        client.complete.return_value = mock.Mock(
+            text="```markdown\n**Summary** covering every step.\n```"
+        )
+
+        with mock.patch.object(run_agent, "LLMClient", return_value=client) as client_cls:
+            summary = run_agent._generate_plan_summary(
+                settings,
+                "ship the welcome note",
+                plan,
+                revised=True,
+                history="[user] earlier discussion",
+                previous_plan="# Old plan\n\n## Steps\n1. old\n",
+            )
+
+        self.assertEqual(summary, "**Summary** covering every step.")
+        client_cls.assert_called_once()
+        client.complete.assert_called_once()
+        kwargs = client.complete.call_args.kwargs
+        self.assertNotIn("tools", kwargs)
+        self.assertNotIn("response_format", kwargs)
+        prompt = kwargs["messages"][0]["content"]
+        self.assertIn("ship the welcome note", prompt)
+        self.assertIn("1. one", prompt)
+        self.assertIn("2. two", prompt)
+        self.assertIn("earlier discussion", prompt)
+        self.assertIn("1. old", prompt)
+        self.assertIn("Revision note", prompt)
+
+    def test_record_plan_summary_prints_and_journals_the_generated_text(self) -> None:
+        plan = self._plan()
+        seen: list[dict[str, Any]] = []
+        out = io.StringIO()
+        with mock.patch.object(
+            run_agent, "_generate_plan_summary", return_value="**Model summary**"
+        ) as generate, redirect_stdout(out):
+            run_agent._record_plan_summary(
+                _settings(llm_agent_plan_summary=True),
+                seen.append,
+                "ship it",
+                plan,
+                revised=True,
+                history="history text",
+                previous_plan="previous plan text",
+            )
+
+        generate.assert_called_once()
+        kwargs = generate.call_args.kwargs
+        self.assertTrue(kwargs["revised"])
+        self.assertEqual(kwargs["history"], "history text")
+        self.assertEqual(kwargs["previous_plan"], "previous plan text")
+        self.assertIn("planning summary", out.getvalue())
+        self.assertIn("**Model summary**", out.getvalue())
+        self.assertEqual(len(seen), 1)
+        entry = seen[0]
+        self.assertEqual(entry["content"], "**Model summary**")
+        self.assertEqual(entry["meta"]["kind"], "plan_summary")
+        self.assertEqual(entry["meta"]["label"], "planning summary")
+        self.assertEqual(entry["meta"]["plan_file"], plan.path)
+        self.assertTrue(entry["meta"]["revised"])
+        self.assertNotIn("steps", entry["meta"])
+
+    def test_summary_failure_logs_a_warning_and_skips_output(self) -> None:
+        seen: list[dict[str, Any]] = []
+        out = io.StringIO()
+        with mock.patch.object(
+            run_agent, "_generate_plan_summary", side_effect=RuntimeError("planner down")
+        ), redirect_stdout(out), self.assertLogs(run_agent.LOGGER.name, level="WARNING") as logs:
+            run_agent._record_plan_summary(
+                _settings(llm_agent_plan_summary=True), seen.append, "goal", self._plan()
+            )
+
+        self.assertIn("planning summary unavailable", "\n".join(logs.output))
+        self.assertNotIn("planning summary", out.getvalue())
+        self.assertEqual(seen, [])
+
+    def test_empty_summary_is_skipped_with_a_warning(self) -> None:
+        seen: list[dict[str, Any]] = []
+        out = io.StringIO()
+        with mock.patch.object(run_agent, "_generate_plan_summary", return_value="  "), \
+                redirect_stdout(out), self.assertLogs(run_agent.LOGGER.name, level="WARNING") as logs:
+            run_agent._record_plan_summary(
+                _settings(llm_agent_plan_summary=True), seen.append, "goal", self._plan()
+            )
+
+        self.assertIn("returned no summary", "\n".join(logs.output))
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(seen, [])
+
+    def test_summary_is_skipped_when_disabled(self) -> None:
+        seen: list[dict[str, Any]] = []
+        out = io.StringIO()
+        with mock.patch.object(run_agent, "_generate_plan_summary") as generate, \
+                redirect_stdout(out), self.assertNoLogs(run_agent.LOGGER.name, level="WARNING"):
+            run_agent._record_plan_summary(_settings(), seen.append, "goal", self._plan())
+
+        generate.assert_not_called()
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(seen, [])
+
+
 class PlanModeDispatchTests(unittest.TestCase):
     """``_run_goal`` routing between the four planning modes."""
 
@@ -1616,6 +2228,11 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
         self.turns: list[dict[str, Any]] = []
+        summary = mock.patch.object(
+            run_agent, "_generate_plan_summary", return_value="Concise plan summary."
+        )
+        self.summary_generate = summary.start()
+        self.addCleanup(summary.stop)
 
     def _settings(self, mode: str, **overrides: Any) -> Settings:
         return _settings(
@@ -1656,6 +2273,70 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].llm_agent_plan_mode, "off")
         self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
 
+    def test_completion_notice_carries_the_summarizer_answer(self) -> None:
+        recorder = RecordingNotifyChannel()
+        notifier = run_agent.notify.Notifier([recorder])
+        try:
+            with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                    mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                    mock.patch.object(
+                        run_agent.summary_agent,
+                        "completion_summary",
+                        return_value="Wrote notes.md and verified it",
+                    ) as summarizer, \
+                    redirect_stdout(io.StringIO()):
+                code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        finally:
+            notifier.close()
+        self.assertEqual(code, 0)
+        # The summary is its own sidecar call: the executor takes no extra turn.
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+        summarizer.assert_called_once()
+        self.assertEqual(summarizer.call_args.kwargs["goal"], "build it")
+        self.assertEqual(summarizer.call_args.kwargs["status"], "completed")
+        completions = [
+            notice for notice in recorder.sent
+            if notice.event == run_agent.notify.EVENT_COMPLETION
+        ]
+        self.assertEqual(len(completions), 1)
+        self.assertIn("Wrote notes.md and verified it", completions[0].message)
+
+    def test_inactive_notifier_skips_the_summary(self) -> None:
+        notifier = run_agent.notify.Notifier([])
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent.summary_agent, "completion_summary") as summarizer, \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        self.assertEqual(code, 0)
+        summarizer.assert_not_called()
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+
+    def test_summary_error_falls_back_to_the_final_report(self) -> None:
+        recorder = RecordingNotifyChannel()
+        notifier = run_agent.notify.Notifier([recorder])
+        try:
+            with self.assertLogs(run_agent.LOGGER.name, level="WARNING"):
+                with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                        mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                        mock.patch.object(
+                            run_agent.summary_agent,
+                            "completion_summary",
+                            side_effect=RuntimeError("summary boom"),
+                        ), \
+                        redirect_stdout(io.StringIO()):
+                    code = run_agent._run_goal(self._settings("off"), {}, notifier=notifier)
+        finally:
+            notifier.close()
+        self.assertEqual(code, 0)
+        self.assertEqual([t["label"] for t in self.turns], ["goal"])
+        completions = [
+            notice for notice in recorder.sent
+            if notice.event == run_agent.notify.EVENT_COMPLETION
+        ]
+        self.assertEqual(len(completions), 1)
+        self.assertIn("goal answer", completions[0].message)
+
     def test_off_mode_writes_the_task_manifest_and_the_run_record(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
@@ -1677,6 +2358,29 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertEqual(record["task_id"], task.name)
         self.assertEqual(record["prompt"], "build it")
         self.assertEqual(manifest["latest_run"], record["run_id"])
+
+    def test_the_run_record_carries_the_run_wide_usage_totals(self) -> None:
+        def turn(session: Any, text: str, *, label: str, fields: dict[str, Any]) -> RunResult:
+            return RunResult(
+                status=RunStatus.COMPLETED,
+                text="done",
+                iterations=2,
+                tool_calls_made=1,
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                elapsed_ms=1000.0,
+            )
+
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=turn), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("off"), {})
+
+        self.assertEqual(code, 0)
+        runs = list((self.agent_dir / "tasks").glob("*/runtime/runs/*.json"))
+        record = json.loads(runs[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["fields"]["usage"]["total_tokens"], 15)
+        self.assertEqual(record["fields"]["tool_calls_made"], 1)
+        self.assertEqual(record["fields"]["iterations"], 2)
 
     def test_only_mode_stops_after_the_plan(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
@@ -1774,7 +2478,12 @@ class PlanModeDispatchTests(unittest.TestCase):
                 ) as refine, \
                 redirect_stdout(io.StringIO()):
             code = run_agent._run_goal(
-                self._settings("auto", llm_agent_plan_interactive=True), {}
+                self._settings(
+                    "auto",
+                    llm_agent_plan_interactive=True,
+                    llm_agent_plan_summary=True,
+                ),
+                {},
             )
 
         self.assertEqual(code, 0)
@@ -1782,6 +2491,65 @@ class PlanModeDispatchTests(unittest.TestCase):
         extra = build.call_args.kwargs["extra_instructions"]
         self.assertIn("Progress: 0/1 done.", extra)
         self.assertIn('Next: "new"', extra)
+        # One agent-generated summary, after refinement, with the revision hint and draft as base.
+        self.summary_generate.assert_called_once()
+        summary_args = self.summary_generate.call_args.args
+        self.assertEqual(summary_args[1], "build it")
+        self.assertEqual(summary_args[2], refined)
+        summary_kwargs = self.summary_generate.call_args.kwargs
+        self.assertTrue(summary_kwargs["revised"])
+        self.assertEqual(summary_kwargs["previous_plan"], draft.text)
+
+    def test_auto_mode_summarizes_only_the_refined_plan_after_the_questions(self) -> None:
+        draft = planner.Plan(
+            path=".task/plans/plan-x.md", text="# draft\n\n## Steps\n1. old\n"
+        )
+        refined = planner.Plan(
+            path=draft.path, text="# refined\n\n## Steps\n1. new\n"
+        )
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# plan", elapsed_ms=500.0)
+        calls_at_questions: list[int] = []
+
+        def refine(settings: Any, goal: str, plan: Any, **kwargs: Any) -> planner.Plan:
+            calls_at_questions.append(self.summary_generate.call_count)
+            return refined
+
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, draft)
+                ), \
+                mock.patch.object(
+                    run_agent, "_interactive_plan_refinement", side_effect=refine
+                ), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings(
+                    "auto",
+                    llm_agent_plan_interactive=True,
+                    llm_agent_plan_summary=True,
+                ),
+                {},
+            )
+
+        self.assertEqual(code, 0)
+        # No summary exists while the clarifying questions are still open.
+        self.assertEqual(calls_at_questions, [0])
+        self.summary_generate.assert_called_once()
+        self.assertIs(self.summary_generate.call_args.args[2], refined)
+        summary_kwargs = self.summary_generate.call_args.kwargs
+        self.assertTrue(summary_kwargs["revised"])
+        self.assertEqual(summary_kwargs["previous_plan"], draft.text)
+
+    def test_plan_summary_is_not_generated_by_default(self) -> None:
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(self._settings("only"), {})
+
+        self.assertEqual(code, 0)
+        self.summary_generate.assert_not_called()
 
     def test_auto_mode_reconciles_the_open_plan_after_the_goal(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
@@ -1834,6 +2602,7 @@ class PlanModeDispatchTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         plan_phase.assert_not_called()
+        self.summary_generate.assert_not_called()
         self.assertIn("## Plan", build.call_args.kwargs["extra_instructions"])
         # The loaded plan's state is open, so the goal turn is followed by a reconcile turn.
         self.assertEqual([turn["label"] for turn in self.turns], ["goal", "reconcile"])
@@ -1882,6 +2651,25 @@ class PlanModeDispatchTests(unittest.TestCase):
         reconcile.assert_not_called()
         self.assertIn("review=200ms", out.getvalue())
 
+    def test_plan_off_still_runs_the_reviewer_against_the_goal(self) -> None:
+        review_run = RunResult(status=RunStatus.COMPLETED, text="reviewed", elapsed_ms=200.0)
+        with mock.patch.object(run_agent, "build_session", return_value="session"), \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_task_review", return_value=[("review", review_run)]
+                ) as review, \
+                redirect_stdout(io.StringIO()) as out:
+            code = run_agent._run_goal(
+                self._settings("off", llm_agent_task_reviewer_mode="review"), {}
+            )
+
+        self.assertEqual(code, 0)
+        review.assert_called_once()
+        # No plan exists, so the reviewer audits the goal rather than a checklist.
+        self.assertIsNone(review.call_args.args[2])
+        self.assertEqual(review.call_args.kwargs["goal"], "build it")
+        self.assertIn("review=200ms", out.getvalue())
+
     def test_fix_mode_reports_the_review_phases(self) -> None:
         review_run = RunResult(status=RunStatus.COMPLETED, text="reviewed", elapsed_ms=200.0)
         fix_run = RunResult(status=RunStatus.COMPLETED, text="fixed", elapsed_ms=300.0)
@@ -1914,6 +2702,11 @@ class ResumeDispatchTests(unittest.TestCase):
         self.task_id = "2026-01-01-000000-build-it"
         (self.agent_dir / "tasks" / self.task_id).mkdir(parents=True)
         self.turns: list[dict[str, Any]] = []
+        summary = mock.patch.object(
+            run_agent, "_generate_plan_summary", return_value="Concise plan summary."
+        )
+        self.summary_generate = summary.start()
+        self.addCleanup(summary.stop)
 
     def _settings(self, **overrides: Any) -> Settings:
         values: dict[str, Any] = {
@@ -1934,25 +2727,74 @@ class ResumeDispatchTests(unittest.TestCase):
     def _plan(self) -> planner.Plan:
         return planner.Plan(path=".task/plans/plan-x.md", text="# plan\n\n## Steps\n1. one")
 
-    def test_resume_reuses_the_existing_plan_and_ignores_auto_mode(self) -> None:
+    def test_resume_with_auto_revises_the_existing_plan_and_continues(self) -> None:
+        existing = self._plan()
+        revised = planner.Plan(
+            path=existing.path, text="# plan\n\n## Steps\n1. one\n2. two"
+        )
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="planned", elapsed_ms=1.0)
+        prior = [{"role": "user", "content": "we agreed on the two-step plan"}]
         with mock.patch.object(run_agent, "build_session", return_value="session") as build, \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
-                mock.patch.object(run_agent, "_plan_phase") as plan_phase, \
-                mock.patch.object(run_agent, "_load_existing_plan", return_value=self._plan()), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, revised)
+                ) as plan_phase, \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=existing), \
                 mock.patch.object(run_agent, "_reconcile", return_value=None), \
-                mock.patch.object(run_agent, "read_journal", return_value=[]), \
+                mock.patch.object(run_agent, "read_journal", return_value=prior), \
                 redirect_stdout(io.StringIO()):
-            code = run_agent._run_goal(self._settings(llm_agent_plan_mode="auto"), {})
+            code = run_agent._run_goal(
+                self._settings(
+                    llm_agent_plan_mode="auto",
+                    llm_agent_goal="fold in the new requirement",
+                    llm_agent_plan_interactive=False,
+                    llm_agent_plan_summary=True,
+                ),
+                {},
+            )
 
         self.assertEqual(code, 0)
-        plan_phase.assert_not_called()
+        plan_phase.assert_called_once()
+        kwargs = plan_phase.call_args.kwargs
+        self.assertEqual(kwargs["target"], existing.path)
+        self.assertIs(kwargs["base"], existing)
+        self.assertIn("fold in the new requirement", plan_phase.call_args.args[1])
+        self.assertIn("we agreed on the two-step plan", kwargs["history"])
         self.assertIn("## Plan to implement", build.call_args.kwargs["extra_instructions"])
-        # No goal given: the executor is told to continue the plan from the state file,
-        # after a resume intro that names the task and says to check what already exists.
-        first_turn = self.turns[0]["text"]
-        self.assertIn(run_agent.CONTINUE_PROMPT, first_turn)
-        self.assertIn("resuming task", first_turn)
-        self.assertIn("check what exists", first_turn)
+        self.assertEqual([turn["label"] for turn in self.turns], ["goal"])
+        # The revised plan gets a summary with the revision hint, prior history and old plan.
+        self.summary_generate.assert_called_once()
+        summary_args = self.summary_generate.call_args.args
+        self.assertEqual(summary_args[1], "fold in the new requirement")
+        self.assertEqual(summary_args[2], revised)
+        summary_kwargs = self.summary_generate.call_args.kwargs
+        self.assertTrue(summary_kwargs["revised"])
+        self.assertEqual(summary_kwargs["previous_plan"], existing.text)
+        self.assertIn("we agreed on the two-step plan", summary_kwargs["history"])
+
+    def test_resume_with_only_revises_the_plan_and_stops(self) -> None:
+        existing = self._plan()
+        revised = planner.Plan(path=existing.path, text="# revised plan")
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# revised plan", elapsed_ms=1.0)
+        with mock.patch.object(run_agent, "build_session") as build, \
+                mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
+                mock.patch.object(
+                    run_agent, "_plan_phase", return_value=(plan_run, revised)
+                ) as plan_phase, \
+                mock.patch.object(run_agent, "_load_existing_plan", return_value=existing), \
+                mock.patch.object(run_agent, "read_journal", return_value=[]), \
+                redirect_stdout(io.StringIO()):
+            code = run_agent._run_goal(
+                self._settings(
+                    llm_agent_plan_mode="only", llm_agent_plan_interactive=False
+                ),
+                {},
+            )
+
+        self.assertEqual(code, 0)
+        plan_phase.assert_called_once()
+        build.assert_not_called()
+        self.assertEqual(self.turns, [])
 
     def test_resume_with_no_plan_and_no_goal_refuses_to_run(self) -> None:
         with mock.patch.object(run_agent, "build_session") as build, \
@@ -2112,6 +2954,20 @@ class ResumeIntroTests(unittest.TestCase):
 
         self.assertNotIn("Original goal:", text)
         self.assertNotIn("Previous run", text)
+
+    def test_evidence_skips_reviewer_turns_but_keeps_the_work(self) -> None:
+        messages = [
+            {"role": "user", "content": "the goal"},
+            {"role": "assistant", "content": "reviewer chatter", "meta": {"scope": "task_reviewer"}},
+            {"role": "assistant", "content": "the executor work"},
+        ]
+        evidence = run_agent._run_evidence(messages)
+
+        self.assertNotIn("reviewer chatter", evidence)
+        self.assertIn("the executor work", evidence)
+        digest = run_agent.planner.conversation_digest(messages, total_chars=1000)
+        self.assertNotIn("reviewer chatter", digest)
+        self.assertIn("the executor work", digest)
 
 
 class TaskReviewDispatchTests(unittest.TestCase):
@@ -2273,11 +3129,16 @@ class TaskReviewDispatchTests(unittest.TestCase):
         reconcile.assert_called_once()
         self.assertEqual([label for label, _ in phases], ["review", "fix-1", "reconcile"])
 
-    def test_zero_steps_needs_no_review(self) -> None:
-        phases, reviews, _, reconcile, _ = self._run([], state_text="")
+    def test_zero_steps_reviews_against_the_goal(self) -> None:
+        phases, reviews, _, reconcile, out = self._run(
+            [("goal met", RunStatus.COMPLETED, None)], state_text=""
+        )
 
-        self.assertEqual(phases, [])
-        self.assertEqual(reviews, [])
+        self.assertEqual([entry["label"] for entry in reviews], ["review"])
+        self.assertIn("Verify the task", reviews[0]["prompt"])
+        self.assertIn("without a plan", reviews[0]["prompt"])
+        self.assertIn("verifying against the goal", out)
+        self.assertEqual([label for label, _ in phases], ["review"])
         reconcile.assert_not_called()
 
     def test_investigate_is_offered_when_a_memory_store_is_given(self) -> None:
@@ -2296,7 +3157,7 @@ class TaskReviewDispatchTests(unittest.TestCase):
         ), redirect_stdout(io.StringIO()):
             run_agent._task_review(
                 session,
-                self._settings("review"),
+                self._settings("review", llm_agent_tool_disabled=""),
                 plan,
                 task_root=None,
                 fields={},
@@ -2306,6 +3167,69 @@ class TaskReviewDispatchTests(unittest.TestCase):
         extra = build.call_args.kwargs["extra_toolsets"]
         names = {name for toolset in extra for name in toolset.names}
         self.assertIn("investigate", names)
+
+    def test_the_reviewer_session_gets_the_journal_and_stop_control(self) -> None:
+        plan = self._plan()
+        session = mock.Mock()
+        session.history = []
+        journal: list[dict[str, Any]] = []
+        control = lambda: None  # noqa: E731 - a plain stop-control callable
+        captured: dict[str, Any] = {}
+
+        class _FakeReviewer:
+            def __init__(self, client: Any, agent: Any, **kwargs: Any) -> None:
+                captured.update(kwargs)
+
+            def send(self, prompt: str) -> RunResult:
+                return RunResult(status=RunStatus.COMPLETED, text="all verified", elapsed_ms=1.0)
+
+        with mock.patch.object(run_agent, "ChatSession", _FakeReviewer), \
+                mock.patch.object(run_agent, "_reconcile", return_value=None), \
+                redirect_stdout(io.StringIO()):
+            run_agent._task_review(
+                session,
+                self._settings("review"),
+                plan,
+                task_root=None,
+                fields={},
+                journal=journal.append,
+                control=control,
+            )
+
+        self.assertIs(captured.get("control"), control)
+        self.assertTrue(callable(captured.get("journal")))
+        # The wrapper tags each reviewer entry with its scope and label, keeping a notice's kind.
+        captured["journal"](
+            {
+                "role": "user",
+                "content": "guard notice",
+                "meta": {"kind": "notice", "subtype": "guard"},
+            }
+        )
+        self.assertEqual(journal[-1]["meta"]["scope"], "task_reviewer")
+        self.assertEqual(journal[-1]["meta"]["label"], "review")
+        self.assertEqual(journal[-1]["meta"]["kind"], "notice")
+
+    def test_a_pending_stop_skips_the_fix_round_and_the_reconcile(self) -> None:
+        from client.tool_loop import TurnControl
+
+        plan = self._plan()
+        session = mock.Mock()
+        session.history = []
+        stop = lambda: TurnControl(action="stop")  # noqa: E731 - a plain stop-control callable
+        with mock.patch.object(
+            run_agent,
+            "_review_turn",
+            return_value=RunResult(status=RunStatus.COMPLETED, text="missing", elapsed_ms=1.0),
+        ), mock.patch.object(run_agent, "_reconcile") as reconcile, redirect_stdout(
+            io.StringIO()
+        ):
+            phases = run_agent._task_review(
+                session, self._settings("fix"), plan, task_root=None, fields={}, control=stop
+            )
+
+        self.assertEqual([label for label, _ in phases], ["review"])
+        reconcile.assert_not_called()
 
 
 
@@ -2401,29 +3325,48 @@ class ReviewOnlyTests(unittest.TestCase):
         build.assert_called_once()
         self.assertIs(review.call_args.args[0], session)
 
-    def test_a_missing_plan_exits_two(self) -> None:
+    def test_a_missing_plan_reviews_against_the_goal(self) -> None:
+        review_run = RunResult(status=RunStatus.COMPLETED, text="ok", elapsed_ms=1.0)
+        review = mock.Mock(return_value=[("review", review_run)])
         with mock.patch.object(
             run_agent, "resolve_task", return_value=self._layout()
         ), mock.patch.object(
             run_agent, "_load_existing_plan", return_value=None
-        ), redirect_stderr(io.StringIO()):
+        ), mock.patch.object(
+            run_agent, "read_journal", return_value=[{"role": "user", "content": "go"}]
+        ), mock.patch.object(
+            run_agent, "_task_review", review
+        ), redirect_stdout(io.StringIO()):
             code = run_agent._review_only(self._settings(), {})
 
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 0)
+        self.assertIsNone(review.call_args.args[2])
+        self.assertEqual(
+            review.call_args.kwargs["evidence_messages"],
+            [{"role": "user", "content": "go"}],
+        )
 
-    def test_no_plan_steps_exits_two(self) -> None:
+    def test_zero_plan_steps_still_reviews_against_the_goal(self) -> None:
         plan = planner.Plan(path=".task/plans/p.md", text="", state="")
+        review_run = RunResult(status=RunStatus.COMPLETED, text="ok", elapsed_ms=1.0)
+        review = mock.Mock(return_value=[("review", review_run)])
         with mock.patch.object(
             run_agent, "resolve_task", return_value=self._layout()
         ), mock.patch.object(
             run_agent, "_load_existing_plan", return_value=plan
         ), mock.patch.object(
             run_agent.planner, "plan_progress", return_value=(0, 0, None)
-        ), redirect_stderr(io.StringIO()) as err:
+        ), mock.patch.object(
+            run_agent, "read_journal", return_value=[]
+        ), mock.patch.object(
+            run_agent, "_report_plan_status"
+        ), mock.patch.object(
+            run_agent, "_task_review", review
+        ), redirect_stdout(io.StringIO()):
             code = run_agent._review_only(self._settings(), {})
 
-        self.assertEqual(code, 2)
-        self.assertIn("no plan state", err.getvalue())
+        self.assertEqual(code, 0)
+        review.assert_called_once()
 
     def test_a_failed_review_exits_one(self) -> None:
         failed = RunResult(status=RunStatus.FAILED, text=None, elapsed_ms=1.0)
@@ -2963,3 +3906,58 @@ class RecordingNotifyChannel:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunRecordTotalsTests(unittest.TestCase):
+    """The CLI writes the same run-wide totals and journal blocks the web runner does."""
+
+    def test_record_run_totals_sums_usage_and_counts_calls(self) -> None:
+        fields: dict[str, Any] = {}
+        run_agent._record_run_totals(
+            fields,
+            [
+                RunResult(
+                    status=RunStatus.COMPLETED,
+                    iterations=3,
+                    tool_calls_made=2,
+                    usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                ),
+                None,
+                RunResult(
+                    status=RunStatus.COMPLETED,
+                    iterations=4,
+                    tool_calls_made=5,
+                    usage={"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27},
+                ),
+            ],
+        )
+
+        self.assertEqual(
+            fields["usage"],
+            {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42},
+        )
+        self.assertEqual(fields["tool_calls_made"], 7)
+        self.assertEqual(fields["iterations"], 4)
+
+    def test_journal_helpers_mirror_answers_and_verdicts(self) -> None:
+        entries: list[dict[str, Any]] = []
+        run_agent._journal_answer(
+            entries.append, RunResult(status=RunStatus.COMPLETED, text="done")
+        )
+        run_agent._journal_verdict(
+            entries.append,
+            [
+                ("review", RunResult(status=RunStatus.COMPLETED, text="all verified")),
+                ("fix-1", RunResult(status=RunStatus.COMPLETED, text="")),
+                ("reconcile", RunResult(status=RunStatus.COMPLETED, text="reconciled")),
+            ],
+        )
+
+        self.assertEqual(entries[0], {"role": "assistant", "content": "done"})
+        self.assertEqual(
+            entries[1]["meta"],
+            {"kind": "task_review", "label": "review", "scope": "task_reviewer"},
+        )
+        # An empty answer is skipped; a reconcile keeps its own kind without reviewer scope.
+        self.assertEqual(entries[2]["meta"], {"kind": "reconcile", "label": "reconcile"})
+        self.assertEqual(len(entries), 3)

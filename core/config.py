@@ -16,12 +16,16 @@ ExecMode = Literal["disabled", "manual", "review", "permissive", "dangerous"]
 # Filesystem access modes accepted by ``llm_agent_access_mode``.
 AccessMode = Literal["limited", "full"]
 
+
 # Post-run review modes accepted by ``llm_agent_task_reviewer_mode``.
 TaskReviewerMode = Literal["off", "review", "fix"]
 
 # Notification enablement accepted by ``llm_agent_notify_enabled``: "auto" detects
 # a desktop environment, "on" forces the desktop channel, "off" disables everything.
 NotifyMode = Literal["auto", "on", "off"]
+
+# Embedding functions accepted by ``llm_agent_global_memory_embedding_function``.
+GlobalMemoryEmbeddingFunction = Literal["local", "openai", "ollama", "huggingface"]
 
 
 class Settings(BaseSettings):
@@ -254,6 +258,24 @@ class Settings(BaseSettings):
         description="Per-run cap on send_file_to_user calls; beyond it the tool refuses further sends.",
     )
 
+    # --- Web interface (web/) ---------------------------------------------
+    web_host: str = Field(
+        default="0.0.0.0",
+        description="Host the web interface binds to (web/app.py); 0.0.0.0 accepts "
+        "connections on every interface. Set web_auth_token when exposed beyond localhost.",
+    )
+    web_port: int = Field(
+        default=8300,
+        ge=1,
+        le=65535,
+        description="Port the web interface listens on (web/app.py).",
+    )
+    web_auth_token: str = Field(
+        default="",
+        description="Bearer token every /api/ request must send when set; empty disables "
+        "authentication. Never logged.",
+    )
+
     # --- Demo (main.py) ----------------------------------------------------
     llm_show_thinking: bool = Field(
         default=False,
@@ -326,6 +348,12 @@ class Settings(BaseSettings):
         description="Comma-separated tool names removed from every agent (executor, planner and "
         "sub-agent) for this run. Deny always wins over an allow-list; empty removes nothing.",
     )
+    llm_agent_tool_disabled: str = Field(
+        default="computer_use,create_directory,move_path,delete_path,search_names,search_content,investigate,browser_fetch",
+        description="Comma-separated tool names disabled for every agent on every run. A disabled "
+        "tool is not built, not offered and its prompt text is left out of the system prompt. "
+        "Always wins over an allow-list; empty disables nothing.",
+    )
     llm_agent_interactive: bool = Field(
         default=False,
         description="Run an interactive multi-turn session in scripts/run_agent.py.",
@@ -366,11 +394,11 @@ class Settings(BaseSettings):
         "review-only mode.",
     )
     llm_agent_plan_interactive: bool = Field(
-        default=False,
+        default=True,
         description="After the planner drafts or revises a plan, ask the user up to "
         "llm_agent_plan_max_questions clarifying questions and replan once with the answers. "
-        "Only applies when a planning phase runs (plan mode only/auto or --replan); skipped "
-        "when stdin is not a TTY.",
+        "In the web UI the questions are a card in the chat; on the CLI stdin prompts are "
+        "used and a non-TTY stdin skips the questionnaire.",
     )
     llm_agent_plan_max_questions: int = Field(
         default=5,
@@ -383,6 +411,18 @@ class Settings(BaseSettings):
         ge=0,
         description="Seconds to wait for one answer to an interactive plan question before "
         "accepting the recommended option; 0 waits indefinitely.",
+    )
+    llm_agent_plan_history_chars: int = Field(
+        default=24_000,
+        ge=0,
+        description="How many characters of prior conversation (most recent kept, oldest "
+        "dropped) the planner sees when revising a plan on an existing task; 0 omits it.",
+    )
+    llm_agent_plan_summary: bool = Field(
+        default=False,
+        description="After the final plan (including any interactive refinement), ask the "
+        "planner model for a concise summary of the planning and show it in the chat; "
+        "off by default because it costs one extra model call on the planner config.",
     )
     llm_agent_plan_dir: str = Field(
         default="plans",
@@ -732,10 +772,92 @@ class Settings(BaseSettings):
         description="Directory (relative to this task's .task/ storage) where fetched payloads "
         "are persisted so they survive context elision and compaction.",
     )
-    llm_agent_memory_dir: str = Field(
+    llm_agent_task_memory_dir: str = Field(
         default="memory",
         description="Directory (relative to the task runtime) holding the append-only findings "
-        "store and materialized working-memory view.",
+        "store and materialized task working-notes view.",
+    )
+    llm_agent_global_memory_dir: str = Field(
+        default="global-memory",
+        description="Directory (relative to llm_agent_dir) holding the durable cross-run "
+        "global memory (ChromaDB collection shared by the planner, executor and reviewer).",
+    )
+    llm_agent_global_memory_embedding_function: GlobalMemoryEmbeddingFunction = Field(
+        default="local",
+        description="Embedding function for the global memory: 'local' runs Chroma's bundled "
+        "all-MiniLM-L6-v2 (ONNX, CPU, no API call); 'openai', 'ollama' and 'huggingface' "
+        "need their own credentials or endpoint.",
+    )
+    llm_agent_global_memory_embedding_model: str = Field(
+        default="",
+        description="Embedding model for the global memory; empty uses the embedding "
+        "function's own default.",
+    )
+    llm_agent_global_memory_auto_recall: bool = Field(
+        default=True,
+        description="Recall relevant global-memory records into the executor's instructions "
+        "at the start of each run, bounded by the recall k/max-chars settings. Off leaves "
+        "only the global_memory_recall tool.",
+    )
+    llm_agent_global_memory_recall_k: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of global-memory records returned by one recall query.",
+    )
+    llm_agent_global_memory_recall_max_chars: int = Field(
+        default=10_000,
+        ge=0,
+        description="Character budget for one global-memory recall result; 0 disables the cap.",
+    )
+    llm_agent_global_memory_content_max_chars: int = Field(
+        default=2_000,
+        ge=1,
+        description="Maximum length of one global-memory record; longer content is truncated.",
+    )
+    llm_agent_global_memory_dedupe_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which a saved global-memory record updates the "
+        "nearest existing record instead of adding a duplicate.",
+    )
+    llm_agent_skills: bool = Field(
+        default=True,
+        description="Enable the reusable skills library: the read-only skills "
+        "tool plus the save_skill authoring handoff.",
+    )
+    llm_agent_skills_dir: str = Field(
+        default="skills",
+        description="Directory (relative to llm_agent_dir) holding the reusable "
+        "skills library; each skill is a folder with a SKILL.md.",
+    )
+    llm_agent_skill_creation: Literal["off", "on"] = Field(
+        default="on",
+        description="Whether the executor may hand off skill authoring via "
+        "save_skill; the read-only skills tool is offered either way.",
+    )
+    llm_agent_skill_dedupe_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which a skill search result is "
+        "flagged as a near-duplicate of an existing skill.",
+    )
+    llm_agent_skill_recall_k: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of skills returned by one skills search query.",
+    )
+    llm_agent_skill_recall_max_chars: int = Field(
+        default=10_000,
+        ge=0,
+        description="Character budget for one skills search result; 0 disables the cap.",
+    )
+    llm_agent_skill_author_max_loop: int = Field(
+        default=30,
+        ge=1,
+        description="Assistant turns the skill-author sub-agent may take; kept "
+        "separate from the generic sub-agent budget.",
     )
     llm_agent_journal_dir: str = Field(
         default="journal",

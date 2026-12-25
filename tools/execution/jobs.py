@@ -32,13 +32,11 @@ JOB_TOOL: dict[str, Any] = {
     "function": {
         "name": "job",
         "description": (
-            "Run and manage a long-running or server-like command in the background. "
-            "Use this when a command may take a long time or must keep running while "
-            "you do other work (servers, long builds, solvers, pipelines). Do NOT use "
-            "it for quick commands that finish in seconds; use exec_command for those. "
-            "action=start launches the command and returns a job_id; action=read waits "
-            "for new output; action=stop kills it. Always stop jobs you started before "
-            "your final answer."
+            "Run and manage a long-running or server-like command in the background. Use for "
+            "commands that may take a long time or must keep running (servers, long builds, "
+            "solvers, pipelines); use exec_command for quick commands. action=start launches "
+            "and returns a job_id; action=read waits for new output; action=stop kills it. "
+            "Stop jobs you started before your final answer."
         ),
         "parameters": {
             "type": "object",
@@ -53,51 +51,34 @@ JOB_TOOL: dict[str, Any] = {
                 },
                 "command": {
                     "type": "string",
-                    "description": "Shell command to launch. Required only for action=start.",
+                    "description": "Shell command to launch (start only).",
                 },
                 "purpose": {
                     "type": "string",
-                    "description": (
-                        "Short reason the command is needed. Required only for action=start."
-                    ),
+                    "description": "Short reason the command is needed (start only).",
                 },
                 "cwd": {
                     "type": "string",
-                    "description": (
-                        "Working directory relative to the shared workspace root. "
-                        "Only for action=start."
-                    ),
+                    "description": "Working directory relative to the shared workspace root (start only).",
                     "default": ".",
                 },
                 "job_id": {
                     "type": "string",
-                    "description": (
-                        "The id returned by action=start. Required for action=read and "
-                        "action=stop."
-                    ),
+                    "description": "The id returned by action=start (read/stop only).",
                 },
                 "offset": {
                     "type": "integer",
-                    "description": (
-                        "Byte offset to read from. Use next_offset from the previous "
-                        "read; default 0. Only for action=read."
-                    ),
+                    "description": "Byte offset from next_offset of the previous read (read only; default 0).",
                     "default": 0,
                 },
                 "wait_seconds": {
                     "type": "integer",
-                    "description": (
-                        "Seconds to wait for new output before returning; returns early "
-                        "when the job writes or exits. Only for action=read."
-                    ),
+                    "description": "Seconds to wait for new output; returns early on output or exit (read only).",
                     "default": 10,
                 },
                 "force": {
                     "type": "boolean",
-                    "description": (
-                        "Only for action=stop: true sends SIGKILL immediately instead of "
-                        "terminating gracefully."
-                    ),
+                    "description": "Only for stop: true SIGKILLs immediately instead of a graceful stop.",
                     "default": False,
                 },
             },

@@ -294,6 +294,57 @@ class ChatSessionTests(unittest.TestCase):
         session.reset()
         self.assertEqual(session.history, [{"role": "system", "content": "You are helpful."}])
 
+    def test_session_totals_accumulate_across_turns(self) -> None:
+        session = ChatSession(self.client, self.agent)
+        first = _result("one", iterations=2, tool_calls_made=3)
+        first.cumulative_usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+        second = _result("two", iterations=1, tool_calls_made=1)
+        second.cumulative_usage = {"prompt_tokens": 200, "completion_tokens": 10, "total_tokens": 210}
+        with mock.patch.object(self.client, "complete", side_effect=[first, second]):
+            session.send("hi")
+            session.send("again")
+
+        self.assertEqual(session.totals.iterations, 3)
+        self.assertEqual(session.totals.tool_calls_made, 4)
+        self.assertEqual(session.totals.usage["total_tokens"], 330)
+
+    def test_a_paused_carry_is_not_counted_twice(self) -> None:
+        session = ChatSession(self.client, self.agent)
+        paused = LLMToolLoopError(
+            "run paused by the caller",
+            stop_reason="paused",
+            messages=[{"role": "user", "content": "hi"}],
+            iterations=2,
+            tool_calls_made=1,
+            elapsed_ms=10.0,
+            usage={"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+        )
+        resumed = _result("done", iterations=3, tool_calls_made=2)
+        resumed.cumulative_usage = {"prompt_tokens": 70, "completion_tokens": 9, "total_tokens": 79}
+        with mock.patch.object(self.client, "complete", side_effect=[paused, resumed]):
+            session.send("hi")
+            self.assertEqual(session.totals.iterations, 2)
+            session.continue_turn()
+
+        # The resumed result carries the paused counts: only the delta is added.
+        self.assertEqual(session.totals.iterations, 3)
+        self.assertEqual(session.totals.tool_calls_made, 2)
+        self.assertEqual(session.totals.usage["total_tokens"], 79)
+
+    def test_replace_history_seeds_and_reset_clears_the_totals(self) -> None:
+        from agents.session import SessionTotals
+
+        session = ChatSession(self.client, self.agent)
+        seeded = SessionTotals(iterations=4, tool_calls_made=6, usage={"total_tokens": 300})
+        session.replace_history([{"role": "user", "content": "hi"}], totals=seeded)
+        self.assertEqual(session.totals.iterations, 4)
+        with mock.patch.object(self.client, "complete", return_value=_result("done")):
+            session.send("next")
+        self.assertEqual(session.totals.iterations, 5)
+        session.reset()
+        self.assertEqual(session.totals.iterations, 0)
+        self.assertEqual(session.totals.usage, {})
+
 
 class AgentToolsetTests(unittest.TestCase):
     """A toolset is folded into the tools/handlers pair ``complete`` expects."""
@@ -343,6 +394,36 @@ class AgentToolsetTests(unittest.TestCase):
 
         self.assertIsNone(agent.tools)
         self.assertIsNone(agent.handlers)
+
+    def test_instructions_compose_base_fragments_then_extra(self) -> None:
+        agent = Agent(
+            instructions="base",
+            toolsets=(ToolSet.of(self._spec("ping"), self._spec("pong")),),
+            tool_fragments={"pong": "pong text", "ping": "ping text", "absent": "nope"},
+            extra_instructions="extra",
+        )
+
+        # Fragments follow the mapping's declaration order and skip absent tools.
+        self.assertEqual(
+            agent.instructions, "base\n\npong text\n\nping text\n\nextra"
+        )
+
+    def test_a_fragment_without_its_tool_is_left_out(self) -> None:
+        agent = Agent(
+            instructions="base",
+            toolsets=(ToolSet.of(self._spec("ping")),),
+            tool_fragments={"ping": "ping text", "absent": "nope"},
+        )
+
+        self.assertEqual(agent.instructions, "base\n\nping text")
+
+    def test_no_fragments_keeps_the_instructions_verbatim(self) -> None:
+        agent = Agent(
+            instructions="base",
+            toolsets=(ToolSet.of(self._spec("ping")),),
+        )
+
+        self.assertEqual(agent.instructions, "base")
 
 
 if __name__ == "__main__":

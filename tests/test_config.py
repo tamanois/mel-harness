@@ -39,6 +39,17 @@ def _example_keys() -> set[str]:
     return keys
 
 
+def _example_values() -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in EXAMPLE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip().lower()] = value.strip()
+    return values
+
+
 class EnvExampleTests(unittest.TestCase):
     def test_every_example_key_is_a_settings_field(self) -> None:
         self.assertEqual(_example_keys() - set(Settings.model_fields), set())
@@ -51,6 +62,35 @@ class EnvExampleTests(unittest.TestCase):
                 settings = Settings(_cli_parse_args=[], _env_file=env_file)
 
         self.assertIsInstance(settings.llm_show_thinking, bool)
+
+    def test_example_values_match_config_defaults(self) -> None:
+        """Every documented example value mirrors the value the code actually uses.
+
+        Only exact formatting differences are absorbed here: bools render as
+        ``true``/``false`` (pydantic accepts both cases) and floats compare
+        numerically, so ``30`` equals ``30.0`` and ``0.90`` equals ``0.9``. Any
+        other drift is a stale example and fails the test.
+        """
+        mismatches: dict[str, tuple[str, object]] = {}
+        for name, value in _example_values().items():
+            default = Settings.model_fields[name].get_default(call_default_factory=True)
+            if isinstance(default, bool):
+                expected: object = str(default).lower()
+            elif isinstance(default, SecretStr):
+                expected = default.get_secret_value()
+            elif isinstance(default, float):
+                try:
+                    if float(value) == default:
+                        continue
+                except ValueError:
+                    pass
+                expected = str(default)
+            else:
+                expected = "" if default is None else str(default)
+            if value != expected:
+                mismatches[name] = (value, expected)
+
+        self.assertEqual(mismatches, {})
 
 
 class DemoFlagTests(unittest.TestCase):
@@ -148,6 +188,13 @@ class DemoFlagTests(unittest.TestCase):
         self.assertEqual(settings.web_search_url, "")
         self.assertEqual(settings.web_fetch_url, "")
         self.assertEqual(settings.web_timeout, 30.0)
+
+    def test_web_interface_binds_all_interfaces_by_default(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.web_host, "0.0.0.0")
+        self.assertEqual(settings.web_port, 8300)
 
     def test_web_settings_parse_from_env_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,12 +304,26 @@ class PlanningSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_plan_max_loop, 20)
         self.assertEqual(settings.llm_agent_plan_max_calls, 20)
 
-    def test_interactive_plan_defaults_to_off(self) -> None:
+    def test_interactive_plan_defaults_to_on(self) -> None:
         settings = self._settings()
 
-        self.assertFalse(settings.llm_agent_plan_interactive)
+        self.assertTrue(settings.llm_agent_plan_interactive)
         self.assertEqual(settings.llm_agent_plan_max_questions, 5)
         self.assertEqual(settings.llm_agent_plan_answer_timeout, 120)
+        self.assertEqual(settings.llm_agent_plan_history_chars, 24_000)
+
+    def test_plan_summary_defaults_to_off(self) -> None:
+        self.assertFalse(self._settings().llm_agent_plan_summary)
+
+    def test_plan_summary_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-plan-summary=true"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertTrue(settings.llm_agent_plan_summary)
 
     def test_plan_answer_timeout_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -769,10 +830,44 @@ class ContextSettingsTests(unittest.TestCase):
         settings = self._settings()
 
         self.assertEqual(settings.llm_agent_evidence_dir, "evidence")
-        self.assertEqual(settings.llm_agent_memory_dir, "memory")
+        self.assertEqual(settings.llm_agent_task_memory_dir, "memory")
         self.assertEqual(settings.llm_agent_journal_dir, "journal")
         self.assertEqual(settings.llm_agent_subagent_max_loop, 20)
         self.assertEqual(settings.llm_agent_subagent_max_calls, 20)
+
+    def test_global_memory_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_global_memory_dir, "global-memory")
+        self.assertEqual(settings.llm_agent_global_memory_embedding_function, "local")
+        self.assertEqual(settings.llm_agent_global_memory_embedding_model, "")
+        self.assertTrue(settings.llm_agent_global_memory_auto_recall)
+        self.assertEqual(settings.llm_agent_global_memory_recall_k, 5)
+        self.assertEqual(settings.llm_agent_global_memory_recall_max_chars, 10_000)
+        self.assertEqual(settings.llm_agent_global_memory_content_max_chars, 2_000)
+        self.assertEqual(settings.llm_agent_global_memory_dedupe_threshold, 0.90)
+
+    def test_skills_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertTrue(settings.llm_agent_skills)
+        self.assertEqual(settings.llm_agent_skills_dir, "skills")
+        self.assertEqual(settings.llm_agent_skill_creation, "on")
+        self.assertEqual(settings.llm_agent_skill_dedupe_threshold, 0.90)
+        self.assertEqual(settings.llm_agent_skill_recall_k, 5)
+        self.assertEqual(settings.llm_agent_skill_recall_max_chars, 10_000)
+        self.assertEqual(settings.llm_agent_skill_author_max_loop, 30)
+
+    def test_tool_disabled_defaults_to_builtin_list(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_tool_only, "")
+        self.assertEqual(settings.llm_agent_tool_deny, "")
+        self.assertEqual(
+            settings.llm_agent_tool_disabled,
+            "computer_use,create_directory,move_path,delete_path,search_names,"
+            "search_content,investigate,browser_fetch",
+        )
 
     def test_compact_ratio_must_be_a_fraction(self) -> None:
         with self.assertRaises(ValidationError):

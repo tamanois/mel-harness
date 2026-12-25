@@ -251,6 +251,16 @@ class Notifier:
         """True when at least one channel remains."""
         return bool(self._channels)
 
+    def enabled_for(self, event: str) -> bool:
+        """True when a notice for ``event`` would pass this notifier's filters."""
+        if self._closed or not self._channels:
+            return False
+        if self._allowed is not None and event not in self._allowed:
+            return False
+        if event == EVENT_COMPLETION and self.elapsed_seconds < self._min_seconds:
+            return False
+        return True
+
     @property
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self._started
@@ -309,9 +319,35 @@ class Notifier:
 # --- Message builders (pure; unit-tested without any channel) ----------------
 
 
+#: Word cap on the summary that rides a run-outcome notification.
+OUTCOME_SUMMARY_MAX_WORDS = 300
+
+
 def _clean(value: Any, limit: int = 300) -> str:
     """One-line, capped text: newlines and repeats of whitespace collapse."""
     return shorten(" ".join(str(value or "").split()), limit=limit)
+
+
+def _clean_summary(value: Any, max_words: int = OUTCOME_SUMMARY_MAX_WORDS) -> str:
+    """Normalise a run summary and cap it at ``max_words`` words.
+
+    Line breaks are kept (one blank line between paragraphs) so the summary stays
+    readable; runs of spaces collapse, and an over-long summary is cut on a word
+    boundary with an ellipsis.
+    """
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines: list[str] = []
+    for raw in text.split("\n"):
+        line = " ".join(raw.split())
+        if line:
+            lines.append(line)
+        elif lines and lines[-1] != "":
+            lines.append("")
+    text = "\n".join(lines).strip()
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    return f"{' '.join(words[:max_words])} …"
 
 
 def _approval_body(request: dict[str, Any]) -> str:
@@ -348,13 +384,21 @@ def approval_silent_message(request: dict[str, Any]) -> Notification:
     )
 
 
-def outcome_message(task_id: str, status: str, elapsed_seconds: float | None) -> Notification:
-    """End-of-run notice: task id, status and how long the run took."""
+def outcome_message(
+    task_id: str,
+    status: str,
+    elapsed_seconds: float | None,
+    summary: str = "",
+) -> Notification:
+    """End-of-run notice: task id, status, duration and a short result summary."""
     event = EVENT_COMPLETION if status == "completed" else EVENT_FAILURE
+    message = f"{task_id} · {format_duration(elapsed_seconds)}"
+    if summary:
+        message = f"{message}\n{_clean_summary(summary)}"
     return Notification(
         event=event,
         title=f"Agent run {status}",
-        message=f"{task_id} · {format_duration(elapsed_seconds)}",
+        message=message,
         critical=event_critical(event),
     )
 
@@ -393,17 +437,19 @@ def _parse_events(raw: str) -> tuple[str, ...]:
     return tuple(name for name in events if name in ALL_EVENTS)
 
 
-def build_notifier(settings: "Settings") -> Notifier:
+def build_notifier(settings: "Settings", *, desktop: bool = True) -> Notifier:
     """Resolve ``notify_*`` settings into a ready :class:`Notifier`.
 
     ``off`` and an unavailable auto environment produce an inert notifier (no
-    channels, no threads); callers keep the same interface either way.
+    channels, no threads); callers keep the same interface either way. ``desktop=False``
+    skips the desktop channel entirely — the web UI notifies through Telegram and the
+    browser instead — while Telegram stays enabled by its own token and chat settings.
     """
     events = _parse_events(settings.notify_events)
     min_seconds = settings.notify_min_seconds
     mode = settings.notify_enabled
     channels: list[Channel] = []
-    if mode == "on" or (mode == "auto" and _desktop_environment_available()):
+    if desktop and (mode == "on" or (mode == "auto" and _desktop_environment_available())):
         try:
             import desktop_notifier  # noqa: F401  (presence check only)
 

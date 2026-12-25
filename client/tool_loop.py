@@ -14,7 +14,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from core.errors import LLMContextLengthError, LLMToolLoopError
 from core.metrics import token_totals
@@ -44,6 +44,40 @@ Compactor = Callable[
 #: Client-side stop condition: true when one assistant turn already carries the answer.
 TurnValidator = Callable[[str], bool]
 
+
+@dataclass(frozen=True, slots=True)
+class TurnControl:
+    """One control decision for the next assistant-turn boundary.
+
+    ``action`` is ``"continue"``, ``"pause"`` or ``"stop"``; ``messages`` are
+    user turns to append before the next request (delivered for ``continue``
+    too, so an injected direction lands exactly once).
+    """
+
+    action: str
+    messages: tuple[str, ...] = ()
+
+
+class RunControl(Protocol):
+    """A policy-level hook polled at the top of every loop iteration.
+
+    Like ``on_loop``/``validate_turn`` it never enters the provider payload, and
+    a raising implementation is logged at WARNING and ignored. It is called with
+    no arguments and returns the next :class:`TurnControl` decision, or ``None``
+    to keep running.
+    """
+
+    def __call__(self) -> TurnControl | None: ...
+
+
+@dataclass(slots=True)
+class LoopState:
+    """Carry-over accounting so a resumed loop keeps counting across a pause."""
+
+    iterations: int = 0
+    tool_calls_made: int = 0
+    cumulative_usage: dict[str, int] = field(default_factory=dict)
+
 #: Read-only tools whose repeated call can be answered from the earlier result.
 _CACHEABLE_TOOLS = frozenset(
     {
@@ -65,6 +99,9 @@ _MUTATING_TOOLS = frozenset(
         "move_path",
         "create_directory",
         "tick_checklist_item",
+        "exec_command",
+        "job",
+        "save_skill",
     }
 )
 
@@ -122,6 +159,16 @@ class LoopProgress:
     text: str | None
     # Set when a compaction ran before this turn (pre-loop or mid-loop); else None.
     compaction: Compaction | None = None
+    # The prompt size the next request will carry: the measured provider count
+    # (anchored, plus the estimated appended delta) when there is one, else the
+    # chars/4 estimate. ``context_limit`` is the budget those numbers are against.
+    context_tokens: int = 0
+    context_source: str = "estimate"
+    context_limit: int | None = None
+    #: Messages the conversation carries right now (the context the next request sends).
+    messages: int = 0
+    #: Tool calls executed so far in this loop (cumulative, carry included).
+    tool_calls_made: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +212,9 @@ def run_tool_loop(
     compact: Compactor | None = None,
     initial_compaction: Compaction | None = None,
     on_compaction_event: Callable[[Compaction], None] | None = None,
+    control: RunControl | None = None,
+    carry: LoopState | None = None,
+    prompt_usage: PromptUsage | None = None,
 ) -> "LLMResult":
     """Drive the model until it answers without requesting tools.
 
@@ -219,27 +269,35 @@ def run_tool_loop(
 
     conversation: list[dict[str, Any]] = [dict(message) for message in messages]
 
-    def append(message: dict[str, Any]) -> None:
-        """Append one context message and mirror it into the journal observer."""
+    def append(message: dict[str, Any], *, meta: dict[str, Any] | None = None) -> None:
+        """Append one context message and mirror it into the journal observer.
+
+        ``meta`` travels only to the journal (the UI's notice styling); the provider
+        conversation keeps the plain ``role``/``content`` message.
+        """
         conversation.append(message)
         if journal is not None:
-            journal(message)
+            journal({**message, "meta": meta} if meta else message)
 
     payload = {**payload, "tools": list(tools)}
-    iterations = 0
+    iterations = carry.iterations if carry is not None else 0
     final_turn_used = False
     pending_forced = False
-    tool_calls_made = 0
+    tool_calls_made = carry.tool_calls_made if carry is not None else 0
     round_history: list[tuple[tuple[str, str, str], ...]] = []
     cycle_streaks: dict[int, int] = {}
     streak_rounds: dict[int, int] = {}
-    cumulative_usage: dict[str, int] = {}
+    cumulative_usage: dict[str, int] = (
+        dict(carry.cumulative_usage) if carry is not None else {}
+    )
     stagnation_warned = False
     deadline_warned = False
     compactions = 0
     iteration_compaction: Compaction | None = None
     # The provider's real prompt count, anchored to the messages it measured.
-    measured = PromptUsage()
+    # A caller (the session) may hand in its own instance so the anchor survives
+    # a pause and is re-seeded on a cold resume.
+    measured = prompt_usage if prompt_usage is not None else PromptUsage()
     descriptions: dict[str, str] = {}
     elided_ids: set[str] = set()
     result_cache: dict[str, tuple[str, str]] = {}
@@ -254,6 +312,9 @@ def run_tool_loop(
         """Report one finished loop without letting a bad observer break the run."""
         if on_loop is None:
             return
+        # The size the next request would carry, measured over the conversation
+        # as it now stands (provider count when anchored, estimate otherwise).
+        context_tokens = measured.total(conversation, None)
         progress = LoopProgress(
             iteration=iterations,
             limit=limits.agent_loop,
@@ -264,6 +325,11 @@ def run_tool_loop(
             tool_names=list(tool_names),
             text=text,
             compaction=iteration_compaction,
+            context_tokens=context_tokens,
+            context_source="provider" if measured.active else "estimate",
+            context_limit=context_limit,
+            messages=len(conversation),
+            tool_calls_made=tool_calls_made,
         )
         try:
             on_loop(progress)
@@ -275,6 +341,33 @@ def run_tool_loop(
     while True:
         iteration_started = time.perf_counter()
         iteration_compaction = initial_compaction if iterations == 0 else None
+        decision = _poll_control(logger, control)
+        if decision is not None:
+            for text in decision.messages:
+                append({"role": "user", "content": text})
+            if decision.action == "pause":
+                raise _loop_error(
+                    logger,
+                    "run paused by the caller",
+                    "paused",
+                    conversation,
+                    iterations,
+                    tool_calls_made,
+                    elapsed_ms=_elapsed_ms(loop_started),
+                    usage=dict(cumulative_usage),
+                )
+            if decision.action == "stop":
+                raise _loop_error(
+                    logger,
+                    "run stopped by the caller",
+                    "cancelled",
+                    conversation,
+                    iterations,
+                    tool_calls_made,
+                    elapsed_ms=_elapsed_ms(loop_started),
+                    usage=dict(cumulative_usage),
+                )
+            # "continue" (or an unknown action) keeps the queued messages and runs.
         top_notices: list[str] = []
         if deadline is not None and time.monotonic() >= deadline and not deadline_warned:
             top_notices.append(
@@ -311,7 +404,10 @@ def run_tool_loop(
         if forced and final_turn is not None and final_turn.message:
             # Tell the model its budget is spent before the tools-withheld request, so a
             # forced answer is based on what it already investigated rather than silence.
-            append({"role": "user", "content": final_turn.message})
+            append(
+                {"role": "user", "content": final_turn.message},
+                meta={"kind": "notice", "subtype": "final_turn", "label": "final turn"},
+            )
 
         # Keep the context bounded before asking again. Elide only once the prompt
         # is near the budget: below it the conversation stays append-only so the
@@ -671,6 +767,19 @@ def _elapsed_ms(started: float) -> float:
     return (time.perf_counter() - started) * 1000
 
 
+def _poll_control(
+    logger: logging.Logger, control: RunControl | None
+) -> TurnControl | None:
+    """Ask the run-control hook; a raising hook never breaks the loop."""
+    if control is None:
+        return None
+    try:
+        return control()
+    except Exception as exc:  # noqa: BLE001 - a controller must never break the run
+        logger.warning("tool loop control poll failed: %s: %s", type(exc).__name__, exc)
+        return None
+
+
 def _notify_message(
     logger: logging.Logger,
     observer: MessageCallback | None,
@@ -717,7 +826,13 @@ def _append_guard_notice(
     logger.warning("tool loop guard: %s", message)
     conversation.append({"role": "user", "content": message})
     if journal is not None:
-        journal({"role": "user", "content": message})
+        journal(
+            {
+                "role": "user",
+                "content": message,
+                "meta": {"kind": "notice", "subtype": "guard", "label": "guard"},
+            }
+        )
 
 
 def _context_error(

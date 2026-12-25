@@ -14,14 +14,12 @@ EXEC_TOOL: dict[str, Any] = {
     "function": {
         "name": "exec_command",
         "description": (
-            "Run a shell command in the shared workspace and wait for it to finish. "
-            "Use this only for quick commands that finish in seconds (listings, version "
-            "checks, short scripts, short compiles). For long-running commands or servers "
-            "use the job tool instead. The command is subject to an authorization policy: "
-            "it may run, ask the user for approval, or be rejected. Always give a short "
-            "purpose so the command reviewer and the user understand why it is needed. If a command "
-            "is denied, respect the decision instead of retrying it or achieving the same "
-            "effect another way."
+            "Run a shell command in the shared workspace and wait for it to finish. Use only "
+            "for quick commands (checks, listings, short scripts, short compiles); for servers "
+            "or long-running commands use the job tool — exec_command blocks and loses output. "
+            "The command is subject to authorization: it may run, ask the user, or be rejected. "
+            "Always give a short purpose; a denied command is a decision, not an error — do not "
+            "retry it or achieve the same effect another way."
         ),
         "parameters": {
             "type": "object",
