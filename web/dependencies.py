@@ -349,7 +349,8 @@ class ActionSpec:
     label: str
     description: str
     argv: tuple[str, ...]
-    timeout: int = JOB_DEFAULT_TIMEOUT_SECONDS
+    #: Seconds before the job is killed; a float is accepted so tests can use a short one.
+    timeout: float = JOB_DEFAULT_TIMEOUT_SECONDS
 
     def unavailable_reason(self, settings: Settings) -> str:
         return ""
@@ -490,7 +491,7 @@ class DependencyManager:
             LOGGER.warning("dependency install spawn failed: %s", exc)
             return None
 
-    def _pump(self, job: InstallJob, timeout: int) -> None:
+    def _pump(self, job: InstallJob, timeout: float) -> None:
         assert job._process is not None
         process = job._process
 

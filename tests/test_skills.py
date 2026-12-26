@@ -18,6 +18,7 @@ from agents import skill_author  # noqa: E402
 from agents.skills import SkillStore  # noqa: E402
 from chromadb.api.types import EmbeddingFunction  # noqa: E402
 from core.config import Settings  # noqa: E402
+from tests import support  # noqa: E402
 from tools.skill import (  # noqa: E402
     SAVE_SKILL_TOOL,
     SKILLS_INSTRUCTIONS,
@@ -97,7 +98,7 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 def _toolset(*names: str) -> ToolSet:

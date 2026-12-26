@@ -22,6 +22,7 @@ from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core.config import Settings
 from tools.files import FileTools
+from tests import support
 
 
 class _Function:
@@ -73,7 +74,7 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 def _client(**overrides: Any) -> LLMClient:

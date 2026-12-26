@@ -15,6 +15,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from core.config import Settings
+from tests import support
 from web import dependencies
 from web.app import create_app
 
@@ -30,7 +31,7 @@ def _settings(agent_dir: Path, **overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 def _probe_settings(agent_dir: Path, **overrides: Any) -> Settings:
@@ -226,10 +227,10 @@ class InstallJobTests(unittest.TestCase):
         self.fail("job never finished")
 
     def test_a_successful_job_reports_ok_and_keeps_its_output(self):
-        script = "print('installed things')"
+        script = "printf 'installed things\\n'"
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["echo-test"] = dependencies.ActionSpec(
-                "echo-test", "Echo", "test", (sys.executable, "-c", script)
+                "echo-test", "Echo", "test", ("/bin/sh", "-c", script)
             )
             job, error = self.manager.start(_settings(self.agent_dir), "echo-test")
             self.assertEqual(error, "")
@@ -241,7 +242,7 @@ class InstallJobTests(unittest.TestCase):
     def test_a_failing_command_reports_failed(self):
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["fail-test"] = dependencies.ActionSpec(
-                "fail-test", "Fail", "test", (sys.executable, "-c", "raise SystemExit(3)")
+                "fail-test", "Fail", "test", ("/bin/sh", "-c", "exit 3")
             )
             job, error = self.manager.start(_settings(self.agent_dir), "fail-test")
             self.assertEqual(error, "")
@@ -254,7 +255,7 @@ class InstallJobTests(unittest.TestCase):
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["slow-test"] = dependencies.ActionSpec(
                 "slow-test", "Slow", "test",
-                (sys.executable, "-c", "import time; time.sleep(30)"),
+                ("sleep", "30"),
             )
             job, error = self.manager.start(_settings(self.agent_dir), "slow-test")
             self.assertEqual(error, "")
@@ -269,8 +270,8 @@ class InstallJobTests(unittest.TestCase):
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["hang-test"] = dependencies.ActionSpec(
                 "hang-test", "Hang", "test",
-                (sys.executable, "-c", "import time; time.sleep(60)"),
-                timeout=1,
+                ("sleep", "60"),
+                timeout=0.15,
             )
             job, error = self.manager.start(_settings(self.agent_dir), "hang-test")
             self.assertEqual(error, "")

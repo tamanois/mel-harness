@@ -11,6 +11,7 @@ from unittest import mock
 
 from core import notify
 from core.config import Settings
+from tests import support
 from core.notify import (
     APPROVAL_NOTICE_CAP,
     EVENT_APPROVAL,
@@ -31,7 +32,7 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 class RecordingChannel:

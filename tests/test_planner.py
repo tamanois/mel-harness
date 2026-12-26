@@ -12,6 +12,7 @@ from unittest import mock
 
 from agents import planner
 from core.config import Settings
+from tests import support
 from tools.files.checklist import checklist_status, tick_checklist_item
 from tools.files.paths import PathSandbox
 from tools.spec import ToolSet, ToolSpec
@@ -40,10 +41,10 @@ def _delegation_set(*names: str) -> ToolSet:
 
 
 def _settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {"api_key": "none", "model_name": "test-model"}
+    values: dict[str, Any] = {"api_key": "none", "model_name": "test-model", "num_retries": 0}
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 class PlanFilenameTests(unittest.TestCase):

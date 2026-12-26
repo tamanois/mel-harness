@@ -25,6 +25,7 @@ from tools.skill import SAVE_SKILL_DELEGATION_INSTRUCTIONS, SKILLS_INSTRUCTIONS
 from tools.global_memory import MEMORY_FALLBACK_QUERY, MEMORY_QUERY_MAX_CHARS
 from client.tool_loop import Compaction, LoopProgress
 from core.config import Settings
+from tests import support
 from tools import web as web_tools
 from tools.execution import EXEC_TOOL, JOB_TOOL
 from tools.files import FileTools, TOOL_SCHEMAS
@@ -40,12 +41,27 @@ def _settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "api_key": "none",
         "model_name": "test-model",
+        # No real retry backoff: a failing completion must fail on the first try.
+        "num_retries": 0,
         "browser_mcp_command": "",
         "computer_mcp_command": "",
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
+
+
+def _patch_durable_stores(case: unittest.TestCase) -> None:
+    """Keep the Chroma-backed stores out of the CLI dispatch tests.
+
+    ``_run_goal`` / ``_review_only`` open global memory and the skills library on
+    every call; each store costs ~0.3 s to start (SQLite + HNSW setup) and these
+    tests assert on phase dispatch, never on the stores.
+    """
+    for name in ("_global_memory", "_skills"):
+        patcher = mock.patch.object(run_agent, name, return_value=None)
+        patcher.start()
+        case.addCleanup(patcher.stop)
 
 
 def _browser_toolset(*names: str) -> ToolSet:
@@ -237,9 +253,7 @@ class BuildAgentTests(unittest.TestCase):
 
     def test_the_default_command_is_used_when_the_setting_is_not_overridden(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
-            settings = Settings(
-                _cli_parse_args=[],
-                _env_file=None,
+            settings = support.settings(
                 api_key="none",
                 model_name="test-model",
                 llm_agent_dir=self.agent_dir,
@@ -2227,6 +2241,7 @@ class PlanModeDispatchTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        _patch_durable_stores(self)
         self.turns: list[dict[str, Any]] = []
         summary = mock.patch.object(
             run_agent, "_generate_plan_summary", return_value="Concise plan summary."
@@ -2699,6 +2714,7 @@ class ResumeDispatchTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        _patch_durable_stores(self)
         self.task_id = "2026-01-01-000000-build-it"
         (self.agent_dir / "tasks" / self.task_id).mkdir(parents=True)
         self.turns: list[dict[str, Any]] = []
@@ -3246,6 +3262,7 @@ class ReviewOnlyTests(unittest.TestCase):
         self.runtime = self.agent_dir / "tasks" / "2026-01-02-030405-goal" / "runtime"
         for path in (self.agent_dir, self.workspace, self.storage, self.runtime):
             path.mkdir(parents=True, exist_ok=True)
+        _patch_durable_stores(self)
 
     def _layout(self) -> TaskLayout:
         return TaskLayout(
@@ -3619,6 +3636,7 @@ class GoalFileRunTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.agent_dir = self.root / "agent_dir"
+        _patch_durable_stores(self)
 
     def test_goal_file_text_is_used_as_the_goal(self) -> None:
         brief = self.root / "brief.md"

@@ -12,13 +12,14 @@ from unittest import mock
 
 import core.logging_setup as logging_setup
 from core.config import Settings
+from tests import support
 
 
 def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {"api_key": "none", "log_level": "INFO"}
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 class LogPathTests(unittest.TestCase):

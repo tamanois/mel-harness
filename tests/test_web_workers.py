@@ -1,4 +1,4 @@
-"""The server-side worker handle and one real ``web.worker`` process. No network."""
+"""The server-side worker handle and the worker's command surface. No network."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any
 from unittest import mock
 
 from core.config import Settings
+from tests import support
 from web import events
 from web import worker as worker_module
 from web.workers import AgentWorker, WorkerError, build_worker_env
@@ -110,18 +111,37 @@ class WorkerProtocolTests(unittest.TestCase):
 
 
 class RealWorkerTests(unittest.TestCase):
-    """One real ``web.worker`` process: its command surface, without running a run."""
+    """The worker's command surface, driven in-process (no subprocess spawn)."""
 
     def test_the_worker_answers_commands_and_rejects_run_without_a_goal(self) -> None:
-        worker = AgentWorker.spawn()
-        self.addCleanup(worker.terminate)
-        pause = worker.request("pause", timeout=90.0)
-        self.assertEqual(pause["result"], {"ok": True})
-        unknown = worker.request("self_destruct", timeout=30.0)
-        self.assertIn("unknown method", str(unknown.get("error", "")))
-        rejected = worker.request("run", {"goal": "  "}, timeout=30.0)
-        self.assertIn("goal", str(rejected.get("error", "")))
-        self.assertTrue(worker.alive)
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "pause"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "self_destruct"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "run", "params": {"goal": "  "}}),
+        ]
+        stdout = io.StringIO()
+        with mock.patch.object(worker_module, "Settings", return_value=mock.Mock()), \
+                mock.patch.object(worker_module, "configure_logging"), \
+                mock.patch.object(worker_module, "Runner") as runner_cls, \
+                mock.patch.object(
+                    worker_module.log_stream, "install", return_value=mock.Mock()
+                ), \
+                mock.patch.object(sys, "stdin", io.StringIO("\n".join(lines) + "\n")), \
+                mock.patch.object(sys, "stdout", stdout):
+            status = worker_module.main()
+
+        self.assertEqual(status, 0)
+        replies: dict[Any, dict[str, Any]] = {}
+        for raw in stdout.getvalue().splitlines():
+            message = json.loads(raw)
+            if "id" in message:
+                replies[message["id"]] = message
+        self.assertEqual(replies[1]["result"], {"ok": True})
+        self.assertIn("unknown method", str(replies[2].get("error", "")))
+        self.assertIn("goal", str(replies[3].get("error", "")))
+        # The pause command reached the runner the worker built.
+        runner_cls.assert_called_once()
+        runner_cls.return_value.pause.assert_called_once()
 
 
 class _BlockingStdin:
@@ -192,7 +212,7 @@ class BuildWorkerEnvTests(unittest.TestCase):
         }
         values.update(overrides)
         with mock.patch.dict(os.environ, {}, clear=True):
-            return Settings(_cli_parse_args=[], _env_file=None, **values)
+            return support.settings(**values)
 
     def test_fields_ride_uppercased_and_stringified(self):
         env = build_worker_env(self._settings())

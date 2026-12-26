@@ -11,6 +11,7 @@ from agents import Agent, ChatSession, RunStatus
 from client.llm_client import LLMClient, LLMResult
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
+from tests import support
 from tools.spec import ToolSet, ToolSpec
 
 
@@ -50,7 +51,7 @@ def _client(**overrides: Any) -> LLMClient:
     values.update(overrides)
     # _cli_parse_args=[] stops Settings from consuming unittest's argv.
     with mock.patch.dict(os.environ, {}, clear=True):
-        settings = Settings(_cli_parse_args=[], _env_file=None, **values)
+        settings = support.settings(**values)
     return LLMClient(settings)
 
 

@@ -171,10 +171,16 @@ class _RunRecord:
 
     def _pump_loop(self) -> None:
         while True:
+            started = time.monotonic()
             try:
                 batch = self.worker.poll(timeout=0.25)
             except (OSError, WorkerError):
                 batch = []
+            if not batch and self.worker.alive and time.monotonic() - started < 0.01:
+                # A poll that returns immediately with nothing must not spin this
+                # thread at 100% CPU: a real worker blocks for the timeout, so a
+                # fast empty return means back off a beat before asking again.
+                time.sleep(0.05)
             if batch:
                 with self._cond:
                     for payload in batch:

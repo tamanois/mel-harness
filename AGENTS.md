@@ -41,8 +41,9 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
 ## Commands
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v    # all tests, no network
-.venv/bin/python main.py                             # demo (chat)
+.venv/bin/python scripts/run_tests.py                 # all tests, parallel batches (fast)
+.venv/bin/python -m unittest discover -s tests -v     # all tests, serially in one process
+.venv/bin/python main.py                              # demo (chat)
 LLM_DEMO_STREAM=true .venv/bin/python main.py        # streaming demo
 LLM_DEMO_TOOLS=true .venv/bin/python main.py         # tool-calling demo
 LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
@@ -111,6 +112,7 @@ run/resume/review commands lives in `commands.md`.
 | `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
 | `scripts/memory_cli.py` | Manual global-memory browser CLI (`list` / `get` / `recall` / `add` / `update` / `delete`); reads the same settings as the agent |
+| `scripts/run_tests.py` | Parallel test runner: splits the test modules (heavy ones by TestCase class) into `--jobs` balanced batches, each in its own interpreter; `--serial`/filters fall back to `unittest discover`; `make test` uses it (`TEST_JOBS`/`-j N` override the batch count) |
 | `cli/eval_agent.py` | Manual evaluation harness (real endpoint; excluded from `tests/`) |
 | `cli/smoke_agent.py` | Manual end-to-end agent smoke test (real model; excluded from `tests/`) |
 | `web/app.py` | FastAPI app: REST endpoints (runs, tasks incl. paginated list — each row carries the live `status`/`activity` from `_RunRecord` — + `DELETE /api/tasks/{id}`, merged transcript, plan/files, byte-for-byte file download (`GET /api/tasks/{id}/download`,
@@ -773,15 +775,30 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   `mock.patch.object(llm_client_module, "completion", return_value=...)`.
 - Build fake responses with the local `_Response` / `_Message` / `_ToolCall` / `_StreamChunk` helpers;
   provider extras go in `model_extra`.
-- Isolate config from the developer's machine:
+- Isolate config from the developer's machine, through the shared fast helper
+  (`tests/support.py::settings`, same validation as `Settings(...)` but without rebuilding
+  pydantic-settings' CLI parser on every call — ~9 ms instead of ~30 ms):
 
   ```python
   with mock.patch.dict(os.environ, {}, clear=True):
-      settings = Settings(_cli_parse_args=[], _env_file=None, **values)
+      settings = support.settings(**values)
   ```
 
-  `_cli_parse_args=[]` stops `Settings` from consuming unittest's argv; clearing the environment is
-  required because VS Code's Python extension exports `.env` into terminals.
+  `support.settings()` passes `_cli_parse_args=[]` so `Settings` never consumes unittest's argv;
+  clearing the environment is required because VS Code's Python extension exports `.env` into
+  terminals. Use `Settings(_cli_parse_args=argv, ...)` directly only where a test exercises CLI
+  parsing; `tests/test_config.py` keeps the plain `Settings(...)` path.
+- **No real integration calls in unit tests.** No network, no model, no desktop notification, no
+  real `web.worker` spawn (the worker command surface is driven in-process through
+  `web.worker.main()`); subprocess tests run only trivial `/bin/sh` commands (`printf`, `exit`,
+  `sleep`) and keep real-time waits ≤ 0.2 s. Failure paths set `num_retries: 0` in the settings
+  helper (a default of 2 costs 3 s of real retry backoff per failing call).
+- Fakes of `AgentWorker` must honour `poll(timeout)` — sleep/block when idle like the real worker —
+  and their test must end `alive` on cleanup; an instantly-returning `poll()` spins the server's
+  pump thread at 100 % CPU for the rest of the process.
+- Tests are process-independent (own `tempfile` dirs, no order coupling) so
+  `scripts/run_tests.py` can run modules in parallel batches; `make test` uses it, `make
+  test-serial` is the plain `unittest discover` run.
 - Tests must be deterministic: no sleeps, no network, no ordering dependencies.
 - Image tests generate fixtures with Pillow under `tempfile` and patch `client.images.urlopen` for
   downloads; never fetch a real URL.
@@ -827,6 +844,11 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   default `local` embedding function downloads all-MiniLM-L6-v2 on first use; unit tests inject a
   fake embedding function so they stay offline and deterministic.
 - A CDN returning 403 for image downloads usually blocks the User-Agent: set `IMAGE_USER_AGENT`.
+- A test fake for `AgentWorker` must honour `poll(timeout)` (block/back off when idle) and its
+  test must let `alive` go false on cleanup. The server's `_RunRecord` pump thread polls in a
+  loop; an instantly-returning `poll()` left behind by an "alive" fake pegs a core per run, and
+  the stack of leaked pumps slowed the whole unit suite ~7×. `web/app.py::_pump_loop` also
+  sleeps 50 ms after a fast empty poll as a backstop.
 - `BROWSER_MCP_COMMAND` defaults to a real `npx` spawn, so `build_agent` starts the MCP server at
   process startup; unit tests pass `browser_mcp_command=""` (the shared `_settings()` helper does).
   A missing `npx` logs one WARNING and leaves `browser_explore` out instead of failing the run.

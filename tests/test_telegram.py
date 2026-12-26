@@ -19,6 +19,7 @@ from core import notify
 from core import telegram as telegram_module
 from core.config import Settings
 from core.errors import TelegramError
+from tests import support
 from core.notify import EVENT_FAILURE, Notification, TelegramChannel
 from core.telegram import (
     DEFAULT_TIMEOUT,
@@ -43,7 +44,7 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 class FakeDesktopChannel:

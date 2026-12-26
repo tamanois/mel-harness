@@ -20,6 +20,7 @@ from agents.task_reviewer import (
     task_review_prompt,
 )
 from core.config import Settings
+from tests import support
 from tools.spec import ToolSet, ToolSpec
 
 
@@ -72,7 +73,7 @@ class _SettingsCase(unittest.TestCase):
         }
         values.update(overrides)
         with mock.patch.dict(os.environ, {}, clear=True):
-            return Settings(_cli_parse_args=[], _env_file=None, **values)
+            return support.settings(**values)
 
     def _build(self, **overrides: Any):
         return build_task_reviewer(

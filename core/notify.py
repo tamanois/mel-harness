@@ -75,6 +75,25 @@ class Channel(Protocol):
     def close(self, timeout: float = 2.0) -> None: ...
 
 
+def _stop_worker(queue_: "queue.Queue[Any]", worker: threading.Thread, timeout: float) -> None:
+    """Send a channel worker its stop sentinel, even into a full queue, and join.
+
+    A full queue must not swallow the sentinel: the worker would stay blocked in
+    ``get()`` forever and ``close()`` would burn its whole timeout joining a thread
+    that can never see the shutdown signal.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            queue_.put_nowait(None)
+            break
+        except queue.Full:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.005)
+    worker.join(max(0.0, deadline - time.monotonic()))
+
+
 class DesktopChannel:
     """Deliver notifications through the OS desktop via ``desktop-notifier``.
 
@@ -114,11 +133,9 @@ class DesktopChannel:
     def close(self, timeout: float = 2.0) -> None:
         if not self._closed:
             self._closed = True
-            try:
-                self._queue.put_nowait(None)
-            except queue.Full:
-                pass
-        self._worker.join(timeout)
+            _stop_worker(self._queue, self._worker, timeout)
+        else:
+            self._worker.join(timeout)
 
     # -- worker ---------------------------------------------------------------
 
@@ -189,11 +206,9 @@ class TelegramChannel:
     def close(self, timeout: float = 2.0) -> None:
         if not self._closed:
             self._closed = True
-            try:
-                self._queue.put_nowait(None)
-            except queue.Full:
-                pass
-        self._worker.join(timeout)
+            _stop_worker(self._queue, self._worker, timeout)
+        else:
+            self._worker.join(timeout)
 
     # -- worker ---------------------------------------------------------------
 

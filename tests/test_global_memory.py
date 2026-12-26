@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents.global_memory import GlobalMemory, _embedding_function  # noqa: E402
-from core.config import Settings  # noqa: E402
+from tests import support  # noqa: E402
 from chromadb.api.types import EmbeddingFunction  # noqa: E402
 from tools.global_memory import (  # noqa: E402
     GLOBAL_MEMORY_INSTRUCTIONS,
@@ -173,7 +173,7 @@ class EmbeddingFunctionSelectionTests(unittest.TestCase):
         values = {"api_key": "none", "model_name": "test-model"}
         values.update(overrides)
         with mock.patch.dict(os.environ, {}, clear=True):
-            return Settings(_cli_parse_args=[], _env_file=None, **values)
+            return support.settings(**values)
 
     def test_local_returns_a_reused_onnx_instance(self) -> None:
         from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2

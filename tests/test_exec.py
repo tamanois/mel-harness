@@ -17,7 +17,7 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core import prompt as prompt_io
-from core.config import Settings
+from tests import support
 from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
 from tools.files.paths import FullSandbox, PathSandbox
@@ -702,7 +702,7 @@ def _client(**overrides: Any) -> LLMClient:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        settings = Settings(_cli_parse_args=[], _env_file=None, **values)
+        settings = support.settings(**values)
     return LLMClient(settings)
 
 

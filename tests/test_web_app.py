@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from agents import checkpoint
 from core.config import Settings
+from tests import support
 from web import app as web_app
 from web import events, settings_store
 
@@ -49,6 +50,10 @@ class _FakeWorker:
 
     def poll(self, timeout: float = 0.0) -> list[dict[str, Any]]:
         if self._drained:
+            # Mirror the real worker's blocking poll, so the server's pump thread
+            # parks instead of spinning when a test's fake stays alive.
+            if timeout:
+                time.sleep(timeout)
             return []
         self._drained = True
         self._alive = False
@@ -64,6 +69,8 @@ class _LiveWorker(_FakeWorker):
 
     def poll(self, timeout: float = 0.0) -> list[dict[str, Any]]:
         if self._drained:
+            if timeout:
+                time.sleep(timeout)
             return []
         self._drained = True
         return self._events
@@ -80,7 +87,7 @@ def _settings(agent_dir: Path, **overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 class _AppTestCase(unittest.TestCase):
@@ -97,6 +104,9 @@ class _AppTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         client = TestClient(web_app.create_app(settings))
         self.addCleanup(client.close)
+        # End the fake's liveness after the test so the server's background threads
+        # (event pump, stop escalation) exit instead of outliving the test.
+        self.addCleanup(lambda: setattr(worker, "_alive", False))
         return client
 
 
@@ -247,7 +257,7 @@ class SettingsAndHistoryTests(_AppTestCase):
         # host/port rebind truly needs a server restart.
         fields = settings_store.EDITABLE_FIELDS
         self.assertTrue(fields)
-        base = Settings(_cli_parse_args=[], _env_file=None)
+        base = support.settings()
         for spec in fields:
             self.assertTrue(hasattr(base, spec.name), spec.name)
             self.assertTrue(spec.help, f"{spec.name} has no help")
@@ -1029,9 +1039,7 @@ class PlanAnswersEndpointTests(_AppTestCase):
 class HealthEndpointTests(_AppTestCase):
     def test_health_reports_the_default_setup_as_unconfigured(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            settings = Settings(
-                _cli_parse_args=[],
-                _env_file=None,
+            settings = support.settings(
                 llm_agent_dir=self.agent_dir,
                 log_dir="",
             )

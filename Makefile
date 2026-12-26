@@ -3,7 +3,7 @@ PY    := .venv/bin/python
 PIP   := .venv/bin/pip
 VENV  := .venv
 
-.PHONY: venv install browser cua doctor setup test env webui web
+.PHONY: venv install browser cua doctor setup test test-serial env webui web
 
 venv:            ## Create the virtualenv (Python 3.10+)
 	python3 -m venv $(VENV)
@@ -38,5 +38,8 @@ web: env         ## Run the web UI + API (builds the SPA if missing)
 
 setup: install browser cua webui env   ## Install everything in one go
 
-test:            ## Run the full unit suite (no network)
+test:            ## Run the full unit suite in parallel batches (no network)
+	$(PY) scripts/run_tests.py
+
+test-serial:     ## Run the full unit suite serially (plain unittest discover)
 	$(PY) -m unittest discover -s tests -v

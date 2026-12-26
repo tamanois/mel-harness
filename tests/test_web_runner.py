@@ -20,6 +20,7 @@ from agents.tasks import resolve_task
 from client import llm_client as llm_client_module
 from client.tool_loop import LoopProgress
 from core.config import Settings
+from tests import support
 from tools.spec import ToolSet, ToolSpec
 from web import events
 from web import runner as runner_module
@@ -79,12 +80,13 @@ def _settings(agent_dir: Path, **overrides: Any) -> Settings:
         "model_name": "test-model",
         "llm_agent_dir": agent_dir,
         "llm_agent_tools": False,
+        "num_retries": 0,
         "browser_mcp_command": "",
         "computer_mcp_command": "",
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 def _agent() -> Agent:

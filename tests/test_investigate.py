@@ -16,6 +16,7 @@ from agents import investigator  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.session import RunResult, RunStatus  # noqa: E402
 from core.config import Settings  # noqa: E402
+from tests import support  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.investigate import _parse, investigate  # noqa: E402
 from tools.spec import ToolSet, ToolSpec  # noqa: E402
@@ -118,7 +119,7 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 def _toolset(*names: str) -> ToolSet:

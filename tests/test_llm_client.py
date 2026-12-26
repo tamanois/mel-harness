@@ -17,6 +17,7 @@ from client.llm_client import LLMClient
 from client.tool_loop import Compaction, FinalTurn, LoopProgress, TurnControl, TurnMessage
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
+from tests import support
 
 WEATHER_TOOL: dict[str, Any] = {
     "type": "function",
@@ -151,7 +152,7 @@ def _client(**overrides: Any) -> LLMClient:
     values.update(overrides)
     # _cli_parse_args=[] stops Settings from consuming unittest's argv.
     with mock.patch.dict(os.environ, {}, clear=True):
-        settings = Settings(_cli_parse_args=[], _env_file=None, **values)
+        settings = support.settings(**values)
     return LLMClient(settings)
 
 
