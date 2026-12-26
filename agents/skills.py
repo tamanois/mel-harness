@@ -20,6 +20,7 @@ run. This module never imports litellm.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
@@ -466,15 +467,25 @@ def _parse_frontmatter(text: str) -> tuple[str, str]:
     return meta.get("name", "").strip(), description
 
 
+#: Directories skipped in a skill's file listing: environment/build noise that
+#: would otherwise fill the bounded listing (a skill venv alone is thousands).
+_SKILL_LISTING_SKIP_DIRS = {".venv", "venv", "__pycache__", ".git", "node_modules", ".mypy_cache"}
+
+
 def _list_skill_files(sandbox: PathSandbox, folder: Path) -> list[str]:
-    """The bounded relative file listing of one skill folder."""
-    try:
-        listing = operations.list_files(sandbox, folder.name, recursive=True)
-    except (OSError, ValueError):
-        return []
-    files = [
-        str(item.get("path"))
-        for item in listing.get("entries", [])
-        if item.get("type") == "file"
-    ]
-    return files[:MAX_SKILL_FILES]
+    """The bounded relative file listing of one skill folder.
+
+    Skips environment/build directories (venv, caches) so a skill with its own
+    virtualenv still shows its real files instead of venv internals.
+    """
+    files: list[str] = []
+    for root, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(name for name in dirnames if name not in _SKILL_LISTING_SKIP_DIRS)
+        for filename in sorted(filenames):
+            if filename.endswith(".pyc"):
+                continue
+            relative = (Path(root) / filename).relative_to(folder)
+            files.append(f"{folder.name}/{relative.as_posix()}")
+            if len(files) >= MAX_SKILL_FILES:
+                return files
+    return files
