@@ -132,8 +132,9 @@ LLM_AGENT_EXEC_MODE=dangerous .venv/bin/python cli/run_agent.py --goal "<goal>" 
 `manual` and `review` approval need a TTY. VS Code tasks, CI and piped runs reject with
 `approval_unavailable`; use `permissive` or `dangerous` there. In every access mode the exec
 default is `review` unless `LLM_AGENT_EXEC_MODE` is set explicitly. Privilege escalation (`sudo`,
-`doas`, `pkexec`, `su`) is refused in every mode. With notifications on (see README "Desktop
-notifications"), an approval ask also pops a desktop notice carrying only risk and purpose.
+`doas`, `pkexec`, `su`) is refused in every mode. With notifications on (see
+[docs/notifications.md](docs/notifications.md)), an approval ask also pops a desktop notice
+carrying only risk and purpose.
 
 ## Desktop notifications
 
