@@ -112,6 +112,7 @@ and what it allows; `.env.example` documents every key.
 | [docs/library.md](docs/library.md) | Using `LLMClient` and `ChatSession` from Python |
 | [docs/architecture.md](docs/architecture.md) | Project layout |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common errors and fixes |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes |
 | [commands.md](commands.md) | Copy-paste command cheat sheet |
 | [AGENTS.md](AGENTS.md) | Architecture map, placement rules and invariants |
 
