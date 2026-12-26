@@ -38,6 +38,7 @@ import { StatusStrip } from "./components/StatusStrip";
 import { TaskDrawer } from "./components/TaskDrawer";
 import { TaskSidebar } from "./components/TaskSidebar";
 import { WorkingIndicator } from "./components/WorkingIndicator";
+import { copyText } from "./clipboard";
 import { navigate, useRoute } from "./routes";
 import { applyEvent, hydrateRunState, initialRunState, withConnected, type RunState } from "./state";
 import { useTheme } from "./theme";
@@ -641,10 +642,8 @@ export default function App() {
               {title}
             </span>
           )}
+          {route.name === "task" && state && <StatusStrip state={state} compact />}
           <span className="chat-header-actions">
-            {route.name === "task" && state && (
-              <StatusStrip state={state} compact />
-            )}
             {route.name === "task" && (
               <>
                 <button
@@ -674,7 +673,7 @@ export default function App() {
                   onToggleReplan={() => setNextRunReplan((value) => !value)}
                   onToggleReviewOnly={() => setNextRunReviewOnly((value) => !value)}
                   onExport={exportTranscript}
-                  onCopyId={() => void navigator.clipboard?.writeText(taskId)}
+                  onCopyId={() => void copyText(taskId)}
                   onDelete={() => setConfirmDelete(true)}
                 />
               </>

@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, getRunLog, getTaskRuns, type RunLogEntry, type TaskRunInfo } from "../api";
+import { copyText } from "../clipboard";
 import type { LogLine } from "../state";
 
 const LEVELS = ["ALL", "INFO", "WARNING", "ERROR"] as const;
@@ -179,7 +180,7 @@ export function LogsModal({
     const text = shown
       .map((line) => `${lineClock(line)} ${line.level} ${line.logger} ${line.text}`)
       .join("\n");
-    void navigator.clipboard?.writeText(text);
+    void copyText(text);
   }
 
   return (

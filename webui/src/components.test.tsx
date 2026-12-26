@@ -86,16 +86,28 @@ function settingsSurfaceFixture(): SettingsSurface {
         group: "Agent",
         section: "Autonomy",
         options: ["off", "only", "auto"],
-        option_help: { auto: "Write a plan, then execute it." },
+        option_help: { off: "No plan.", auto: "Write a plan, then execute it." },
         value: "off",
       }),
       settingsField("llm_agent_exec_mode", {
         kind: "choice",
         group: "Agent",
         section: "Autonomy",
-        options: ["review", "dangerous"],
-        option_help: { review: "asks a reviewer agent", dangerous: "skips approval" },
+        options: ["disabled", "review", "dangerous"],
+        option_help: {
+          disabled: "No command tool.",
+          review: "asks a reviewer agent",
+          dangerous: "skips approval",
+        },
         value: "review",
+      }),
+      settingsField("llm_agent_task_reviewer_mode", {
+        kind: "choice",
+        group: "Agent",
+        section: "Autonomy",
+        options: ["off", "review", "fix"],
+        option_help: { off: "No audit.", review: "Read-only review." },
+        value: "off",
       }),
       settingsField("web_port", {
         kind: "int",
@@ -1021,6 +1033,32 @@ describe("SettingsPage", () => {
 });
 
 describe("ModeChip", () => {
+  beforeEach(() => {
+    vi.mocked(getSettingsSurface).mockReset();
+    vi.mocked(getSettingsSurface).mockResolvedValue(settingsSurfaceFixture());
+  });
+
+  it("shows the effective non-off settings defaults before any override", async () => {
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review"),
+    );
+    const chip = screen.getByTestId("mode-chip");
+    expect(chip).not.toHaveTextContent("plan=off");
+    expect(chip).not.toHaveTextContent("review=off");
+  });
+
+  it("shows a non-off override beside the settings defaults", async () => {
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-plan_mode"), "auto");
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("plan=auto"),
+    );
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review");
+    expect(screen.getByTestId("mode-chip")).not.toHaveTextContent("plan=off");
+  });
+
   it("keeps the chosen overrides across remounts and submits them", async () => {
     const onSubmit = vi.fn();
     const first = render(
@@ -1032,6 +1070,9 @@ describe("ModeChip", () => {
     first.unmount();
 
     render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review"),
+    );
     expect(screen.getByTestId("mode-chip")).toHaveTextContent("plan=auto");
     expect(screen.getByTestId("mode-chip")).toHaveTextContent("review=review");
     await userEvent.type(screen.getByLabelText("Message"), "go");
@@ -1057,7 +1098,6 @@ describe("ModeChip", () => {
   });
 
   it("explains the selected value with the settings option help", async () => {
-    vi.mocked(getSettingsSurface).mockResolvedValue(settingsSurfaceFixture());
     render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
     await userEvent.click(screen.getByTestId("mode-chip"));
     await userEvent.selectOptions(screen.getByTestId("mode-chip-plan_mode"), "auto");
@@ -1072,12 +1112,98 @@ describe("ModeChip", () => {
     );
   });
 
-  it("clear overrides resets the persisted choice", async () => {
+  it("labels the settings-default option with its effective value", async () => {
     render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
     await userEvent.click(screen.getByTestId("mode-chip"));
-    await userEvent.selectOptions(screen.getByTestId("mode-chip-exec_mode"), "dangerous");
-    await userEvent.click(screen.getByTestId("mode-chip-clear"));
+    await vi.waitFor(() => {
+      const option = screen.getByTestId("mode-chip-plan_mode").querySelector('option[value=""]');
+      expect(option).toHaveTextContent("settings default (off)");
+    });
+    const option = screen.getByTestId("mode-chip-plan_mode").querySelector('option[value=""]');
+    expect(option).toHaveAttribute("title", "settings default (off)");
+    expect(screen.getByTestId("mode-chip-help-plan_mode")).toHaveTextContent(
+      "Settings default (off): No plan.",
+    );
+  });
+
+  it("hides off selections from the chip while the popover lists every field", async () => {
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review"),
+    );
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-exec_mode"), "disabled");
     expect(screen.getByTestId("mode-chip")).toHaveTextContent("⚙ mode");
+    expect(screen.getByTestId("mode-chip")).toHaveClass("mode-chip-active");
+    expect(screen.getByTestId("mode-chip-plan_mode")).toBeInTheDocument();
+    expect(screen.getByTestId("mode-chip-task_reviewer_mode")).toBeInTheDocument();
+  });
+
+  it("shows ⚙ mode when every effective mode is off", async () => {
+    const surface = settingsSurfaceFixture();
+    surface.fields = surface.fields.map((field) =>
+      field.name === "llm_agent_exec_mode" ? { ...field, value: "disabled" } : field,
+    );
+    vi.mocked(getSettingsSurface).mockResolvedValue(surface);
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await vi.waitFor(() => {
+      const option = screen.getByTestId("mode-chip-exec_mode").querySelector('option[value=""]');
+      expect(option).toHaveTextContent("settings default (disabled)");
+    });
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("⚙ mode");
+  });
+
+  it("refreshes settings defaults after remounting", async () => {
+    const first = render(
+      <Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />,
+    );
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review"),
+    );
+    expect(screen.getByTestId("mode-chip")).not.toHaveTextContent("plan=auto");
+    first.unmount();
+    const surface = settingsSurfaceFixture();
+    surface.fields = surface.fields.map((field) =>
+      field.name === "llm_agent_plan_mode" ? { ...field, value: "auto" } : field,
+    );
+    vi.mocked(getSettingsSurface).mockResolvedValue(surface);
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("plan=auto"),
+    );
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review");
+  });
+
+  it("falls back to override-only text when settings are unavailable", async () => {
+    vi.mocked(getSettingsSurface).mockRejectedValue(new Error("offline"));
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await act(async () => {
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("⚙ mode");
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-plan_mode"), "auto");
+    await act(async () => {
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("plan=auto");
+    expect(screen.getByTestId("mode-chip-help-exec_mode")).toHaveTextContent(
+      "Uses the value configured in Settings.",
+    );
+  });
+
+  it("clear overrides resets the persisted choice", async () => {
+    render(<Composer mode="create" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review"),
+    );
+    await userEvent.click(screen.getByTestId("mode-chip"));
+    await userEvent.selectOptions(screen.getByTestId("mode-chip-exec_mode"), "dangerous");
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=dangerous");
+    await userEvent.click(screen.getByTestId("mode-chip-clear"));
+    expect(screen.getByTestId("mode-chip")).toHaveTextContent("exec=review");
+    expect(screen.getByTestId("mode-chip")).not.toHaveTextContent("exec=dangerous");
   });
 });
 
@@ -1085,6 +1211,8 @@ describe("Message copy and reviewer rendering", () => {
   afterEach(() => {
     // @ts-expect-error - the test installs the clipboard itself
     delete navigator.clipboard;
+    // @ts-expect-error - the legacy copy test installs execCommand
+    delete document.execCommand;
   });
 
   it("copies the raw markdown and confirms on the button", async () => {
@@ -1102,6 +1230,28 @@ describe("Message copy and reviewer rendering", () => {
     await userEvent.click(button);
     expect(writeText).toHaveBeenCalledWith("**bold** text\n\n- item");
     expect(button).toHaveTextContent("copied");
+    expect(button).toHaveAttribute("data-copied", "true");
+  });
+
+  it("copies raw markdown via execCommand when the clipboard API is unavailable", async () => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    let copied = "";
+    const execCommand = vi.fn((command: string) => {
+      copied = (document.querySelector("textarea") as HTMLTextAreaElement | null)?.value ?? "";
+      return command === "copy";
+    });
+    Object.defineProperty(document, "execCommand", { value: execCommand, configurable: true });
+    render(
+      <MessageList
+        messages={[{ role: "assistant", content: "**bold** text", runId: "r1" }]}
+      />,
+    );
+    const button = screen.getByTestId("copy-message");
+    await userEvent.click(button);
+    await vi.waitFor(() => expect(button).toHaveTextContent("copied"));
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(copied).toBe("**bold** text");
+    expect(document.querySelector("textarea")).toBeNull();
     expect(button).toHaveAttribute("data-copied", "true");
   });
 

@@ -3,6 +3,7 @@
  *  persisted showToolArgs / showToolResults toggles). */
 
 import { useState } from "react";
+import { copyText } from "../clipboard";
 import { useToolVisibility } from "../toolVisibility";
 
 export interface ToolCallLike {
@@ -57,7 +58,7 @@ export function ToolActivityCard({
   const showResultNow = expanded || (showResults && result !== undefined);
   const copy = () => {
     const text = `# ${call.name}\n// args\n${call.args ?? ""}\n// result\n${result ?? "(running)"}`;
-    void navigator.clipboard?.writeText(text);
+    void copyText(text);
   };
 
   return (

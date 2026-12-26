@@ -102,26 +102,42 @@ export function useRunOptions(): RunOptions {
 /** Option help keyed by chip field then value: ``plan_mode → {auto: "Write a plan…"}``. */
 export type OptionHelp = Record<string, Record<string, string>>;
 
-let helpPromise: Promise<OptionHelp> | null = null;
+/** The Settings-derived info the chip needs: option explanations and current values. */
+export interface OptionInfo {
+  help: OptionHelp;
+  /** Settings default per chip field, only when it is a recognized option. */
+  values: Partial<Record<keyof RunOptions, string>>;
+}
 
-/** Fetch the Settings option help once (single source of truth for the explanations).
- *  A failed fetch is not cached, so the next open retries. */
-export function loadOptionHelp(): Promise<OptionHelp> {
-  if (!helpPromise) {
-    helpPromise = Promise.resolve()
+const EMPTY_OPTION_INFO: OptionInfo = { help: {}, values: {} };
+let infoPromise: Promise<OptionInfo> | null = null;
+
+/** Fetch the Settings option help and current values for the chip's fields.
+ *  `force` refreshes after Settings may have changed; a failed fetch is not
+ *  cached, so the next call retries. */
+export function loadOptionInfo(force = false): Promise<OptionInfo> {
+  if (!infoPromise || force) {
+    let request: Promise<OptionInfo>;
+    request = Promise.resolve()
       .then(() => getSettingsSurface())
       .then((surface) => {
+        if (!surface || !Array.isArray(surface.fields)) return EMPTY_OPTION_INFO;
         const help: OptionHelp = {};
+        const values: OptionInfo["values"] = {};
         for (const field of RUN_OPTION_FIELDS) {
           const spec = surface.fields.find((entry) => entry.name === field.setting);
           help[field.key] = spec?.option_help ?? {};
+          if (spec && typeof spec.value === "string" && field.options.includes(spec.value)) {
+            values[field.key] = spec.value;
+          }
         }
-        return help;
+        return { help, values };
       })
       .catch(() => {
-        helpPromise = null;
-        return {};
+        if (infoPromise === request) infoPromise = null;
+        return EMPTY_OPTION_INFO;
       });
+    infoPromise = request;
   }
-  return helpPromise;
+  return infoPromise;
 }

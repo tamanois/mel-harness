@@ -23,6 +23,7 @@ vi.mock("./api", async (importOriginal) => {
     getAuthToken: () => "",
     setAuthToken: () => undefined,
     getHealth: async () => ({ ok: true, model_configured: true }),
+    getSettingsSurface: async () => ({ fields: [], groups: [], overlay_path: "", overlay_active: false }),
     listTasks: async () => ({
       tasks: [...api.state.tasks],
       total: api.state.tasks.length,

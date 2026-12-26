@@ -2,6 +2,7 @@
  *  Copies raw text, so a markdown message stays markdown in the clipboard. */
 
 import { useEffect, useRef, useState } from "react";
+import { copyText } from "../clipboard";
 
 export function CopyButton({
   text,
@@ -26,11 +27,7 @@ export function CopyButton({
   );
 
   async function copy() {
-    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-    if (!clipboard?.writeText) return;
-    try {
-      await clipboard.writeText(text);
-    } catch {
+    if (!(await copyText(text))) {
       setCopied(false);
       return;
     }

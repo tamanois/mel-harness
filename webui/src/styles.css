@@ -235,7 +235,25 @@ textarea {
   align-items: center;
   gap: 8px;
   margin-left: auto;
+  flex: none;
   position: relative;
+}
+
+.chat-header > .status-strip {
+  flex: 0 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.chat-header > .status-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-header > .status-strip > * {
+  flex: none;
 }
 
 .header-btn {
@@ -2239,6 +2257,27 @@ textarea {
   .sidebar-toggle,
   .sidebar-close {
     display: inline-block;
+  }
+  .sidebar-toggle {
+    flex: none;
+  }
+  .chat-header {
+    flex-wrap: wrap;
+    gap: 8px;
+    row-gap: 6px;
+    padding: 8px 12px;
+    min-height: 0;
+  }
+  .chat-header-actions {
+    order: 1;
+    gap: 6px;
+  }
+  .chat-header > .status-strip {
+    order: 2;
+    flex: 1 0 100%;
+  }
+  .header-btn {
+    padding: 4px 8px;
   }
   .settings-field {
     grid-template-columns: 1fr;

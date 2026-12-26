@@ -334,9 +334,10 @@ UI pieces:
 - **Task reviewer** — `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` audits after a run, plan or not.
   Its own turns stream into the chat under a reviewer caption, and its final assessment is one
   labelled block; the evidence prompt stays hidden.
-- **Notices & overrides** — internal prompts render as centered warnings; the mode chip overrides
-  exec/plan/reviewer mode for later runs until you clear it (persisted in this browser), and the
-  task menu adds replan and review-only for one worker without touching `.env`.
+- **Notices & overrides** — internal prompts render as centered warnings; the mode chip shows the
+  effective non-off exec/plan/reviewer modes (override or Settings default) and overrides them for
+  later runs until you clear it (persisted in this browser), and the task menu adds replan and
+  review-only for one worker without touching `.env`.
 - **Display toggles** — show tool calls (on by default), tool arguments and tool results, persisted
   per browser; every agent message carries a copy button for its raw markdown.
 

@@ -272,7 +272,12 @@ test("the server enforces the dependency contract", async ({ request }) => {
 
 test("sends the per-send mode chip overrides with the run request", async ({ page }) => {
   await page.goto("/");
+  // Settings defaults are shown on the chip, minus the off modes.
+  await expect(page.getByTestId("mode-chip")).toHaveText("⚙ exec=review");
   await page.getByTestId("mode-chip").click();
+  await expect(
+    page.getByTestId("mode-chip-plan_mode").locator('option[value=""]'),
+  ).toHaveText("settings default (off)");
   await page.getByTestId("mode-chip-exec_mode").selectOption("dangerous");
   await expect(page.getByTestId("mode-chip")).toContainText("exec=dangerous");
   const started = page.waitForResponse(
@@ -283,6 +288,37 @@ test("sends the per-send mode chip overrides with the run request", async ({ pag
   const response = await started;
   expect(response.status()).toBe(201);
   expect(response.request().postDataJSON()).toMatchObject({ exec_mode: "dangerous" });
+});
+
+test.describe("mobile header", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test("keeps the status strip on one compact row below the actions", async ({ page }) => {
+    await page.goto(`/#/tasks/${DEMO}`);
+    await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 5_000 });
+    const header = await page.getByTestId("chat-header").boundingBox();
+    expect(header).not.toBeNull();
+    expect(header!.height).toBeLessThanOrEqual(100);
+    for (const id of [
+      "sidebar-toggle",
+      "logs-button",
+      "display-toggles",
+      "drawer-toggle",
+      "task-menu-trigger",
+    ]) {
+      const box = await page.getByTestId(id).boundingBox();
+      expect(box, id).not.toBeNull();
+      expect(box!.x, id).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width, id).toBeLessThanOrEqual(390.5);
+    }
+    const strip = page.getByTestId("status-strip");
+    const stripBox = await strip.boundingBox();
+    const logsBox = await page.getByTestId("logs-button").boundingBox();
+    expect(stripBox).not.toBeNull();
+    expect(stripBox!.height).toBeLessThanOrEqual(32);
+    expect(stripBox!.y).toBeGreaterThan(logsBox!.y + logsBox!.height - 1);
+    expect(await strip.evaluate((el) => getComputedStyle(el).flexWrap)).toBe("nowrap");
+  });
 });
 
 test("the server enforces the run contract", async ({ request }) => {
