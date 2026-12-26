@@ -9,43 +9,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci:
-    name: CI
+  changes:
+    name: Detect changed paths
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      frontend: ${{ steps.filter.outputs.frontend }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Filter changed paths (skip non-code PRs)
+      - name: Filter changed paths
         id: filter
         uses: dorny/paths-filter@v3
         with:
           token: ${{ github.token }}
           base: ${{ github.event.pull_request.base.ref }}
           filters: |
-            code:
-              - '*.py'
+            python:
+              - '**/*.py'
               - 'requirements*.txt'
               - '.python-version'
-              - 'tests/**/*.py'
               - 'pyproject.toml'
+              - 'tests/**'
+              - '.env.example'
+              - 'webui/src/events.ts'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+            frontend:
+              - 'webui/**'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
 
-      - name: Show filter result
-        if: steps.filter.outputs.code != 'true'
-        run: |
-          echo "::notice::Only non-code files changed — tests/build will be skipped."
-          echo "Changed path groups:"
-          for f in ${{ join(steps.filter.outputs.changes, ' ') }}; do
-            echo "  $f = true"
-          done
+  python:
+    name: Python tests (agent + web API)
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
-      - name: Skip workflow (no Python changes)
-        if: steps.filter.outputs.code != 'true'
-        run: |
-          echo "Skipping CI — only documentation/readme/gitignore/pr-comment files changed."
-          exit 0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Python 3.10
         uses: actions/setup-python@v5
@@ -66,8 +71,44 @@ jobs:
           echo "=== compileall — all .py files in the tree ==="
           python -m compileall -q . 2>&1 || { echo "Compilation failed"; exit 1; }
 
-      - name: Run unit tests
+      - name: Run unit tests (includes web API)
         run: |
           . .venv/bin/activate
           echo "=== unittest discover ==="
           python -m unittest discover -s tests -v 2>&1
+
+  frontend:
+    name: Frontend tests (webui)
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webui
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests (Vitest)
+        run: npm test
+
+      - name: Build (typecheck + production bundle)
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run end-to-end tests (Playwright)
+        run: npm run test:e2e

@@ -27,24 +27,23 @@ UPDATE_PLAN_TOOL: dict[str, Any] = {
     "function": {
         "name": "update_plan",
         "description": (
-            "Create or replace this run's plan file — the only file the planning phase may write. "
-            "mode='replace' writes the complete plan and creates the file if it does not exist yet, "
-            "so send the whole document each time you revise it; mode='append' adds a section to the "
-            "end. There is no path argument: the tool always targets the plan file for this run."
+            "Create or replace this run's plan file — the only file the planning phase may "
+            "write. mode='replace' writes the complete plan and creates the file if it does "
+            "not exist yet, so send the whole document each revision; mode='append' adds a "
+            "section at the end. No path argument: the tool always targets this run's plan "
+            "file."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "The complete Markdown plan (mode='replace') or the "
-                    "section to add at the end (mode='append').",
+                    "description": "The complete Markdown plan (replace) or the section to add (append).",
                 },
                 "mode": {
                     "type": "string",
                     "enum": list(MODES),
-                    "description": "'replace' creates or overwrites the plan with this text; "
-                    "'append' adds it to the end.",
+                    "description": "'replace' creates or overwrites the plan with this text; 'append' adds it to the end.",
                     "default": "replace",
                 },
             },

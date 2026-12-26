@@ -14,6 +14,9 @@ from typing import Any
 
 MAX_READ_BYTES = 512 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
+#: Byte-for-byte downloads (the web download endpoint) get a larger ceiling than
+#: a model-facing ``read_file``, which would blow its own context window.
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_LIST_ENTRIES = 500
 MAX_SEARCH_RESULTS = 200
 MAX_SEARCH_ENTRIES = 2000

@@ -19,6 +19,7 @@ from core import notify
 from core import telegram as telegram_module
 from core.config import Settings
 from core.errors import TelegramError
+from tests import support
 from core.notify import EVENT_FAILURE, Notification, TelegramChannel
 from core.telegram import (
     DEFAULT_TIMEOUT,
@@ -43,7 +44,23 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
+
+
+class FakeDesktopChannel:
+    """A desktop-channel stand-in so unit tests never touch the real OS desktop."""
+
+    name = "desktop"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.sent: list[Any] = []
+        self.closed = False
+
+    def send(self, notification: Any) -> None:
+        self.sent.append(notification)
+
+    def close(self, timeout: float = 2.0) -> None:
+        self.closed = True
 
 
 class _Response:
@@ -201,7 +218,9 @@ class TelegramChannelTest(unittest.TestCase):
 
 class BuildNotifierTelegramTest(unittest.TestCase):
     def test_telegram_channel_needs_token_and_chat(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            notify, "DesktopChannel", FakeDesktopChannel
+        ):
             plain = notify.build_notifier(_settings(notify_enabled="on"))
             configured = notify.build_notifier(
                 _settings(notify_enabled="on", telegram_bot_token=TOKEN, telegram_chat_id="42")

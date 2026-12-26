@@ -107,22 +107,22 @@ WEB_FETCH_TOOL: dict[str, Any] = {
                 "url": {"type": "string", "description": "URL of the web page to fetch"},
                 "include_images": {
                     "type": "boolean",
-                    "description": "Whether to return images URL discovered in an additional property of the response object",
+                    "description": "Also return discovered image URLs.",
                     "default": False,
                 },
                 "include_links": {
                     "type": "boolean",
-                    "description": "Whether to include all discovered links in an additional property of the response object",
+                    "description": "Also return discovered links.",
                     "default": False,
                 },
                 "max_characters": {
                     "type": "integer",
-                    "description": "Maximum number of characters to fetch from the web page",
+                    "description": "Maximum characters to fetch.",
                     "default": 20000,
                 },
                 "output_format": {
                     "type": "string",
-                    "description": "Format of the fetched content (e.g., 'markdown', 'html')",
+                    "description": "Response format, e.g. 'markdown' or 'html'.",
                     "default": "markdown",
                 },
             },
@@ -213,9 +213,8 @@ BROWSER_FETCH_TOOL: dict[str, Any] = {
     "function": {
         "name": "browser_fetch",
         "description": (
-            "Fetch a web page using a real Chromium browser (via Playwright). "
-            "Uses when web_fetch is blocked by bot-detection (Cloudflare, DataDome, etc.). "
-            "Slightly slower than web_fetch; results may be stale."
+            "Fetch a web page with a real Chromium browser (Playwright). Use when web_fetch "
+            "is blocked by bot-detection (Cloudflare, DataDome, etc.); slower than web_fetch."
         ),
         "parameters": {
             "type": "object",

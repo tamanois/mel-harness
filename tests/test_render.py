@@ -9,15 +9,13 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 from client.llm_client import LLMClient, LLMResult
-from core.config import Settings
 from demo.render import show_result
+from tests import support
 
 
 def _client(*, show_thinking: bool) -> LLMClient:
     with mock.patch.dict(os.environ, {}, clear=True):
-        settings = Settings(
-            _cli_parse_args=[],
-            _env_file=None,
+        settings = support.settings(
             api_key="none",
             llm_show_thinking=show_thinking,
         )

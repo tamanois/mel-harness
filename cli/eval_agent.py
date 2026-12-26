@@ -62,7 +62,9 @@ def _run_once(settings: Settings, goal: str) -> Sample:
     workspace_settings = bind_workspace(settings, layout)
     container_sandbox = PathSandbox(settings.llm_agent_dir)
     store = (
-        MemoryStore(container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir))
+        MemoryStore(
+            container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
+        )
         if settings.llm_agent_tools
         else None
     )

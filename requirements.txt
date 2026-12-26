@@ -17,3 +17,10 @@ requests~=2.34.2
 # The wheel does not bundle the browser; run `python -m playwright install chromium`
 # once after installing (see README: Browser tools).
 playwright~=1.65.3
+# Durable cross-run global memory: local embedded vector store (sync PersistentClient,
+# no server) with Chroma's default all-MiniLM-L6-v2 ONNX embedding on CPU.
+chromadb~=1.5.9
+# Web interface: FastAPI app + SSE stream over one subprocess worker per run.
+# Async stays behind the server boundary; the library itself remains synchronous.
+fastapi~=0.162.5
+uvicorn[standard]~=0.54.0

@@ -33,14 +33,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
+from agents import summary as summary_agent  # noqa: E402
 from agents import browser_subagent as browser_subagent_agent  # noqa: E402
 from agents import computer_subagent as computer_subagent_agent  # noqa: E402
 from agents import command_reviewer as command_reviewer_agent  # noqa: E402
 from agents import investigator  # noqa: E402
+from agents import skill_author as skill_author_agent  # noqa: E402
 from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
-from agents.journal import Journal, journal_runs, read_journal  # noqa: E402
+from agents.global_memory import GlobalMemory  # noqa: E402
+from agents.journal import Journal, REVIEWER_SCOPE, journal_runs, read_journal  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
+from agents.skills import SkillStore  # noqa: E402
 from agents.tasks import (  # noqa: E402
     bind_plan_to_manifest,
     bind_workspace,
@@ -52,7 +56,7 @@ from agents.tasks import (  # noqa: E402
 )
 from client.llm_client import LLMClient  # noqa: E402
 from cli.console import print_compaction_event as _print_compaction_event  # noqa: E402
-from client.tool_loop import LoopProgress  # noqa: E402
+from client.tool_loop import LoopProgress, RunControl  # noqa: E402
 from core import notify  # noqa: E402
 from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
@@ -67,16 +71,18 @@ from core.config import (  # noqa: E402
 )
 from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
-from core.metrics import format_duration, format_usage  # noqa: E402
+from core.metrics import format_duration, format_usage, token_totals  # noqa: E402
 from core.telegram import build_telegram_bot, telegram_chat_for  # noqa: E402
 from core.text import shorten  # noqa: E402
 from tools.browser import (  # noqa: E402
+    BROWSER_DELEGATION_INSTRUCTIONS,
     BROWSER_EXPLORE_TOOL,
     BrowserStats,
     browser_explore_tool,
     browser_tools,
 )
 from tools.computer import (  # noqa: E402
+    COMPUTER_DELEGATION_INSTRUCTIONS,
     COMPUTER_USE_TOOL,
     ComputerStats,
     computer_use_tool,
@@ -88,39 +94,102 @@ from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 from tools.files.router import RoutedSandbox  # noqa: E402
+from tools.global_memory import (  # noqa: E402
+    GLOBAL_MEMORY_INSTRUCTIONS,
+    format_memory_context,
+    global_memory_recall_tool,
+    global_memory_remember_tool,
+    memory_query,
+)
 from tools.investigate import investigate_tool  # noqa: E402
-from tools.memory import memory_tool  # noqa: E402
-from tools.policy import ToolPolicy, apply_overrides, parse_tool_names, resolve  # noqa: E402
+from tools.memory import task_working_notes_tool  # noqa: E402
+from tools.skill import (  # noqa: E402
+    SAVE_SKILL_DELEGATION_INSTRUCTIONS,
+    SKILLS_INSTRUCTIONS,
+    save_skill_tool,
+    skills_tool,
+)
+from tools.policy import ToolGate, ToolPolicy, apply_settings, resolve  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
-from tools.telegram import TELEGRAM_SEND_TOOL, telegram_send_tool  # noqa: E402
+from tools.telegram import (  # noqa: E402
+    TELEGRAM_DELIVERY_INSTRUCTIONS,
+    telegram_send_tool,
+)
 from tools.vision import vision_tool  # noqa: E402
 from tools.web import clock_tool, web_tools  # noqa: E402
 
+#: Tool-neutral executor prompt. Everything specific to one tool lives in
+#: :data:`EXECUTOR_TOOL_INSTRUCTIONS` and is appended by :class:`Agent` only while
+#: that tool is offered, so disabling/denying a tool removes its prompt text too.
 DEFAULT_INSTRUCTIONS = (
     "You are an autonomous agent. Use the available tools to accomplish the task, "
     "adapt when a tool fails, and stop only when the task is done. "
-    "When asked for actual information or that you may not know, look on the web with the web_search and web_fetch tools when they are available. "
-    "When getting result from web search, never answer directly from the search results, fetch the content of the at least top two results before summarizing. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
-    "When an image must be inspected, call describe_image with its workspace or .task/ path, or an http(s) URL, and the purpose; it uses a dedicated vision model and returns a description. "
     "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
-    "Organize your work: create a dedicated folder for this task and keep its files inside it, unless the workspace already contains a folder or files clearly belonging to this task — then reuse them; a resumed task continues in the folder the earlier run used. "
-    "Evidence ids are exact filenames under .task/evidence/; never guess one — if you are unsure, call list_files('.task/evidence') first and copy the returned name. "
-    "Use search_names/search_content to locate files or information before opening files; search_names accepts match='glob' (e.g. '*.md') and search_content accepts include='*.md' to narrow the scan. "
-    "Use read_file before edit_file, and prefer edit_file for targeted line changes instead of rewriting the whole file. "
-    "write_file never replaces an existing file: read it and use edit_file for a targeted change, or pass overwrite=true when replacing the whole file is intended. "
-    "Never delete a file you did not create unless you have read it and are sure it is obsolete. "
-    "When a shell command is genuinely needed, choose the right tool. exec_command is for quick "
-    "commands that finish in seconds (checks, listings, short scripts); it waits and returns the "
-    "result. The job tool is for anything long or server-like: start it, read new output with "
-    "wait_seconds, and stop it before your final answer. Never run a long or server command through "
-    "exec_command; it blocks and loses output. Always state a short purpose for every command. "
-    "A rejected command is a decision, not an error: respect it and do not retry it or try to "
-    "accomplish the same effect another way. "
-    "Record durable findings, decisions and open questions with the memory tool as you learn them, "
-    "and read the working memory back when you need context you may have lost. "
+    "Organize your work: create a dedicated folder for this task and keep its files there, unless the workspace already has a folder or files clearly for this task — reuse them; a resumed task continues in the folder the earlier run used. "
     "Finish with a concise report of the result."
 )
+
+#: Executor prompt fragments keyed by tool name. :class:`Agent` appends a fragment
+#: only while its tool survives policy, in this declaration order. Each fragment
+#: names only its own tool, so a disabled tool never leaves a dangling mention.
+EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
+    "web_search": (
+        "For facts you may not know, search the web with web_search."
+    ),
+    "web_fetch": (
+        "Never answer from search snippets alone: fetch at least the top two results with "
+        "web_fetch before summarizing."
+    ),
+    "list_files": (
+        "Evidence ids are exact filenames under .task/evidence/; never guess one — if unsure, "
+        "call list_files('.task/evidence') first and copy the returned name."
+    ),
+    "search_names": (
+        "Use search_names to find files by name; match='glob' takes a shell-style pattern like "
+        "'*.md'."
+    ),
+    "search_content": (
+        "Use search_content to find text inside files; include='*.md' narrows the scan."
+    ),
+    "read_file": (
+        "Use read_file to read a file before changing it. Its lines are prefixed with a "
+        "display-only 'N | ' gutter: copy the text without that prefix, and call read_file "
+        "with start_line when the result says more lines follow."
+    ),
+    "edit_file": (
+        "Prefer edit_file over rewriting a whole file. It replaces an exact text slice: pass "
+        "old_string copied verbatim from the file (never the read_file line-number gutter) and "
+        "new_string; add surrounding lines when the text is not unique. The result shows the "
+        "edited lines, so do not re-read the file to confirm."
+    ),
+    "write_file": (
+        "write_file never replaces an existing file; use edit_file for a change, or "
+        "overwrite=true to replace it whole."
+    ),
+    "delete_path": (
+        "Never delete a file you did not create unless you have read it and are sure it is "
+        "obsolete."
+    ),
+    "exec_command": (
+        "Use exec_command for quick shell commands and job for long-running or server-like "
+        "ones; always state a short purpose."
+    ),
+    "job": (
+        "Use the job tool for long or server-like commands; stop any job you started before "
+        "your final answer."
+    ),
+    "task_working_notes": (
+        "Record findings, decisions and open questions with task_working_notes as you learn "
+        "them; read them back when you need context you lost."
+    ),
+    "browser_explore": BROWSER_DELEGATION_INSTRUCTIONS,
+    "computer_use": COMPUTER_DELEGATION_INSTRUCTIONS,
+    "send_file_to_user": TELEGRAM_DELIVERY_INSTRUCTIONS,
+    "global_memory_recall": GLOBAL_MEMORY_INSTRUCTIONS,
+    "skills": SKILLS_INSTRUCTIONS,
+    "save_skill": SAVE_SKILL_DELEGATION_INSTRUCTIONS,
+}
 
 #: The executor may use every tool this run built.
 EXECUTOR_POLICY = ToolPolicy()
@@ -133,46 +202,16 @@ FULL_MODE_PATHS = (
     "with destructive operations outside the workspace. "
 )
 
-#: Added to the executor when the browser_explore tool is offered. Exploration is
-#: delegated so raw snapshots and screenshots never enter the executor's transcript.
-BROWSER_DELEGATION_INSTRUCTIONS = (
-    "For browsing, interacting with, or verifying a website or UI, call browser_explore "
-    "with the objective and the starting URL. Keep each objective small to medium and focused: one "
-    "page or one check per call, and split a large or multi-page task into several "
-    "browser_explore calls instead of one broad request. Pass context only with facts the "
-    "sub-agent cannot discover for itself (prior findings, expected values, what the app "
-    "is); do not dump the conversation. It drives a real browser in a sub-agent and returns "
-    "a report with screenshot paths and evidence ids; do not claim visual verification from "
-    "a fetch or an accessibility snapshot alone."
-)
-
-#: Added to the executor when the computer_use tool is offered. Delegation keeps raw
-#: screen state out of the executor's transcript.
-COMPUTER_DELEGATION_INSTRUCTIONS = (
-    "For controlling a desktop application or the machine's UI, call computer_use with "
-    "the objective and the app to use. Keep each objective focused: one app or one check "
-    "per call, and split a large task into several computer_use calls. Pass context only "
-    "with facts the sub-agent cannot discover for itself; do not dump the conversation. "
-    "It drives the desktop in a sub-agent and returns a report with screenshot paths and "
-    "evidence ids; do not claim you saw the screen unless computer_use returned it."
-)
-
-#: Added to the executor when send_file_to_user is offered (a Telegram bot token plus a
-#: destination chat are configured). Delivery on explicit request only.
-TELEGRAM_DELIVERY_INSTRUCTIONS = (
-    "When and only when the user explicitly asks for a file, report or artifact to be sent, "
-    "call send_file_to_user with its workspace path (or .task/... path) and a short caption; "
-    "never upload logs, credentials or files that may contain secrets, and never send more "
-    "than what was asked for. The user is told the file arrived; do not paste its contents "
-    "into your reply as well."
-)
-
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
 #: already carries the progress and next step, so this only points the executor back at it.
 CONTINUE_PROMPT = (
     "Continue the plan from where the previous run stopped. Re-read the plan and the plan "
     "state, then pick up from the first unticked step."
 )
+
+#: Asked of the summarizer after a completed run when a completion notice is deliverable:
+#: a short what-was-done summary for the notification, not the whole final report.
+COMPLETION_SUMMARY_PROMPT = summary_agent.SUMMARY_PROMPT
 
 def _warn_exec_mode(settings: Settings) -> None:
     """Tell the operator how exec commands will be authorized before the run starts."""
@@ -327,6 +366,8 @@ def build_toolset(
     evidence: EvidenceSink,
     *,
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     protected_paths: tuple[str, ...] = (),
     state_target: str = "",
     narration: Callable[[], str] | None = None,
@@ -334,6 +375,7 @@ def build_toolset(
     with_exec: bool = True,
     runtime_root: str | Path | None = None,
     notifier: notify.Notifier | None = None,
+    prompt: Callable[[dict[str, Any], int], str] | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -341,25 +383,30 @@ def build_toolset(
     ``memory_store=None`` leave out the tools those agents must never see.
     ``state_target`` is this run's plan state file: when it is set, the checklist
     tools are offered already bound to it, so they take no path to get wrong.
+    ``prompt`` overrides the exec-approval channel: a web run injects its own
+    prompter so the ask rides the browser instead of the terminal.
     """
-    parts = [
-        clock_tool(),
+    gate = ToolGate.from_settings(settings)
+    parts = [clock_tool()]
+    if gate.may_build("web_search", "web_fetch", "browser_fetch"):
         # Persist every fetched payload and return a bounded preview plus its path,
         # so a page survives context elision and can be re-read with read_file.
-        web_tools(
-            settings.web_search_url,
-            settings.web_fetch_url,
-            timeout=settings.web_timeout,
-            browser_timeout=settings.web_browser_timeout,
-            sink=evidence.persist,
-        ),
-        file_tools.toolset(),
-        _vision_toolset(settings, file_tools.sandbox),
-    ]
+        parts.append(
+            web_tools(
+                settings.web_search_url,
+                settings.web_fetch_url,
+                timeout=settings.web_timeout,
+                browser_timeout=settings.web_browser_timeout,
+                sink=evidence.persist,
+            )
+        )
+    parts.append(file_tools.toolset())
+    if gate.may_build("describe_image"):
+        parts.append(_vision_toolset(settings, file_tools.sandbox))
     exec_mode = resolve_exec_mode(settings)
     # Commands run at the shared workspace root; cwd is confined to it, but the
     # subprocess still keeps the host user's filesystem permissions.
-    if with_exec and exec_mode != "disabled":
+    if with_exec and exec_mode != "disabled" and gate.may_build("exec_command", "job"):
         registry = (
             JobRegistry(
                 runtime_root,
@@ -387,18 +434,50 @@ def build_toolset(
                 narration=narration,
                 jobs=registry,
                 prompt=(
-                    _notifying_prompter(notifier) if notifier is not None else None
+                    prompt
+                    if prompt is not None
+                    else (_notifying_prompter(notifier) if notifier is not None else None)
                 ),
             )
         )
     if memory_store is not None:
-        runner = _investigator(settings, file_tools, evidence)
-        parts.append(memory_tool(memory_store).merge(investigate_tool(runner, memory_store)))
-    if state_target:
+        parts.append(task_working_notes_tool(memory_store))
+        if gate.may_build("investigate"):
+            runner = _investigator(settings, file_tools, evidence)
+            parts.append(investigate_tool(runner, memory_store))
+    if (
+        global_memory is not None
+        and with_exec
+        and gate.may_build("global_memory_remember", "global_memory_recall")
+    ):
+        # Durable cross-run memory: the executor gets read and write; the planner and
+        # task reviewer get their own read-only recall toolsets.
+        parts.append(
+            global_memory_remember_tool(global_memory).merge(
+                global_memory_recall_tool(global_memory)
+            )
+        )
+    if skills is not None and gate.may_build("skills"):
+        parts.append(skills_tool(skills))
+    if (
+        skills is not None
+        and with_exec
+        and settings.llm_agent_skill_creation == "on"
+        and gate.may_build("save_skill")
+    ):
+        # Skill authoring is a delegation, not a tool of the executor: the author
+        # sub-agent writes inside the skills library and tests its scripts in place;
+        # the handler verifies the library afterwards (summary/changes/hint).
+        parts.append(save_skill_tool(_skill_author(settings, skills), skills))
+    if state_target and gate.may_build("tick_checklist_item", "checklist_status"):
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
         parts.append(checklist_tool(file_tools.sandbox, state_target))
-    if with_exec and settings.telegram_bot_token.strip():
+    if (
+        with_exec
+        and settings.telegram_bot_token.strip()
+        and gate.may_build("send_file_to_user")
+    ):
         # Direct delivery to the user over Telegram: offered to the executor only
         # (sub-agents build via build_toolset with with_exec=False), and only when a
         # destination chat is configured; files go to the file chat with fallback.
@@ -443,6 +522,54 @@ def _investigator(
         return ChatSession(
             LLMClient(settings), agent, on_compaction_event=_print_compaction_event
         ).send(prompt)
+
+    return run
+
+
+def _skill_author_agent(settings: Settings, skills: SkillStore) -> Agent:
+    """A fresh skill-author agent whose file tools and shell live in the skills library.
+
+    The library is confined even in full-access mode: the author needs no other part
+    of the filesystem, and its ``exec_command`` inherits the run's exec mode so the
+    operator's authorization decision governs every script test.
+    """
+    library = FileTools(skills.path)
+    candidates = library.toolset().merge(skills_tool(skills))
+    exec_mode = resolve_exec_mode(settings)
+    if exec_mode != "disabled":
+        candidates = candidates.merge(
+            exec_tools(
+                exec_mode,
+                sandbox=library.workspace_sandbox,
+                default_timeout=settings.llm_agent_exec_timeout,
+                approval_timeout=settings.llm_agent_exec_approval_timeout,
+                max_output_chars=settings.llm_agent_exec_max_output_chars,
+                command_reviewer=(
+                    _command_reviewer(settings, "Authoring a reusable skill", library)
+                    if exec_mode in ("review", "permissive")
+                    else None
+                ),
+            )
+        )
+    return skill_author_agent.build_skill_author(settings, candidates=candidates)
+
+
+def _skill_author(settings: Settings, skills: SkillStore) -> Callable[[str], RunResult]:
+    """A runner that authors one skill with a fresh, library-confined sub-agent."""
+    agent = _skill_author_agent(settings, skills)
+
+    def run(prompt: str) -> RunResult:
+        # A fresh session per authoring keeps the executor's context isolated.
+        try:
+            return ChatSession(
+                LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+            ).send(prompt)
+        finally:
+            # Rescan so the executor's next `skills` call sees the new skill.
+            try:
+                skills.refresh()
+            except OSError as exc:
+                LOGGER.warning("skills refresh after authoring failed (%s)", exc)
 
     return run
 
@@ -524,8 +651,7 @@ def _browser_explore_toolset(
     name = BROWSER_EXPLORE_TOOL["function"]["name"]
     if not settings.browser_mcp_command.strip():
         return ToolSet()
-    only = parse_tool_names(settings.llm_agent_tool_only)
-    if name in parse_tool_names(settings.llm_agent_tool_deny) or (only and name not in only):
+    if not ToolGate.from_settings(settings).may_build(name):
         return ToolSet()
     stats = BrowserStats()
 
@@ -608,8 +734,7 @@ def _computer_explore_toolset(
     name = COMPUTER_USE_TOOL["function"]["name"]
     if not settings.computer_mcp_command.strip():
         return ToolSet()
-    only = parse_tool_names(settings.llm_agent_tool_only)
-    if name in parse_tool_names(settings.llm_agent_tool_deny) or (only and name not in only):
+    if not ToolGate.from_settings(settings).may_build(name):
         return ToolSet()
     stats = ComputerStats()
 
@@ -639,17 +764,21 @@ def build_agent(
     narration: Callable[[], str] | None = None,
     context_notes: tuple[str, ...] = (),
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
     goal: str = "",
     notifier: notify.Notifier | None = None,
+    prompt: Callable[[dict[str, Any], int], str] | None = None,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
 
     ``extra_instructions`` is appended to the resolved instructions; the planning
     phase uses it to inject the plan workflow. ``protected_paths`` are files the
     executor must never rewrite (the plan and its state file), and ``state_target``
-    is the state file the bound checklist tools operate on.
+    is the state file the bound checklist tools operate on. ``prompt`` overrides
+    the exec-approval channel (see :func:`build_toolset`).
     """
     toolset: ToolSet | None = None
     if settings.llm_agent_tools:
@@ -668,12 +797,15 @@ def build_agent(
             file_tools,
             evidence,
             memory_store=memory_store,
+            global_memory=global_memory,
+            skills=skills,
             protected_paths=protected_paths,
             state_target=state_target,
             narration=narration,
             goal=goal,
             runtime_root=runtime_root,
             notifier=notifier,
+            prompt=prompt,
         )
         # Only the delegation tools (browser_explore, computer_use) reach the executor;
         # the raw MCP tools stay in their sub-agents, so their output never grows the
@@ -683,12 +815,19 @@ def build_agent(
         ).merge(
             _computer_explore_toolset(settings, file_tools, evidence)
         )
-        policy = apply_overrides(
-            EXECUTOR_POLICY,
-            only=settings.llm_agent_tool_only,
-            deny=settings.llm_agent_tool_deny,
-        )
+        policy = apply_settings(EXECUTOR_POLICY, settings)
         toolset = resolve(candidates, policy, label="executor")
+
+    # Durable memory is recalled once, when the session's instructions are built: the
+    # block rides ``extra_instructions`` (system message), framed as unverified notes.
+    recalled = ""
+    if (
+        global_memory is not None
+        and settings.llm_agent_global_memory_auto_recall
+        and toolset is not None
+        and "global_memory_recall" in toolset.names
+    ):
+        recalled = _memory_context(global_memory, goal)
 
     instructions = settings.llm_agent_instructions or DEFAULT_INSTRUCTIONS
     if (
@@ -700,14 +839,6 @@ def build_agent(
             "absolute paths or paths outside it. ",
             FULL_MODE_PATHS,
         )
-    if toolset is not None and BROWSER_EXPLORE_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
-    if toolset is not None and COMPUTER_USE_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{COMPUTER_DELEGATION_INSTRUCTIONS}"
-    if toolset is not None and TELEGRAM_SEND_TOOL["function"]["name"] in toolset.names:
-        instructions = f"{instructions}\n\n{TELEGRAM_DELIVERY_INSTRUCTIONS}"
-    if extra_instructions:
-        instructions = f"{instructions}\n\n{extra_instructions}"
 
     model_kwargs: dict[str, Any] = {
         "max_agent_loop": settings.max_agent_loop,
@@ -726,6 +857,10 @@ def build_agent(
         toolsets=(toolset,) if toolset else (),
         model_kwargs=model_kwargs,
         context_notes=context_notes,
+        tool_fragments=EXECUTOR_TOOL_INSTRUCTIONS,
+        extra_instructions=(
+            f"{recalled}\n\n{extra_instructions}" if recalled else extra_instructions
+        ),
     )
 
 
@@ -739,6 +874,8 @@ def build_session(
     context_notes: tuple[str, ...] = (),
     journal: Callable[[Mapping[str, Any]], None] | None = None,
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     on_compaction: Callable[[str], None] | None = None,
     task_root: str | Path | None = None,
     runtime_root: str | Path | None = None,
@@ -759,6 +896,8 @@ def build_session(
             narration=narration.read,
             context_notes=context_notes,
             memory_store=memory_store,
+            global_memory=global_memory,
+            skills=skills,
             task_root=task_root,
             runtime_root=runtime_root,
             goal=goal,
@@ -778,8 +917,20 @@ def build_planner_session(
     *,
     verbose_loop: bool | None = None,
     task_root: str | Path | None = None,
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
+    on_loop: Callable[[LoopProgress], None] | None = None,
+    on_message: Callable[[str, Sequence[str]], None] | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> ChatSession:
-    """Planner session: its own client (own model/base/key) over a read-only toolset."""
+    """Planner session: its own client (own model/base/key) over a read-only toolset.
+
+    ``on_loop``/``on_message`` replace the console observers so a web run can
+    stream the planner's turns as events instead of printing them; ``journal``
+    mirrors the planner's assistant/tool messages into the task transcript;
+    ``control`` lets a run stop polling at the next assistant-turn boundary.
+    """
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
     # Delegation tools reach the planner only when their wiring can work: browser_explore
     # needs the MCP command, and its evidence sink lives under the task storage.
@@ -796,17 +947,27 @@ def build_planner_session(
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
         delegation = _browser_explore_toolset(settings, file_tools, evidence)
+    gate = ToolGate.from_settings(settings)
+    extra: list[ToolSet] = []
+    if global_memory is not None and gate.may_build("global_memory_recall"):
+        extra.append(global_memory_recall_tool(global_memory))
+    if skills is not None and gate.may_build("skills"):
+        extra.append(skills_tool(skills))
     agent = planner.build_planner(
-        settings, plan_target=plan_target, task_root=task_root, delegation=delegation
+        settings,
+        plan_target=plan_target,
+        task_root=task_root,
+        delegation=delegation,
+        extra_toolsets=tuple(extra),
     )
-    if any(tool["function"]["name"] == "browser_explore" for tool in agent.tools or []):
-        agent.instructions = f"{agent.instructions}\n\n{BROWSER_DELEGATION_INSTRUCTIONS}"
     return ChatSession(
         LLMClient(planner_settings(settings)),
         agent,
-        on_loop=_print_loop if show_loop else None,
-        on_message=_message_observer(show_loop),
+        on_loop=on_loop if on_loop is not None else (_print_loop if show_loop else None),
+        on_message=on_message if on_message is not None else _message_observer(show_loop),
         on_compaction_event=_print_compaction_event,
+        control=control,
+        journal=journal,
     )
 
 
@@ -911,6 +1072,12 @@ def _run_evidence(
     for message in messages:
         role = str(message.get("role", ""))
         if role == "system":
+            continue
+        meta = message.get("meta")
+        if isinstance(meta, Mapping) and meta.get("kind") in {"plan", "plan_summary"}:
+            continue
+        if isinstance(meta, Mapping) and meta.get("scope") == REVIEWER_SCOPE:
+            # The reviewer never reads its own past turns as executor evidence.
             continue
         content = message.get("content")
         if isinstance(content, str) and content.strip():
@@ -1098,6 +1265,46 @@ def _plan_sandbox(
     return RoutedSandbox(settings.llm_agent_dir, task_root)
 
 
+def _global_memory(settings: Settings) -> GlobalMemory | None:
+    """Open the durable global memory, degrading to None when it cannot be built."""
+    if not settings.llm_agent_tools:
+        return None
+    if not ToolGate.from_settings(settings).may_build(
+        "global_memory_remember", "global_memory_recall"
+    ):
+        return None
+    try:
+        return GlobalMemory.from_settings(settings)
+    except Exception as exc:  # noqa: BLE001 - durable memory must not fail the run
+        LOGGER.warning("global memory unavailable (%s); continuing without it", exc)
+        return None
+
+
+def _memory_context(store: GlobalMemory, goal: str) -> str:
+    """Auto-recall durable memory for this run's goal as an unverified instructions block.
+
+    Never raises: a store failure logs one WARNING and leaves the run without recalled notes.
+    """
+    try:
+        return format_memory_context(store.recall(memory_query(goal)))
+    except Exception as exc:  # noqa: BLE001 - durable memory must not fail the run
+        LOGGER.warning("global memory auto-recall failed (%s); continuing without it", exc)
+        return ""
+
+
+def _skills(settings: Settings) -> SkillStore | None:
+    """Open the skills library, degrading to None when it is off or cannot be built."""
+    if not settings.llm_agent_tools or not settings.llm_agent_skills:
+        return None
+    if not ToolGate.from_settings(settings).may_build("skills", "save_skill"):
+        return None
+    try:
+        return SkillStore.from_settings(settings)
+    except Exception as exc:  # noqa: BLE001 - the library must not fail the run
+        LOGGER.warning("skills library unavailable (%s); continuing without it", exc)
+        return None
+
+
 def _plan_phase(
     settings: Settings,
     goal: str,
@@ -1107,13 +1314,23 @@ def _plan_phase(
     target: str | None = None,
     base: planner.Plan | None = None,
     answers: Sequence[planner.PlanAnswer] | None = None,
+    history: str = "",
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
+    on_loop: Callable[[LoopProgress], None] | None = None,
+    on_message: Callable[[str, Sequence[str]], None] | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
     ``target`` pins the plan path (a replan rewrites the plan already on disk); when
     it is omitted a new, goal-named path is generated. ``base`` is the plan a replan
     revises: its text and progress frame the prompt, and a file the planner did not
-    rewrite is treated as stale rather than accepted as the answer.
+    rewrite is treated as stale rather than accepted as the answer. ``on_loop`` and
+    ``on_message`` replace the console observers (a web run streams them as events);
+    ``journal`` tags and mirrors the planner's assistant/tool messages as plan
+    transcript entries.
 
     The plan is ``None`` when planning failed or produced nothing usable: a broken
     plan phase must not fail an otherwise viable run, so the caller continues
@@ -1132,14 +1349,36 @@ def _plan_phase(
     elif base is not None:
         done, total, next_step = planner.plan_progress(sandbox, base.state)
         prompt = planner.replan_prompt(
-            goal, base.text, done=done, total=total, next_step=next_step
+            goal, base.text, done=done, total=total, next_step=next_step, history=history
         )
     else:
         # The goal is framed so its own instructions read as work to plan, not orders to
         # execute. ``target`` above still comes from the raw goal, keeping the slug clean.
-        prompt = planner.planner_prompt(goal)
-    session = build_planner_session(settings, target, task_root=task_root)
+        prompt = planner.planner_prompt(goal, history=history)
+    if answers is not None:
+        attempt = "refine"
+    elif base is not None:
+        attempt = "revise"
+    else:
+        attempt = "draft"
+    tagged_journal = planner.tag_plan_entries(journal, attempt=attempt)
+    session = build_planner_session(
+        settings,
+        target,
+        task_root=task_root,
+        global_memory=global_memory,
+        skills=skills,
+        on_loop=on_loop,
+        on_message=on_message,
+        journal=tagged_journal,
+        control=control,
+    )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
+    if tagged_journal is not None and run.text is not None:
+        # The tool loop journals tool turns only; mirror the planner's final answer
+        # (its plan) like the executor's final assistant message. ``final`` marks the
+        # plan the UI shows in the merged plan card; earlier drafts stay hidden.
+        tagged_journal({"role": "assistant", "content": run.text, "meta": {"final": True}})
     _report(run, show_text=report_text)
 
     if run.status is not RunStatus.COMPLETED:
@@ -1158,6 +1397,90 @@ def _plan_phase(
 
     print(f"plan saved to {plan.path}")
     return run, plan
+
+
+def _generate_plan_summary(
+    settings: Settings,
+    goal: str,
+    plan: planner.Plan,
+    *,
+    revised: bool = False,
+    history: str = "",
+    previous_plan: str = "",
+) -> str:
+    """Ask the planner model for a concise summary of the final plan.
+
+    This is a fresh, tool-less call on the planner settings with the full plan, the
+    user goal/request and the available context (prior conversation and, for a
+    revision, the previous plan).
+    """
+    client = LLMClient(planner_settings(settings))
+    result = client.complete(
+        messages=[
+            {
+                "role": "user",
+                "content": planner.summary_prompt(
+                    goal,
+                    plan.text,
+                    plan_path=plan.path,
+                    revised=revised,
+                    history=history,
+                    previous_plan=previous_plan,
+                ),
+            }
+        ]
+    )
+    return planner.strip_fences(result.text or "").strip()
+
+
+def _record_plan_summary(
+    settings: Settings,
+    journal: Callable[[Mapping[str, Any]], None] | None,
+    goal: str,
+    plan: planner.Plan,
+    *,
+    revised: bool = False,
+    history: str = "",
+    previous_plan: str = "",
+) -> None:
+    """Print the planner-written summary and mirror it into the journal.
+
+    The summary is optional: a failed or empty model response logs a WARNING and
+    skips printing/journaling instead of failing the plan. Disabled unless
+    ``llm_agent_plan_summary`` is on, so an off run makes no extra model call.
+    """
+    if not settings.llm_agent_plan_summary:
+        return
+    try:
+        text = _generate_plan_summary(
+            settings,
+            goal,
+            plan,
+            revised=revised,
+            history=history,
+            previous_plan=previous_plan,
+        )
+    except Exception as exc:  # noqa: BLE001 - the summary must never fail the plan
+        LOGGER.warning("planning summary unavailable: %s", exc)
+        return
+    text = text.strip()
+    if not text:
+        LOGGER.warning("planning summary unavailable: the planner returned no summary")
+        return
+    print(f"\nplanning summary\n{text}\n")
+    if journal is not None:
+        journal(
+            {
+                "role": "assistant",
+                "content": text,
+                "meta": {
+                    "kind": "plan_summary",
+                    "label": "planning summary",
+                    "plan_file": plan.path,
+                    "revised": revised,
+                },
+            }
+        )
 
 
 def _generate_plan_questions(
@@ -1203,6 +1526,28 @@ def _prompt_reader(timeout: int) -> Callable[[str], str]:
     return read
 
 
+def _recommended_option(question: planner.PlanQuestion) -> int:
+    """1-based index of the recommended option (first option when none is marked)."""
+    return next(
+        (
+            index
+            for index, option in enumerate(question.options, start=1)
+            if option.recommended
+        ),
+        1,
+    )
+
+
+def _recommended_answer(question: planner.PlanQuestion) -> planner.PlanAnswer:
+    chosen = question.options[_recommended_option(question) - 1]
+    return planner.PlanAnswer(
+        question=question.question,
+        answer=chosen.text,
+        source="recommended",
+        changed=False,
+    )
+
+
 def _collect_answers(
     questions: Sequence[planner.PlanQuestion],
     *,
@@ -1211,31 +1556,33 @@ def _collect_answers(
 ) -> list[planner.PlanAnswer]:
     """Prompt for one answer per question on stdin.
 
-    Blank accepts the recommended option, a valid option number selects it, and
-    ``=text`` (or any other non-empty text) is a custom answer. A question left
-    unanswered for ``timeout`` seconds also accepts the recommended option. EOF stops
-    the questionnaire and keeps the answers already given.
+    Blank accepts the recommended option (or keeps a previously chosen answer when
+    revisiting a question), a valid option number selects it, ``=text`` (or any other
+    non-empty text) is a custom answer, and ``b``/``back`` returns to the previous
+    question with its answer kept. A question left unanswered for ``timeout`` seconds
+    also accepts the recommended option. EOF stops the questionnaire and keeps the
+    answers already given.
     """
-    answers: list[planner.PlanAnswer] = []
+    draft: list[planner.PlanAnswer | None] = [None] * len(questions)
     total = len(questions)
+    position = 0
     ask = input_fn or _prompt_reader(timeout)
-    for position, question in enumerate(questions, start=1):
-        print(f"\nQ{position}/{total}: {question.question}")
-        recommended = next(
-            (
-                index
-                for index, option in enumerate(question.options, start=1)
-                if option.recommended
-            ),
-            1,
-        )
+    while position < total:
+        question = questions[position]
+        print(f"\nQ{position + 1}/{total}: {question.question}")
+        recommended = _recommended_option(question)
         for index, option in enumerate(question.options, start=1):
             marker = "  (recommended)" if index == recommended else ""
             print(f"  {index}. {option.text}{marker}")
+        previous = draft[position]
+        if previous is not None:
+            print(f"  current answer: {previous.answer}")
         hint = (
             "  Enter a number, press Enter for the recommended option, "
             "or type = followed by your own answer."
         )
+        if position > 0:
+            hint += " Type b to go back to the previous question."
         if timeout > 0:
             hint += f" Times out in {timeout}s and takes the recommended option."
         print(hint)
@@ -1246,78 +1593,62 @@ def _collect_answers(
             LOGGER.warning(
                 "interactive plan: no answer to question %d/%d within %ds; "
                 "taking the recommended option",
-                position,
+                position + 1,
                 total,
                 timeout,
             )
             print(f"  timed out: taking the recommended option ({chosen.text})")
-            answers.append(
-                planner.PlanAnswer(
-                    question=question.question,
-                    answer=chosen.text,
-                    source="recommended",
-                    changed=False,
-                )
-            )
+            draft[position] = _recommended_answer(question)
+            position += 1
             continue
         except EOFError:
             print()
             break
 
         value = raw.strip()
+        lowered = value.lower()
+        if lowered in {"b", "back"}:
+            if position > 0:
+                print("  back to the previous question.")
+                position -= 1
+            else:
+                print("  no previous question.")
+            continue
         if not value:
-            chosen = question.options[recommended - 1]
-            answers.append(
-                planner.PlanAnswer(
-                    question=question.question,
-                    answer=chosen.text,
-                    source="recommended",
-                    changed=False,
-                )
-            )
+            draft[position] = previous or _recommended_answer(question)
+            position += 1
             continue
         if value.startswith("="):
             custom = value[1:].strip()
             if custom:
-                answers.append(
-                    planner.PlanAnswer(
-                        question=question.question,
-                        answer=custom,
-                        source="custom",
-                        changed=True,
-                    )
+                draft[position] = planner.PlanAnswer(
+                    question=question.question,
+                    answer=custom,
+                    source="custom",
+                    changed=True,
                 )
             else:
-                chosen = question.options[recommended - 1]
-                answers.append(
-                    planner.PlanAnswer(
-                        question=question.question,
-                        answer=chosen.text,
-                        source="recommended",
-                        changed=False,
-                    )
-                )
+                draft[position] = previous or _recommended_answer(question)
+            position += 1
             continue
         if value.isdigit() and 1 <= int(value) <= len(question.options):
             option = question.options[int(value) - 1]
-            answers.append(
-                planner.PlanAnswer(
-                    question=question.question,
-                    answer=option.text,
-                    source="option",
-                    changed=not option.recommended,
-                )
-            )
-            continue
-        answers.append(
-            planner.PlanAnswer(
+            draft[position] = planner.PlanAnswer(
                 question=question.question,
-                answer=value,
-                source="custom",
-                changed=True,
+                answer=option.text,
+                source="option",
+                changed=not option.recommended,
             )
+            position += 1
+            continue
+        draft[position] = planner.PlanAnswer(
+            question=question.question,
+            answer=value,
+            source="custom",
+            changed=True,
         )
-    return answers
+        position += 1
+    return [answer for answer in draft if answer is not None]
 
 
 def _interactive_plan_refinement(
@@ -1327,6 +1658,9 @@ def _interactive_plan_refinement(
     *,
     task_root: str | Path | None = None,
     report_text: bool = False,
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> planner.Plan | None:
     """Ask up to N questions about the draft and replan once with the answers.
 
@@ -1338,7 +1672,7 @@ def _interactive_plan_refinement(
     recommendation can differ from what the draft already chose.
     """
     if not sys.stdin.isatty():
-        LOGGER.warning("interactive plan skipped: stdin is not a TTY")
+        LOGGER.info("interactive plan skipped: stdin is not a TTY")
         return None
 
     LOGGER.info(
@@ -1377,6 +1711,9 @@ def _interactive_plan_refinement(
         target=plan.path,
         base=plan,
         answers=answers,
+        global_memory=global_memory,
+        skills=skills,
+        journal=journal,
     )
     if refined is None:
         LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
@@ -1496,27 +1833,42 @@ def _task_review_fields(settings: Settings) -> dict[str, Any]:
 def _task_review(
     session: ChatSession | None,
     settings: Settings,
-    plan: planner.Plan,
+    plan: planner.Plan | None,
     *,
     task_root: str | Path | None,
     fields: dict[str, Any],
     memory_store: MemoryStore | None = None,
+    global_memory: GlobalMemory | None = None,
+    skills: SkillStore | None = None,
     evidence_messages: Sequence[Mapping[str, Any]] | None = None,
     goal: str = "",
+    on_loop: Callable[[LoopProgress], None] | None = None,
+    on_message: Callable[[str, Sequence[str]], None] | None = None,
+    journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> list[tuple[str, RunResult]]:
-    """Verify the finished plan with the task reviewer, optionally fixing and re-verifying.
+    """Verify the finished work with the task reviewer, optionally fixing and re-verifying.
 
-    The reviewer is a plain, read-only agent: it checks every checklist item against the
-    evidence — unticking unproven ticks — and answers in plain prose. ``review`` mode
-    audits once and reports; an incomplete state is left as-is by design. ``fix`` mode
-    feeds that prose back to the executor and re-verifies, up to
+    With a plan whose state has steps the reviewer is a plain, read-only agent: it checks
+    every checklist item against the evidence — unticking unproven ticks — and answers in
+    plain prose. Without a plan (or with an empty state) it audits the task against the
+    goal instead and has no checklist to change, so that review is a single pass.
+    ``review`` mode audits once and reports; an incomplete state is left as-is by design.
+    ``fix`` mode feeds that prose back to the executor and re-verifies, up to
     ``llm_agent_task_reviewer_max_rounds``. A non-completed review or aborted fix turn
     falls back to the deterministic reconciliation, so ticks are never lost.
+
+    ``journal`` mirrors the reviewer's own assistant/tool turns into the task transcript
+    tagged ``meta.scope = REVIEWER_SCOPE``; ``control`` lets a stop take effect at the
+    next assistant-turn boundary inside the review instead of after its whole budget.
     """
     sandbox = _plan_sandbox(settings, task_root)
-    _done, total, _ = planner.plan_progress(sandbox, plan.state)
-    if not total:
-        return []
+    _done, total, _ = (
+        planner.plan_progress(sandbox, plan.state) if plan is not None else (0, 0, None)
+    )
+    has_plan = plan is not None and total > 0
+    plan_target = plan.path if has_plan and plan is not None else ""
+    state_target = plan.state if has_plan and plan is not None else ""
 
     file_tools = FileTools(
         settings.llm_agent_dir,
@@ -1527,8 +1879,11 @@ def _task_review(
     evidence_target = (
         f"{'.task/' if file_tools.task_sandbox else ''}{evidence_dir}" if evidence_dir else ""
     )
-    extras: list[ToolSet] = [_vision_toolset(settings, file_tools.sandbox)]
-    if memory_store is not None:
+    gate = ToolGate.from_settings(settings)
+    extras: list[ToolSet] = []
+    if gate.may_build("describe_image"):
+        extras.append(_vision_toolset(settings, file_tools.sandbox))
+    if memory_store is not None and gate.may_build("investigate"):
         evidence = EvidenceSink(
             file_tools.task_sandbox or file_tools.sandbox,
             settings.llm_agent_evidence_dir,
@@ -1536,18 +1891,22 @@ def _task_review(
         )
         runner = _investigator(settings, file_tools, evidence)
         extras.append(investigate_tool(runner, memory_store))
+    if global_memory is not None and gate.may_build("global_memory_recall"):
+        extras.append(global_memory_recall_tool(global_memory))
+    if skills is not None and gate.may_build("skills"):
+        extras.append(skills_tool(skills))
     try:
         agent = task_reviewer_agent.build_task_reviewer(
             settings,
-            plan_target=plan.path,
-            state_target=plan.state,
+            plan_target=plan_target,
+            state_target=state_target,
             evidence_target=evidence_target,
             task_root=task_root,
             extra_toolsets=tuple(extras),
         )
     except Exception as exc:  # noqa: BLE001 - a broken reviewer must not fail the run
         LOGGER.warning("task reviewer could not be built (%s); using reconciliation", exc)
-        if session is None:
+        if session is None or not has_plan or plan is None:
             return []
         reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
         return [("reconcile", reconciled)] if reconciled is not None else []
@@ -1563,10 +1922,21 @@ def _task_review(
     phases: list[tuple[str, RunResult]] = []
     needs_reconcile = False
 
+    def stopped() -> bool:
+        """True when the run's stop control already asked for a stop."""
+        decision = control() if control is not None else None
+        return bool(decision is not None and getattr(decision, "action", "") == "stop")
+
     def review(label: str) -> tuple[bool, RunResult]:
-        current, current_total, _ = planner.plan_progress(sandbox, plan.state)
-        total_now = current_total or total
-        print(f"task review ({label}): {current}/{total_now} steps ticked, verifying")
+        if has_plan and plan is not None:
+            current, current_total, _ = planner.plan_progress(sandbox, plan.state)
+            total_now = current_total or total
+            print(f"task review ({label}): {current}/{total_now} steps ticked, verifying")
+            banner = f"task review: {current}/{total_now} steps ticked"
+        else:
+            current, current_total, total_now = 0, 0, 0
+            print(f"task review ({label}): verifying against the goal")
+            banner = "task review: verifying against the goal"
         if evidence_messages is None:
             # Normal run: the executor transcript, which grows with each fix turn.
             messages = session.history if session is not None else []
@@ -1576,30 +1946,40 @@ def _task_review(
             if session is not None:
                 messages = [*messages, *session.history]
         prompt = task_reviewer_agent.task_review_prompt(
-            plan.path,
-            plan.state,
+            plan_target,
+            state_target,
             evidence_target=evidence_target,
             done=current,
-            total=current_total or total,
+            total=current_total or total_now,
             evidence=_run_evidence(messages),
             goal=goal,
         )
         reviewer = ChatSession(
             client,
             agent,
-            on_loop=_print_loop if show_loop else None,
-            on_message=_message_observer(show_loop),
+            on_loop=on_loop if on_loop is not None else (_print_loop if show_loop else None),
+            on_message=(
+                on_message
+                if on_message is not None
+                else _message_observer(show_loop)
+            ),
             on_compaction_event=_print_compaction_event,
+            journal=_review_journal(journal, label),
+            control=control,
         )
         run = _review_turn(
             reviewer,
             prompt,
             label=label,
             fields=_task_review_fields(settings),
-            banner=f"task review: {current}/{current_total or total} steps ticked",
+            banner=banner,
         )
         _report(run)
         phases.append((label, run))
+        if not has_plan or plan is None:
+            print(f"task review ({label}) done: {run.status.value}")
+            # No checklist to verify: a single audit pass is the whole review.
+            return True, run
         after, total_after = checklist_status(sandbox, plan.state)
         changed = after - current
         print(
@@ -1616,6 +1996,7 @@ def _task_review(
         and review_run.status is RunStatus.COMPLETED
         and fix_mode
         and not complete
+        and not stopped()
         and round_number < rounds_left
     ):
         round_number += 1
@@ -1639,17 +2020,98 @@ def _task_review(
             break
         complete, review_run = review(f"review-{round_number + 1}")
 
-    if session is not None and (
-        review_run.status is not RunStatus.COMPLETED or needs_reconcile
+    if (
+        session is not None
+        and has_plan
+        and plan is not None
+        and not stopped()
+        and (review_run.status is not RunStatus.COMPLETED or needs_reconcile)
     ):
         # The audit failed (or a fix turn aborted): recover whatever ticks are provable.
         reconciled = _reconcile(session, settings, plan, task_root=task_root, fields=fields)
         if reconciled is not None:
             phases.append(("reconcile", reconciled))
 
-    after, total_after = checklist_status(sandbox, plan.state)
+    if has_plan and plan is not None:
+        after, total_after = checklist_status(sandbox, plan.state)
+    else:
+        after, total_after = 0, 0
     LOGGER.info("plan task review done=%d/%d", after, total_after)
     return phases
+
+
+def _review_journal(
+    journal: Callable[[Mapping[str, Any]], None] | None, label: str
+) -> Callable[[Mapping[str, Any]], None] | None:
+    """Tag the reviewer's own turns with ``meta.scope`` and mirror them as transcript.
+
+    An existing ``meta.kind`` (a guard notice) is preserved; only the scope and the
+    review label are added, so the UI can group the turns as reviewer activity.
+    """
+    if journal is None:
+        return None
+
+    def append(entry: Mapping[str, Any]) -> None:
+        meta = dict(entry.get("meta") or {})
+        meta["scope"] = REVIEWER_SCOPE
+        meta["label"] = label
+        journal({**entry, "meta": meta})
+
+    return append
+
+
+def _journal_answer(
+    journal: Callable[[Mapping[str, Any]], None] | None, run: RunResult | None
+) -> None:
+    """Mirror one agent's final answer into the transcript (the tool loop journals
+    only its tool turns), so a task's journal is a complete conversation."""
+    if journal is None or run is None or run.text is None:
+        return
+    journal({"role": "assistant", "content": run.text})
+
+
+def _journal_verdict(
+    journal: Callable[[Mapping[str, Any]], None] | None,
+    phases: Sequence[tuple[str, RunResult]],
+) -> None:
+    """Mirror the closing audit's answers into the transcript, like the web runner.
+
+    The reviewer's own tool turns stream with ``meta.scope``; this adds its final
+    prose (and a deterministic reconciliation) with the same labels the web runner
+    uses, so the journal reads as one transcript whichever entry point ran it.
+    """
+    if journal is None:
+        return
+    for label, run in phases:
+        text = run.text or ""
+        if not text.strip():
+            continue
+        kind = "reconcile" if label == "reconcile" else "task_review"
+        meta: dict[str, Any] = {"kind": kind, "label": label}
+        if kind == "task_review":
+            meta["scope"] = REVIEWER_SCOPE
+        journal({"role": "assistant", "content": text, "meta": meta})
+
+
+def _record_run_totals(
+    record_fields: dict[str, Any], results: Sequence[RunResult | None]
+) -> None:
+    """Write the run-wide totals into the invocation record's ``fields`` (web parity).
+
+    ``usage`` sums every phase's tokens, ``tool_calls_made`` counts the whole run and
+    ``iterations`` is the last phase's turn count — the numbers the status strip shows.
+    """
+    usage: dict[str, int] = {}
+    calls = 0
+    iterations = 0
+    for result in results:
+        if result is None:
+            continue
+        for key, value in token_totals(result.usage).items():
+            usage[key] = usage.get(key, 0) + value
+        calls += max(0, int(result.tool_calls_made or 0))
+        iterations = int(result.iterations or 0)
+    record_fields.update(usage=usage, tool_calls_made=calls, iterations=iterations)
 
 
 def _report_total(phases: list[tuple[str, RunResult]]) -> None:
@@ -1678,6 +2140,26 @@ def _checkpoint_observer(
         store.record_checkpoint(text)
 
     return record
+
+
+def _with_checkpoint_summary(
+    *observers: Callable[[str], None] | None,
+) -> Callable[[str], None] | None:
+    """Fan one compaction summary out to every observer; none may break the run."""
+    callbacks = [observer for observer in observers if observer is not None]
+    if not callbacks:
+        return None
+
+    def summary(text: str) -> None:
+        for observer in callbacks:
+            try:
+                observer(text)
+            except Exception as exc:  # noqa: BLE001 - observers must never break the run
+                LOGGER.warning(
+                    "checkpoint summary observer failed: %s: %s", type(exc).__name__, exc
+                )
+
+    return summary
 
 
 def _journal_observer(
@@ -1746,6 +2228,84 @@ def _goal_source(settings: Settings) -> str:
     return "resume" if _resume_requested(settings) else "unknown"
 
 
+def _plan_progress_pair(
+    settings: Settings, plan: planner.Plan | None, task_root: Any
+) -> tuple[int, int] | None:
+    """``(done, total)`` checklist counts for the summary, or ``None`` without a plan."""
+    if plan is None:
+        return None
+    try:
+        sandbox = _plan_sandbox(settings, task_root)
+        done, total, _ = planner.plan_progress(sandbox, plan.state)
+    except (OSError, ValueError):
+        return None
+    return (done, total) if total else None
+
+
+def _completion_summary(
+    settings: Settings,
+    run: RunResult | None,
+    *,
+    goal: str = "",
+    plan: planner.Plan | None = None,
+    task_root: Any = None,
+    error: str = "",
+    notifier: notify.Notifier | None,
+) -> str:
+    """A short what-was-done summary for the completion notice (see ``agents.summary``).
+
+    Only a completed run whose completion notice would actually be delivered asks the
+    summarizer; otherwise — or when that call fails — the run's own final report (or
+    error) is the fallback. It runs on its own context, so asking never changes the
+    executor's conversation or the transcript, and it never fails the run.
+    """
+    final_text = (run.text or "") if run is not None else ""
+    run_error = ((run.error or "") if run is not None else "") or error
+    status = run.status.value if run is not None else "failed"
+    fallback = (final_text or run_error or "").strip()
+    if run is None or run.status is not RunStatus.COMPLETED:
+        return fallback
+    if notifier is None or not notifier.enabled_for(notify.EVENT_COMPLETION):
+        return fallback
+    try:
+        return summary_agent.completion_summary(
+            settings,
+            status=status,
+            goal=goal,
+            final_text=final_text,
+            plan_text=plan.text if plan is not None else "",
+            progress=_plan_progress_pair(settings, plan, task_root),
+            error=run_error,
+        )
+    except Exception as exc:  # noqa: BLE001 - a summary must never fail the run
+        LOGGER.warning("completion summary failed (%s); using the final report", exc)
+        return fallback
+
+
+def _plan_only_summary(
+    settings: Settings,
+    plan_run: RunResult | None,
+    plan: planner.Plan | None,
+    *,
+    goal: str,
+    task_root: Any,
+    notifier: notify.Notifier | None,
+) -> str:
+    """The completion summary of a plan-only run: the planner's own answer is the work."""
+    run = plan_run or RunResult(
+        status=RunStatus.COMPLETED,
+        text=(plan.text if plan is not None else ""),
+    )
+    return _completion_summary(
+        settings,
+        run,
+        goal=goal,
+        plan=plan,
+        task_root=task_root,
+        notifier=notifier,
+    )
+
+
 def _run_goal(
     settings: Settings, fields: dict[str, Any], *, notifier: notify.Notifier | None = None
 ) -> int:
@@ -1810,14 +2370,17 @@ def _run_goal(
     )
     record_fields: dict[str, Any] = {}
     status = "aborted"
+    summary = ""
     try:
         memory_store = (
             MemoryStore(
-                container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir)
+                container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
             )
             if settings.llm_agent_tools
             else None
         )
+        global_memory = _global_memory(settings)
+        skills = _skills(settings)
         compaction = _checkpoint_observer(memory_store)
         notes: list[str] = ["Re-read files rather than reasoning from memory."]
         if memory_store is not None:
@@ -1832,11 +2395,17 @@ def _run_goal(
             prior_runs[-1] if prior_runs else None
         )
 
-        # Resume continues the task it points at: reuse the plan it already has, or
-        # regenerate it only when --replan is set. A plain --resume never invents a
-        # second plan, whatever the plan mode says.
+        # Resume revises the task's plan when --replan is set or the plan mode asks for
+        # planning (only/auto), using the existing plan, the prior conversation and the
+        # new goal as the base; otherwise it reuses the plan as-is. A fresh task always
+        # plans from scratch for only/auto.
+        plan_history = ""
         if resume:
             evidence_messages = read_journal(container_sandbox, journal_directory)
+            plan_history = planner.conversation_digest(
+                evidence_messages,
+                total_chars=workspace_settings.llm_agent_plan_history_chars,
+            )
             plan = _load_existing_plan(
                 workspace_settings,
                 task_root=layout.storage,
@@ -1844,28 +2413,51 @@ def _run_goal(
             )
             if plan is not None:
                 plan.state = planner.plan_state_path(plan.path)
-                if replan:
+                if replan or mode in ("only", "auto"):
                     base = plan
-                    plan_run, plan = _plan_phase(
+                    plan_run, revised_plan = _plan_phase(
                         workspace_settings,
                         goal,
                         report_text=mode == "only",
                         task_root=layout.storage,
                         target=base.path,
                         base=base,
+                        history=plan_history,
+                        global_memory=global_memory,
+                        skills=skills,
+                        journal=journal.append if journal is not None else None,
                     )
-                    if plan is None:
+                    if revised_plan is None:
                         # Planning failed: the existing plan is still valid, so keep it.
-                        LOGGER.warning("replan failed; continuing with the existing plan")
+                        LOGGER.warning(
+                            "plan revision failed; continuing with the existing plan"
+                        )
                         plan = base
-                    if workspace_settings.llm_agent_plan_interactive:
-                        plan = _interactive_plan_refinement(
+                    else:
+                        plan = revised_plan
+                        refined_plan = None
+                        if workspace_settings.llm_agent_plan_interactive:
+                            refined_plan = _interactive_plan_refinement(
+                                workspace_settings,
+                                goal,
+                                plan,
+                                task_root=layout.storage,
+                                report_text=mode == "only",
+                                global_memory=global_memory,
+                                skills=skills,
+                                journal=journal.append if journal is not None else None,
+                            )
+                            if refined_plan is not None:
+                                plan = refined_plan
+                        _record_plan_summary(
                             workspace_settings,
+                            journal.append if journal is not None else None,
                             goal,
                             plan,
-                            task_root=layout.storage,
-                            report_text=mode == "only",
-                        ) or plan
+                            revised=True,
+                            history=plan_history,
+                            previous_plan=base.text,
+                        )
                     if mode == "only":
                         state = planner.plan_state_path(plan.path)
                         bind_plan_to_manifest(layout, plan.path, state)
@@ -1874,12 +2466,17 @@ def _run_goal(
                             f"task {layout.task_id}; resume it later with: "
                             f"--resume --task-id {layout.task_id}"
                         )
+                        summary = _plan_only_summary(
+                            workspace_settings,
+                            plan_run,
+                            plan,
+                            goal=goal,
+                            task_root=layout.storage,
+                            notifier=notifier,
+                        )
+                        _record_run_totals(record_fields, [plan_run])
                         status = "completed"
                         return 0
-                elif mode in ("only", "auto"):
-                    LOGGER.warning(
-                        "plan mode %s ignored while resuming: reusing the existing plan", mode
-                    )
             else:
                 # No plan to resume: an explicit --replan has nothing to regenerate.
                 if replan:
@@ -1914,18 +2511,21 @@ def _run_goal(
                     )
                     status = "failed"
                     return 2
+                session = build_session(
+                    workspace_settings,
+                    journal=journal.append if journal is not None else None,
+                    memory_store=memory_store,
+                    global_memory=global_memory,
+                    skills=skills,
+                    on_compaction=compaction,
+                    context_notes=tuple(notes),
+                    task_root=layout.storage,
+                    runtime_root=layout.runtime,
+                    goal=goal,
+                    notifier=notifier,
+                )
                 run = _turn(
-                    build_session(
-                        workspace_settings,
-                        journal=journal.append if journal is not None else None,
-                        memory_store=memory_store,
-                        on_compaction=compaction,
-                        context_notes=tuple(notes),
-                        task_root=layout.storage,
-                        runtime_root=layout.runtime,
-                        goal=goal,
-                        notifier=notifier,
-                    ),
+                    session,
                     _first_turn(
                         goal,
                         resume=resume,
@@ -1939,6 +2539,36 @@ def _run_goal(
                     fields=fields,
                 )
                 _report(run)
+                _journal_answer(journal.append if journal is not None else None, run)
+                # A reviewer can audit a plan-less task against its goal: with the
+                # task reviewer on, the closing audit runs here exactly like the web
+                # runner's (the deterministic reconciliation needs a plan).
+                plan_phases: list[tuple[str, RunResult]] = []
+                if (
+                    run.status is RunStatus.COMPLETED
+                    and workspace_settings.llm_agent_task_reviewer_mode != "off"
+                ):
+                    plan_phases = _task_review(
+                        session,
+                        workspace_settings,
+                        None,
+                        task_root=layout.storage,
+                        fields=fields,
+                        memory_store=memory_store,
+                        global_memory=global_memory,
+                        skills=skills,
+                        evidence_messages=evidence_messages,
+                        goal=goal,
+                        journal=journal.append if journal is not None else None,
+                    )
+                    _journal_verdict(journal.append if journal is not None else None, plan_phases)
+                    phases: list[tuple[str, RunResult]] = [("goal", run), *plan_phases]
+                    if len(phases) > 1:
+                        _report_total(phases)
+                _record_run_totals(record_fields, [run, *[item for _, item in plan_phases]])
+                summary = _completion_summary(
+                    workspace_settings, run, goal=goal, notifier=notifier
+                )
                 status = run.status.value
                 return 0 if run.status is RunStatus.COMPLETED else 1
             if mode in ("only", "auto"):
@@ -1951,15 +2581,40 @@ def _run_goal(
                     goal,
                     report_text=mode == "only",
                     task_root=layout.storage,
+                    history=plan_history,
+                    global_memory=global_memory,
+                    skills=skills,
+                    journal=journal.append if journal is not None else None,
                 )
+                draft_plan = plan
+                refined_plan = None
                 if plan is not None and workspace_settings.llm_agent_plan_interactive:
-                    plan = _interactive_plan_refinement(
+                    refined_plan = _interactive_plan_refinement(
                         workspace_settings,
                         goal,
                         plan,
                         task_root=layout.storage,
                         report_text=mode == "only",
-                    ) or plan
+                        global_memory=global_memory,
+                        skills=skills,
+                        journal=journal.append if journal is not None else None,
+                    )
+                    if refined_plan is not None:
+                        plan = refined_plan
+                if plan is not None:
+                    _record_plan_summary(
+                        workspace_settings,
+                        journal.append if journal is not None else None,
+                        goal,
+                        plan,
+                        revised=refined_plan is not None,
+                        history=plan_history,
+                        previous_plan=(
+                            draft_plan.text
+                            if draft_plan is not None and refined_plan is not None
+                            else ""
+                        ),
+                    )
                 if mode == "only":
                     if plan is None:
                         status = "failed"
@@ -1971,6 +2626,15 @@ def _run_goal(
                         f"task {layout.task_id}; resume it later with: "
                         f"--resume --task-id {layout.task_id}"
                     )
+                    summary = _plan_only_summary(
+                        workspace_settings,
+                        plan_run,
+                        plan,
+                        goal=goal,
+                        task_root=layout.storage,
+                        notifier=notifier,
+                    )
+                    _record_run_totals(record_fields, [plan_run])
                     status = "completed"
                     return 0
 
@@ -2002,6 +2666,8 @@ def _run_goal(
             context_notes=tuple(notes),
             journal=journal.append if journal is not None else None,
             memory_store=memory_store,
+            global_memory=global_memory,
+            skills=skills,
             on_compaction=compaction,
             task_root=layout.storage,
             runtime_root=layout.runtime,
@@ -2023,15 +2689,17 @@ def _run_goal(
             fields=fields,
         )
         _report(run)
+        _journal_answer(journal.append if journal is not None else None, run)
 
         plan_phases: list[tuple[str, RunResult]] = []
-        if plan is not None and run.status is RunStatus.COMPLETED:
+        if run.status is RunStatus.COMPLETED:
             if workspace_settings.llm_agent_task_reviewer_mode == "off":
-                reconciled = _reconcile(
-                    session, workspace_settings, plan, task_root=layout.storage, fields=fields
-                )
-                if reconciled is not None:
-                    plan_phases.append(("reconcile", reconciled))
+                if plan is not None:
+                    reconciled = _reconcile(
+                        session, workspace_settings, plan, task_root=layout.storage, fields=fields
+                    )
+                    if reconciled is not None:
+                        plan_phases.append(("reconcile", reconciled))
             else:
                 plan_phases = _task_review(
                     session,
@@ -2040,9 +2708,13 @@ def _run_goal(
                     task_root=layout.storage,
                     fields=fields,
                     memory_store=memory_store,
+                    global_memory=global_memory,
+                    skills=skills,
                     evidence_messages=evidence_messages,
                     goal=goal,
+                    journal=journal.append if journal is not None else None,
                 )
+        _journal_verdict(journal.append if journal is not None else None, plan_phases)
 
         if plan is not None:
             _report_plan_status(workspace_settings, plan, task_root=layout.storage)
@@ -2054,7 +2726,16 @@ def _run_goal(
         phases.extend(plan_phases)
         if len(phases) > 1:
             _report_total(phases)
+        _record_run_totals(record_fields, [result for _, result in phases])
 
+        summary = _completion_summary(
+            workspace_settings,
+            run,
+            goal=goal,
+            plan=plan,
+            task_root=layout.storage,
+            notifier=notifier,
+        )
         status = run.status.value
         return 0 if run.status is RunStatus.COMPLETED else 1
     finally:
@@ -2065,7 +2746,9 @@ def _run_goal(
         if notifier is not None:
             # One desktop outcome notice per run, whatever ended it.
             notifier.notify(
-                notify.outcome_message(layout.task_id, status, time.monotonic() - started)
+                notify.outcome_message(
+                    layout.task_id, status, time.monotonic() - started, summary
+                )
             )
 
 
@@ -2105,29 +2788,24 @@ def _review_only(
         fields={**fields, "review_only": True, "task_reviewer_mode": gated},
     )
     status = "aborted"
+    summary = ""
+    journal: Journal | None = None
+    record_fields: dict[str, Any] = {}
     try:
         plan = _load_existing_plan(
             workspace_settings,
             task_root=layout.storage,
             target=manifest.plan_file if manifest is not None else "",
         )
-        if plan is None:
-            status = "failed"
-            return 2
-        plan.state = planner.plan_state_path(plan.path)
-
         sandbox = _plan_sandbox(workspace_settings, layout.storage)
-        _done, total, _ = planner.plan_progress(sandbox, plan.state)
-        if not total:
-            print(
-                f"error: no plan state with steps for task {layout.task_id!r} ({plan.state!r})",
-                file=sys.stderr,
+        if plan is not None:
+            plan.state = planner.plan_state_path(plan.path)
+            print(f"plan state {plan.state}")
+            _report_plan_status(workspace_settings, plan, task_root=layout.storage)
+        else:
+            LOGGER.info(
+                "task %s has no plan; reviewing against the goal and journals", layout.task_id
             )
-            status = "failed"
-            return 2
-
-        print(f"plan state {plan.state}")
-        _report_plan_status(workspace_settings, plan, task_root=layout.storage)
 
         container_sandbox = PathSandbox(settings.llm_agent_dir)
         journal_directory = (
@@ -2136,31 +2814,53 @@ def _review_only(
             else ""
         )
         evidence_messages = read_journal(container_sandbox, journal_directory)
+        # A review-only run journals its own reviewer turns too, so the audit shows
+        # up in the task's transcript (web) alongside the executor's earlier work.
+        journal = _journal_observer(
+            container_sandbox,
+            journal_directory,
+            run_id=record.run_id,
+            task_id=layout.task_id,
+        )
+        journal_append = journal.append if journal is not None else None
         memory_store = (
             MemoryStore(
-                container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir)
+                container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
             )
             if settings.llm_agent_tools
             else None
         )
+        global_memory = _global_memory(settings)
+        skills = _skills(settings)
 
         session: ChatSession | None = None
         if settings.llm_agent_task_reviewer_mode == "fix":
             # Fix mode needs an executor to continue the work: build one without the goal
             # turn, so the reviewer's feedback lands on a session that has the plan in view.
-            done, total, next_step = planner.plan_progress(sandbox, plan.state)
-            session = build_session(
-                workspace_settings,
-                extra_instructions=planner.plan_instructions(
+            extra_instructions = ""
+            protected: tuple[str, ...] = ()
+            state_target = ""
+            context_notes: tuple[str, ...] = ()
+            if plan is not None:
+                done, total, next_step = planner.plan_progress(sandbox, plan.state)
+                extra_instructions = planner.plan_instructions(
                     plan.path, plan.state, done=done, total=total, next_step=next_step
-                ),
-                protected_paths=(plan.state,),
-                state_target=plan.state,
-                context_notes=(
+                )
+                protected = (plan.state,)
+                state_target = plan.state
+                context_notes = (
                     f"Authoritative plan: {plan.path}",
                     f"Live progress: {plan.state}",
-                ),
+                )
+            session = build_session(
+                workspace_settings,
+                extra_instructions=extra_instructions,
+                protected_paths=protected,
+                state_target=state_target,
+                context_notes=context_notes,
                 memory_store=memory_store,
+                global_memory=global_memory,
+                skills=skills,
                 task_root=layout.storage,
                 runtime_root=layout.runtime,
                 goal=goal,
@@ -2174,22 +2874,40 @@ def _review_only(
             task_root=layout.storage,
             fields=fields,
             memory_store=memory_store,
+            global_memory=global_memory,
+            skills=skills,
             evidence_messages=evidence_messages,
             goal=goal,
+            journal=journal_append,
         )
+        _journal_verdict(journal_append, phases)
+        _record_run_totals(record_fields, [result for _, result in phases])
 
-        _report_plan_status(workspace_settings, plan, task_root=layout.storage)
+        if plan is not None:
+            _report_plan_status(workspace_settings, plan, task_root=layout.storage)
         if not phases:
             status = "failed"
             return 1
         status = phases[-1][1].status.value
+        summary = _completion_summary(
+            workspace_settings,
+            phases[-1][1],
+            goal=goal,
+            plan=plan,
+            task_root=layout.storage,
+            notifier=notifier,
+        )
         return 0 if phases[-1][1].status is RunStatus.COMPLETED else 1
     finally:
-        run_log.finish_record(record, status=status)
+        if journal is not None:
+            journal.finish(status)
+        run_log.finish_record(record, status=status, fields=record_fields)
         update_task_manifest(layout, latest_run=record.run_id)
         if notifier is not None:
             notifier.notify(
-                notify.outcome_message(layout.task_id, status, time.monotonic() - started)
+                notify.outcome_message(
+                    layout.task_id, status, time.monotonic() - started, summary
+                )
             )
 
 
@@ -2323,11 +3041,13 @@ def main() -> int:
         )
         memory_store = (
             MemoryStore(
-                container_sandbox, runtime_relative(layout, settings.llm_agent_memory_dir)
+                container_sandbox, runtime_relative(layout, settings.llm_agent_task_memory_dir)
             )
             if settings.llm_agent_tools
             else None
         )
+        global_memory = _global_memory(settings)
+        skills = _skills(settings)
         status = "aborted"
         try:
             code = _interactive(
@@ -2335,10 +3055,14 @@ def main() -> int:
                     workspace_settings,
                     journal=journal.append if journal is not None else None,
                     memory_store=memory_store,
+                    global_memory=global_memory,
+                    skills=skills,
                     on_compaction=_checkpoint_observer(memory_store),
                     task_root=layout.storage,
                     runtime_root=layout.runtime,
-                    goal=goal,
+                    # The goal drives auto-recall; empty uses the stable-profile fallback
+                    # instead of the synthetic "interactive" placeholder.
+                    goal=goal_text or "",
                     notifier=notifier,
                 ),
                 fields=fields,

@@ -35,6 +35,7 @@ from litellm.utils import token_counter
 from client.images import image_part
 from client.context import (
     Composition,
+    PromptUsage,
     compact_history,
     estimate_request,
     hard_limit_exceeded,
@@ -44,7 +45,9 @@ from client.tool_loop import (
     Compaction,
     FinalTurn,
     LoopProgress,
+    LoopState,
     MessageCallback,
+    RunControl,
     ToolLoopLimits,
     TurnValidator,
     run_tool_loop,
@@ -450,6 +453,9 @@ class LLMClient:
         on_compaction: Callable[[str], None] | None = None,
         on_compaction_event: Callable[[Compaction], None] | None = None,
         context_notes: Sequence[str] = (),
+        control: RunControl | None = None,
+        carry: LoopState | None = None,
+        prompt_usage: PromptUsage | None = None,
         **overrides: Any,
     ) -> LLMResult:
         """Run one turn, or a guarded tool loop when ``handlers`` is given.
@@ -489,9 +495,15 @@ class LLMClient:
         if payload.get("stream"):
             raise ValueError("complete() is non-streaming; use stream() instead")
 
-        if handlers is None and (validate_turn is not None or final_turn is not None):
+        if handlers is None and (
+            validate_turn is not None
+            or final_turn is not None
+            or control is not None
+            or carry is not None
+        ):
             raise ValueError(
-                "validate_turn/final_turn require handlers=; they only apply to the tool loop"
+                "validate_turn/final_turn/control/carry require handlers=; "
+                "they only apply to the tool loop"
             )
 
         prepared = self._prepare_messages(messages, system, images)
@@ -536,6 +548,9 @@ class LLMClient:
             context_notes=context_notes,
             initial_compaction=initial_compaction,
             on_compaction_event=on_compaction_event,
+            control=control,
+            carry=carry,
+            prompt_usage=prompt_usage,
         )
         result.compactions += pre_compactions
         return result
@@ -581,6 +596,9 @@ class LLMClient:
         context_notes: Sequence[str] = (),
         initial_compaction: Compaction | None = None,
         on_compaction_event: Callable[[Compaction], None] | None = None,
+        control: RunControl | None = None,
+        carry: LoopState | None = None,
+        prompt_usage: PromptUsage | None = None,
     ) -> LLMResult:
         """Resolve the guard limits and hand control to :mod:`client.tool_loop`."""
         self._validate_tools(tools, handlers)
@@ -627,6 +645,9 @@ class LLMClient:
             ),
             initial_compaction=initial_compaction,
             on_compaction_event=on_compaction_event,
+            control=control,
+            carry=carry,
+            prompt_usage=prompt_usage,
         )
 
     def _prepare_messages(

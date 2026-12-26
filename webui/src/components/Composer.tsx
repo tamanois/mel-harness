@@ -1,0 +1,278 @@
+/** The always-live composer — one box, many states:
+ *  - draft (no task yet): send creates the task + first run;
+ *  - idle task: send creates a resumed run;
+ *  - running run: send injects into the next turn boundary;
+ *  - paused run: send injects and auto-resumes;
+ *  while a run executes, the send button becomes Stop.
+ *  Enter sends, Shift+Enter makes a newline; the textarea auto-grows.
+ *  Files attach through the paperclip, drag-and-drop or paste; each one uploads
+ *  immediately and its staged id rides the send. */
+
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import { uploadAttachment, type AttachmentInfo } from "../api";
+import { formatBytes } from "../format";
+import { ModeChip } from "./ModeChip";
+import { useRunOptions, type RunOptions } from "../runOptions";
+
+interface PendingAttachment {
+  key: number;
+  name: string;
+  size: number;
+  /** The staged upload once it finished; absent while uploading or after an error. */
+  info?: AttachmentInfo;
+  error?: string;
+}
+
+export function Composer({
+  mode,
+  running = false,
+  stopping = false,
+  disabled = false,
+  onSubmit,
+  onInject,
+  onStop,
+}: {
+  /** What an empty-or-text send targets — derived by the shell. */
+  mode: "create" | "resume" | "inject" | "inject-resume";
+  /** A run is executing: an empty box turns the button into Stop. */
+  running?: boolean;
+  /** A stop is already in flight. */
+  stopping?: boolean;
+  disabled?: boolean;
+  onSubmit: (goal: string, options: RunOptions, attachments: AttachmentInfo[]) => void;
+  onInject: (text: string, attachments: AttachmentInfo[]) => void;
+  onStop: () => void;
+}) {
+  const [text, setText] = useState("");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  // The mode overrides are a browser-wide persisted preference, not per-component.
+  const options = useRunOptions();
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const nextKey = useRef(1);
+
+  // Auto-grow: fit content up to the CSS max-height.
+  useEffect(() => {
+    const node = areaRef.current;
+    if (!node) return;
+    node.style.height = "auto";
+    node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
+  }, [text]);
+
+  const injecting = mode === "inject" || mode === "inject-resume";
+  const uploading = attachments.some((item) => !item.info && !item.error);
+  const ready = attachments
+    .filter((item): item is PendingAttachment & { info: AttachmentInfo } => Boolean(item.info))
+    .map((item) => item.info);
+  // While a run executes an EMPTY box (and no attachments) is the Stop gesture;
+  // with text or a file the button sends (injects) instead.
+  const showStop = running && !stopping && !text.trim() && attachments.length === 0;
+
+  function addFiles(files: File[]) {
+    if (disabled || stopping) return;
+    for (const file of files) {
+      const key = nextKey.current++;
+      setAttachments((current) => [
+        ...current,
+        { key, name: file.name || "file", size: file.size },
+      ]);
+      void uploadAttachment(file)
+        .then((info) => {
+          setAttachments((current) =>
+            current.map((item) =>
+              item.key === key
+                ? { ...item, name: info.name, size: info.size, info }
+                : item,
+            ),
+          );
+        })
+        .catch((error: unknown) => {
+          setAttachments((current) =>
+            current.map((item) =>
+              item.key === key
+                ? {
+                    ...item,
+                    error: error instanceof Error ? error.message : String(error),
+                  }
+                : item,
+            ),
+          );
+        });
+    }
+  }
+
+  function onPickFiles(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
+    // Reset so picking the same file again fires a change event.
+    event.target.value = "";
+    addFiles(files);
+  }
+
+  function onDragOver(event: DragEvent<HTMLDivElement>) {
+    if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>) {
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (!files.length) return;
+    event.preventDefault();
+    addFiles(files);
+  }
+
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const files = Array.from(event.clipboardData.files ?? []);
+    if (!files.length) return;
+    event.preventDefault();
+    addFiles(files);
+  }
+
+  function removeAttachment(key: number) {
+    setAttachments((current) => current.filter((item) => item.key !== key));
+  }
+
+  function submit() {
+    const trimmed = text.trim();
+    if (disabled || stopping || uploading) return;
+    if (!trimmed && ready.length === 0) {
+      // Empty box while a run executes: that's the Stop gesture.
+      if (running) onStop();
+      return;
+    }
+    const sent = [...ready];
+    if (injecting) {
+      onInject(trimmed, sent);
+    } else {
+      onSubmit(trimmed, options, sent);
+    }
+    setText("");
+    setAttachments([]);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      submit();
+    }
+  }
+
+  return (
+    <div
+      className="composer"
+      data-testid="composer"
+      data-mode={mode}
+      data-running={running}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+    >
+      <ModeChip />
+      {attachments.length > 0 && (
+        <div className="composer-attachments" data-testid="composer-attachments">
+          {attachments.map((item) => (
+            <span
+              key={item.key}
+              className={`attachment-chip${item.error ? " attachment-chip-error" : ""}`}
+              data-testid="composer-attachment"
+              data-state={item.info ? "ready" : item.error ? "error" : "uploading"}
+              title={item.error ? item.error : item.name}
+            >
+              <span className="attachment-name">{item.name}</span>
+              <span className="attachment-size">
+                {item.error ? "upload failed" : formatBytes(item.size)}
+              </span>
+              <button
+                type="button"
+                className="attachment-remove"
+                data-testid="composer-attachment-remove"
+                aria-label={`Remove ${item.name}`}
+                onClick={() => removeAttachment(item.key)}
+              >
+                ✕
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="composer-row">
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          hidden
+          data-testid="composer-file-input"
+          onChange={onPickFiles}
+        />
+        <button
+          type="button"
+          className="composer-attach"
+          data-testid="composer-attach"
+          aria-label="Attach files"
+          title="Attach files"
+          disabled={disabled || stopping}
+          onClick={() => fileRef.current?.click()}
+        >
+          📎
+        </button>
+        <textarea
+          ref={areaRef}
+          aria-label="Message"
+          data-testid="composer-input"
+          placeholder={
+            mode === "inject-resume"
+              ? "Message the paused agent…"
+              : running
+                ? "Message the running agent…"
+                : mode === "create"
+                  ? "Describe the task…"
+                  : "Continue the conversation…"
+          }
+          value={text}
+          disabled={disabled}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={onKeyDown}
+          onPaste={onPaste}
+          rows={1}
+        />
+        {showStop ? (
+          <button
+            type="button"
+            className="danger"
+            data-testid="composer-stop"
+            onClick={onStop}
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="primary"
+            data-testid="composer-submit"
+            disabled={
+              disabled || stopping || uploading || (!text.trim() && ready.length === 0)
+            }
+            onClick={submit}
+          >
+            {stopping ? "Stopping…" : "Send"}
+          </button>
+        )}
+      </div>
+      {stopping && (
+        <span className="composer-note" data-testid="composer-note">
+          stopping at the next turn boundary — your snapshot is being saved…
+        </span>
+      )}
+      {!stopping && (running || mode === "inject-resume") && attachments.length === 0 && (
+        <span className="composer-note" data-testid="composer-stop-hint">
+          empty box + Enter stops the run
+        </span>
+      )}
+    </div>
+  );
+}

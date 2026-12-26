@@ -22,15 +22,26 @@ LOGGER = logging.getLogger(__name__)
 MAX_SEND_BYTES = 48 * 1024 * 1024
 CAPTION_MAX_CHARS = 1024
 
+#: Prompt fragment for ``send_file_to_user``. It travels as an Agent tool fragment,
+#: so a run that disables the tool never receives this text. Delivery on explicit
+#: request only.
+TELEGRAM_DELIVERY_INSTRUCTIONS = (
+    "When and only when the user explicitly asks for a file, report or artifact, call "
+    "send_file_to_user with its workspace path (or .task/... path) and a short caption; "
+    "never send logs, credentials or files that may contain secrets, and never more than "
+    "what was asked. The user is told the file arrived; do not paste its contents into your "
+    "reply as well."
+)
+
 TELEGRAM_SEND_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "send_file_to_user",
         "description": (
             "Deliver one existing file to the user over Telegram. Use ONLY when the user "
-            "explicitly asked for a report, data file or an existing artifact to be sent; "
-            "never send logs or anything that may contain secrets. Give the workspace path "
-            "(or a .task/... path); attach a short caption explaining what the file is."
+            "explicitly asked for a report, data file or artifact; never send logs or "
+            "anything that may contain secrets. Give the workspace path (or a .task/... "
+            "path); attach a short caption explaining the file."
         ),
         "parameters": {
             "type": "object",

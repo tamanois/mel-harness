@@ -10,6 +10,7 @@ from unittest import mock
 from agents import computer_subagent
 from core.config import Settings
 from tools.spec import ToolSet, ToolSpec
+from tests import support
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -20,7 +21,7 @@ def _settings(**overrides: Any) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 def _toolset(*names: str) -> ToolSet:
@@ -108,6 +109,24 @@ class BuildComputerSubagentTests(unittest.TestCase):
         names = [tool["function"]["name"] for tool in agent.tools or []]
         self.assertIn("get_window_state", names)
         self.assertIn("describe_image", names)
+        self.assertEqual(
+            agent.instructions,
+            computer_subagent.COMPUTER_SUBAGENT_INSTRUCTIONS_MANUAL
+            + "\n\n"
+            + computer_subagent.COMPUTER_SUBAGENT_TOOL_INSTRUCTIONS_MANUAL["describe_image"],
+        )
+
+    def test_disabling_describe_image_removes_its_manual_prompt(self) -> None:
+        agent = computer_subagent.build_computer_subagent(
+            _settings(
+                llm_agent_computer_auto_describe=False,
+                llm_agent_tool_disabled="describe_image",
+            ),
+            candidates=self._candidates(),
+        )
+
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+        self.assertNotIn("describe_image", names)
         self.assertEqual(
             agent.instructions, computer_subagent.COMPUTER_SUBAGENT_INSTRUCTIONS_MANUAL
         )

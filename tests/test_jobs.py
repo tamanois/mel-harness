@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import time
 import unittest
@@ -46,7 +45,7 @@ class JobRegistryTests(unittest.TestCase):
         self.fail(f"job {job_id} did not finish within {timeout}s")
 
     def test_start_then_read_reports_output_and_exit_code(self) -> None:
-        job_id = self._start(f"{sys.executable} -c \"print('hello')\"")
+        job_id = self._start("printf 'hello\\n'")
 
         output = self._read_until_done(job_id)
         result = self.registry.read(
@@ -59,9 +58,7 @@ class JobRegistryTests(unittest.TestCase):
         self.assertEqual(result["next_offset"], len("hello\n"))
 
     def test_read_does_not_repeat_old_output(self) -> None:
-        job_id = self._start(
-            f"{sys.executable} -c \"print('first'); import time; time.sleep(0.3); print('second')\""
-        )
+        job_id = self._start("printf 'first\\n'; sleep 0.15; printf 'second\\n'")
 
         first = self.registry.read(
             job_id, 0, 5, default_timeout=5, max_output_chars=100
@@ -84,9 +81,7 @@ class JobRegistryTests(unittest.TestCase):
         self.addCleanup(registry.stop_all)
         _, cwd = self.sandbox.resolve(".")
         job_id = str(
-            registry.start(f"{sys.executable} -c \"print('abcdefghij')\"", "test", ".", cwd)[
-                "job_id"
-            ]
+            registry.start("printf 'abcdefghij\\n'", "test", ".", cwd)["job_id"]
         )
 
         deadline = time.monotonic() + 10

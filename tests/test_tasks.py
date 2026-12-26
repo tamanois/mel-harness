@@ -26,6 +26,7 @@ from agents.tasks import (
     write_task_manifest,
 )
 from core.config import Settings
+from tests import support
 from tools.files import FileTools
 from tools.files.operations import write_file
 from tools.files.paths import PathSandbox
@@ -40,7 +41,7 @@ def _settings(agent_dir: Path, **overrides: object) -> Settings:
     }
     values.update(overrides)
     with mock.patch.dict(os.environ, {}, clear=True):
-        return Settings(_cli_parse_args=[], _env_file=None, **values)
+        return support.settings(**values)
 
 
 class ResolveTaskTests(unittest.TestCase):
