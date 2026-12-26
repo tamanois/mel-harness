@@ -12,8 +12,8 @@ from unittest import mock
 from cli.console import print_compaction_event
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
-from core.config import Settings
 from demo.chat import run_chat
+from tests import support
 from demo.prompts import PROMPT, SYSTEM_PROMPT
 from demo.tools import run_tools
 
@@ -41,9 +41,7 @@ class _Response:
 
 def _client() -> LLMClient:
     with mock.patch.dict(os.environ, {}, clear=True):
-        settings = Settings(
-            _cli_parse_args=[],
-            _env_file=None,
+        settings = support.settings(
             api_key="none",
             api_base="http://localhost:9/v1",
             model_name="test-model",

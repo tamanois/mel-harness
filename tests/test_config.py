@@ -19,6 +19,7 @@ from core.config import (
     Settings,
     command_reviewer_settings,
     compaction_settings,
+    computer_settings,
     planner_settings,
     resolve_exec_mode,
     task_reviewer_settings,
@@ -38,6 +39,17 @@ def _example_keys() -> set[str]:
     return keys
 
 
+def _example_values() -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in EXAMPLE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip().lower()] = value.strip()
+    return values
+
+
 class EnvExampleTests(unittest.TestCase):
     def test_every_example_key_is_a_settings_field(self) -> None:
         self.assertEqual(_example_keys() - set(Settings.model_fields), set())
@@ -50,6 +62,35 @@ class EnvExampleTests(unittest.TestCase):
                 settings = Settings(_cli_parse_args=[], _env_file=env_file)
 
         self.assertIsInstance(settings.llm_show_thinking, bool)
+
+    def test_example_values_match_config_defaults(self) -> None:
+        """Every documented example value mirrors the value the code actually uses.
+
+        Only exact formatting differences are absorbed here: bools render as
+        ``true``/``false`` (pydantic accepts both cases) and floats compare
+        numerically, so ``30`` equals ``30.0`` and ``0.90`` equals ``0.9``. Any
+        other drift is a stale example and fails the test.
+        """
+        mismatches: dict[str, tuple[str, object]] = {}
+        for name, value in _example_values().items():
+            default = Settings.model_fields[name].get_default(call_default_factory=True)
+            if isinstance(default, bool):
+                expected: object = str(default).lower()
+            elif isinstance(default, SecretStr):
+                expected = default.get_secret_value()
+            elif isinstance(default, float):
+                try:
+                    if float(value) == default:
+                        continue
+                except ValueError:
+                    pass
+                expected = str(default)
+            else:
+                expected = "" if default is None else str(default)
+            if value != expected:
+                mismatches[name] = (value, expected)
+
+        self.assertEqual(mismatches, {})
 
 
 class DemoFlagTests(unittest.TestCase):
@@ -147,6 +188,13 @@ class DemoFlagTests(unittest.TestCase):
         self.assertEqual(settings.web_search_url, "")
         self.assertEqual(settings.web_fetch_url, "")
         self.assertEqual(settings.web_timeout, 30.0)
+
+    def test_web_interface_binds_all_interfaces_by_default(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_cli_parse_args=[], _env_file=None, api_key="none")
+
+        self.assertEqual(settings.web_host, "0.0.0.0")
+        self.assertEqual(settings.web_port, 8300)
 
     def test_web_settings_parse_from_env_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,12 +304,26 @@ class PlanningSettingsTests(unittest.TestCase):
         self.assertEqual(settings.llm_agent_plan_max_loop, 20)
         self.assertEqual(settings.llm_agent_plan_max_calls, 20)
 
-    def test_interactive_plan_defaults_to_off(self) -> None:
+    def test_interactive_plan_defaults_to_on(self) -> None:
         settings = self._settings()
 
-        self.assertFalse(settings.llm_agent_plan_interactive)
+        self.assertTrue(settings.llm_agent_plan_interactive)
         self.assertEqual(settings.llm_agent_plan_max_questions, 5)
         self.assertEqual(settings.llm_agent_plan_answer_timeout, 120)
+        self.assertEqual(settings.llm_agent_plan_history_chars, 24_000)
+
+    def test_plan_summary_defaults_to_off(self) -> None:
+        self.assertFalse(self._settings().llm_agent_plan_summary)
+
+    def test_plan_summary_parses_from_the_cli(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            settings = Settings(
+                _cli_parse_args=["--llm-agent-plan-summary=true"],
+                _env_file=None,
+                api_key="none",
+            )
+
+        self.assertTrue(settings.llm_agent_plan_summary)
 
     def test_plan_answer_timeout_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -768,10 +830,44 @@ class ContextSettingsTests(unittest.TestCase):
         settings = self._settings()
 
         self.assertEqual(settings.llm_agent_evidence_dir, "evidence")
-        self.assertEqual(settings.llm_agent_memory_dir, "memory")
+        self.assertEqual(settings.llm_agent_task_memory_dir, "memory")
         self.assertEqual(settings.llm_agent_journal_dir, "journal")
         self.assertEqual(settings.llm_agent_subagent_max_loop, 20)
         self.assertEqual(settings.llm_agent_subagent_max_calls, 20)
+
+    def test_global_memory_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_global_memory_dir, "global-memory")
+        self.assertEqual(settings.llm_agent_global_memory_embedding_function, "local")
+        self.assertEqual(settings.llm_agent_global_memory_embedding_model, "")
+        self.assertTrue(settings.llm_agent_global_memory_auto_recall)
+        self.assertEqual(settings.llm_agent_global_memory_recall_k, 5)
+        self.assertEqual(settings.llm_agent_global_memory_recall_max_chars, 10_000)
+        self.assertEqual(settings.llm_agent_global_memory_content_max_chars, 2_000)
+        self.assertEqual(settings.llm_agent_global_memory_dedupe_threshold, 0.90)
+
+    def test_skills_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertTrue(settings.llm_agent_skills)
+        self.assertEqual(settings.llm_agent_skills_dir, "skills")
+        self.assertEqual(settings.llm_agent_skill_creation, "on")
+        self.assertEqual(settings.llm_agent_skill_dedupe_threshold, 0.90)
+        self.assertEqual(settings.llm_agent_skill_recall_k, 5)
+        self.assertEqual(settings.llm_agent_skill_recall_max_chars, 10_000)
+        self.assertEqual(settings.llm_agent_skill_author_max_loop, 30)
+
+    def test_tool_disabled_defaults_to_builtin_list(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.llm_agent_tool_only, "")
+        self.assertEqual(settings.llm_agent_tool_deny, "")
+        self.assertEqual(
+            settings.llm_agent_tool_disabled,
+            "computer_use,create_directory,move_path,delete_path,search_names,"
+            "search_content,investigate,browser_fetch",
+        )
 
     def test_compact_ratio_must_be_a_fraction(self) -> None:
         with self.assertRaises(ValidationError):
@@ -827,6 +923,89 @@ class BrowserSettingsTests(unittest.TestCase):
             self._settings(browser_timeout=0)
 
 
+class ComputerSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_computer_defaults(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(
+            settings.computer_mcp_command,
+            "env CUA_DRIVER_RS_ENABLE_WAYLAND=1 cua-driver mcp",
+        )
+        self.assertEqual(settings.computer_timeout, 120.0)
+        self.assertTrue(settings.llm_agent_computer_auto_describe)
+        self.assertEqual(settings.llm_agent_computer_max_loop, 20)
+        self.assertEqual(settings.llm_agent_computer_max_calls, 15)
+        self.assertEqual(settings.llm_agent_computer_model, "")
+        self.assertEqual(settings.llm_agent_computer_api_base, "")
+        self.assertEqual(settings.llm_agent_computer_api_key.get_secret_value(), "")
+        self.assertEqual(settings.llm_agent_computer_context_tokens, 0)
+        self.assertIsNone(settings.llm_agent_computer_thinking)
+
+    def test_computer_settings_parse_from_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "API_KEY=none\nCOMPUTER_MCP_COMMAND=cua-driver mcp\n"
+                "COMPUTER_TIMEOUT=30\nLLM_AGENT_COMPUTER_AUTO_DESCRIBE=false\n"
+                "LLM_AGENT_COMPUTER_MAX_LOOP=9\nLLM_AGENT_COMPUTER_MAX_CALLS=4\n"
+                "LLM_AGENT_COMPUTER_MODEL=openai/cua-model\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.computer_mcp_command, "cua-driver mcp")
+        self.assertEqual(settings.computer_timeout, 30.0)
+        self.assertFalse(settings.llm_agent_computer_auto_describe)
+        self.assertEqual(settings.llm_agent_computer_max_loop, 9)
+        self.assertEqual(settings.llm_agent_computer_max_calls, 4)
+        self.assertEqual(settings.llm_agent_computer_model, "openai/cua-model")
+
+    def test_computer_timeout_must_be_positive(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(computer_timeout=0)
+
+    def test_computer_settings_fall_back_to_the_base_config(self) -> None:
+        settings = self._settings(
+            api_base="http://base/v1",
+            api_key=SecretStr("base-key"),
+            llm_context_tokens=65_536,
+            enable_thinking=True,
+        )
+
+        config = computer_settings(settings)
+
+        self.assertEqual(config.model_name, "test-model")
+        self.assertEqual(config.api_base, "http://base/v1")
+        self.assertEqual(config.api_key.get_secret_value(), "base-key")
+        self.assertEqual(config.llm_context_tokens, 65_536)
+        self.assertTrue(config.enable_thinking)
+
+    def test_computer_settings_apply_every_override(self) -> None:
+        settings = self._settings(
+            llm_agent_computer_model="openai/cua",
+            llm_agent_computer_api_base="http://computer/v1",
+            llm_agent_computer_api_key="computer-key",
+            llm_agent_computer_context_tokens=16_000,
+            llm_agent_computer_thinking=False,
+        )
+
+        config = computer_settings(settings)
+
+        self.assertEqual(config.model_name, "openai/cua")
+        self.assertEqual(config.api_base, "http://computer/v1")
+        self.assertIsInstance(config.api_key, SecretStr)
+        self.assertEqual(config.api_key.get_secret_value(), "computer-key")
+        self.assertEqual(config.llm_context_tokens, 16_000)
+        self.assertFalse(config.enable_thinking)
+
+
 class CompactionSettingsTests(unittest.TestCase):
     def _settings(self, **overrides: object) -> Settings:
         values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
@@ -868,6 +1047,82 @@ class CompactionSettingsTests(unittest.TestCase):
         self.assertEqual(
             compaction_settings(settings).api_key.get_secret_value(), "base-key"
         )
+
+
+class NotifySettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_notify_defaults_to_auto_with_every_event(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.notify_enabled, "auto")
+        self.assertEqual(settings.notify_min_seconds, 60)
+
+    def test_notify_settings_parse_from_the_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "NOTIFY_ENABLED=on\n"
+                "NOTIFY_EVENTS=approval,failure\n"
+                "NOTIFY_MIN_SECONDS=300\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.notify_enabled, "on")
+        self.assertEqual(settings.notify_events, "approval,failure")
+        self.assertEqual(settings.notify_min_seconds, 300)
+
+    def test_unknown_notify_mode_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(notify_enabled="loud")
+
+    def test_negative_min_seconds_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(notify_min_seconds=-1)
+
+
+class TelegramSettingsTests(unittest.TestCase):
+    def _settings(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {"api_key": "none", "model_name": "test-model"}
+        values.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return Settings(_cli_parse_args=[], _env_file=None, **values)
+
+    def test_telegram_defaults_are_off(self) -> None:
+        settings = self._settings()
+
+        self.assertEqual(settings.telegram_bot_token, "")
+        self.assertEqual(settings.telegram_chat_id, "")
+        self.assertEqual(settings.telegram_file_chat_id, "")
+        self.assertEqual(settings.telegram_max_sends, 5)
+
+    def test_telegram_settings_parse_from_the_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=123456:abc\n"
+                "TELEGRAM_CHAT_ID=42\n"
+                "TELEGRAM_FILE_CHAT_ID=-7\n"
+                "TELEGRAM_MAX_SENDS=2\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_cli_parse_args=[], _env_file=env_file)
+
+        self.assertEqual(settings.telegram_bot_token, "123456:abc")
+        self.assertEqual(settings.telegram_chat_id, "42")
+        self.assertEqual(settings.telegram_file_chat_id, "-7")
+        self.assertEqual(settings.telegram_max_sends, 2)
+
+    def test_zero_send_cap_is_rejected(self) -> None:
+        with self.assertRaises(ValidationError):
+            self._settings(telegram_max_sends=0)
 
 
 if __name__ == "__main__":

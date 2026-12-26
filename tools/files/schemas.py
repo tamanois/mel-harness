@@ -8,7 +8,7 @@ LIST_FILES_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "list_files",
-        "description": "List files and directories inside the agent workspace. Paths are relative to the workspace root.",
+        "description": "List files and directories inside the agent workspace. Paths are relative to the workspace root. Returns a text header plus one line per entry: '[dir] path', '[file] path (size, modified)' or '[link] path'.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -32,7 +32,7 @@ SEARCH_NAMES_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "search_names",
-        "description": "Search file and directory names inside the agent workspace. Use match='glob' with a shell-style pattern such as '*.md' to target a file type, or the default substring for a loose lookup.",
+        "description": "Search file and directory names inside the agent workspace. Returns a text header plus matching entry lines. Use match='glob' with a shell-style pattern such as '*.md' to target a file type, or the default substring for a loose lookup.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -52,7 +52,7 @@ SEARCH_NAMES_TOOL: dict[str, Any] = {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of matching entries to return.",
+                    "description": "Maximum number of entries.",
                     "default": 50,
                 },
             },
@@ -65,7 +65,7 @@ SEARCH_CONTENT_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "search_content",
-        "description": "Search inside text files under a workspace path using a case-insensitive literal substring. Returns file, line number and snippet.",
+        "description": "Search inside text files under a workspace path using a case-insensitive literal substring. Returns a text header plus matches formatted 'path:line: snippet'.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -77,12 +77,12 @@ SEARCH_CONTENT_TOOL: dict[str, Any] = {
                 },
                 "include": {
                     "type": "string",
-                    "description": "Only search files whose relative path matches this shell-style pattern, e.g. '*.md' or 'docs/*.md'. Empty searches every file.",
+                    "description": "Only search files matching this glob pattern, e.g. '*.md' or 'docs/*.md'.",
                     "default": "",
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of matching lines to return.",
+                    "description": "Maximum matching lines.",
                     "default": 20,
                 },
             },
@@ -95,7 +95,7 @@ READ_FILE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "read_file",
-        "description": "Read a bounded line window from a file inside the agent workspace. Any file type can be read; text is decoded as UTF-8 and binary content is returned with replacement characters and flagged with binary=true.",
+        "description": "Read a bounded line window from a file inside the agent workspace. Returns a text header plus numbered lines formatted 'NNN | text'; the numbers are display-only and are never part of the file, so do not copy the gutter into edit_file arguments. Any file type can be read; text is decoded as UTF-8 and binary content is returned with replacement characters and flagged with binary=true.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -107,7 +107,7 @@ READ_FILE_TOOL: dict[str, Any] = {
                 },
                 "max_lines": {
                     "type": "integer",
-                    "description": "Maximum number of lines to return.",
+                    "description": "Maximum lines to return.",
                     "default": 200,
                 },
             },
@@ -133,7 +133,7 @@ WRITE_FILE_TOOL: dict[str, Any] = {
                 },
                 "overwrite": {
                     "type": "boolean",
-                    "description": "Replace the file when it already exists. Only set this when replacing the whole file is intended.",
+                    "description": "Replace an existing file (only when replacing the whole file is intended).",
                     "default": False,
                 },
             },
@@ -146,27 +146,26 @@ EDIT_FILE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "edit_file",
-        "description": "Edit an existing UTF-8 text file by replacing, inserting or deleting whole lines. Read the file first; line numbers are 1-based and end_line is inclusive.",
+        "description": "Edit an existing UTF-8 text file by replacing an exact text slice. Read the file first. old_string must match exactly (line endings are normalized, all other characters including indentation must match) and occur exactly once unless replace_all=true; add surrounding lines if the text is repeated. The result shows the edited lines, so there is no need to re-read the file. Never include read_file's 'N | ' line-number gutter in old_string or new_string.",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path relative to the workspace root."},
-                "start_line": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "First affected line, 1-based.",
-                },
-                "end_line": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Last line removed, inclusive; use start_line - 1 to insert before start_line.",
-                },
-                "content": {
+                "old_string": {
                     "type": "string",
-                    "description": "Replacement text. Empty string deletes the selected range.",
+                    "description": "Exact existing text to replace, without line-number prefixes. Include enough surrounding lines to make it unique.",
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Replacement text; an empty string deletes the matched text.",
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence instead of requiring a unique match.",
+                    "default": False,
                 },
             },
-            "required": ["path", "start_line", "end_line", "content"],
+            "required": ["path", "old_string", "new_string"],
         },
     },
 }

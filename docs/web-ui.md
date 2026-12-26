@@ -1,0 +1,59 @@
+# Web interface
+
+Back to the [README](../README.md).
+
+**Mel-harness** pairs a FastAPI + SSE server (`web/`) with a React SPA (`webui/`). Start a run,
+watch its live status and transcript, pause/resume/stop it, inject messages, resume or delete past
+tasks, and read a task's merged conversation across runs in Markdown with collapsible tool cards.
+The UI also provides light/dark themes, a task sidebar, a run-log modal with a run picker, a
+full-page Settings editor (`.web-settings.json` overlay), a Dependencies page (offline probe plus
+whitelisted installs) and a health page.
+
+```bash
+make web                             # build the SPA if missing, then run the server
+.venv/bin/python -m web.app          # serve API + built SPA on http://0.0.0.0:8300
+npm --prefix webui install           # first time only
+npm --prefix webui run build         # build the SPA into webui/dist
+npm --prefix webui run dev           # Vite dev server with /api proxied to :8300
+npm --prefix webui test              # Vitest unit tests
+npm --prefix webui run test:e2e      # Playwright e2e against a mock server
+```
+
+The server binds **all interfaces** by default (`WEB_HOST=0.0.0.0`); set `WEB_AUTH_TOKEN` when
+exposing it (the server warns while it is open) or bind `WEB_HOST=127.0.0.1`. Each run is a
+subprocess worker streaming versioned SSE events (schema v3) and exits when done. Settings use
+`GET`/`PATCH /api/settings`; secrets never reach the browser and show as "(set)". `GET /api/health`
+reports the resolved config and whether a model looks configured.
+`POST /api/dependencies/actions/{id}` runs one whitelisted install at a time with bounded output.
+
+UI pieces:
+
+- **Status strip** — hydrated from `GET /api/tasks/{id}/status` when no worker is live (status,
+  elapsed, turns, tokens, plan steps).
+- **Plan mode & cards** — the mode chip offers `off | only | auto` (`only`/`auto` revise an existing
+  plan); interactive planning adds a clarifying-questions card. Each run's planning outcome renders
+  as one card (optional summary, collapsed full plan, drafts hidden; `LLM_AGENT_PLAN_SUMMARY=true`).
+- **Plan panel** — the plan as Markdown with its step checklist, updated as ticks move.
+- **Approval card** — risk, purpose, narration and reviewer justification; **Approve** / **Deny**
+  post to the run's approval endpoint.
+- **Context panel** — provider-measured usage (`provider` vs `estimate`) and last compaction detail.
+- **Workspace panel** — read-only workspace and `.task/` evidence browser with byte-for-byte
+  download.
+- **Task reviewer** — `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` audits after a run, plan or not.
+  Its own turns stream into the chat under a reviewer caption, and its final assessment is one
+  labelled block; the evidence prompt stays hidden.
+- **Notices & overrides** — internal prompts render as centered warnings; the mode chip shows the
+  effective non-off exec/plan/reviewer modes (override or Settings default) and overrides them for
+  later runs until you clear it (persisted in this browser), and the task menu adds replan and
+  review-only for one worker without touching `.env`.
+- **Display toggles** — show tool calls (on by default), tool arguments and tool results, persisted
+  per browser; every agent message carries a copy button for its raw markdown.
+- **File attachments** — the composer takes files through the paperclip, drag-and-drop or
+  clipboard paste. Each file uploads immediately, the user turn names the saved files under
+  `.task/uploads/`, and the agent reads them with the existing file tools (images via
+  `describe_image`). Size and count caps come from `WEB_UPLOAD_MAX_BYTES` (default 32 MiB per
+  file) and `WEB_UPLOAD_MAX_FILES` (default 10 per message).
+
+The server emits versioned SSE events and relays approval/plan-answer cards to the run's worker;
+the full endpoint list lives in `web/app.py`, and the event schema in `web/events.py` (mirrored by
+`webui/src/events.ts`).

@@ -16,8 +16,16 @@ ExecMode = Literal["disabled", "manual", "review", "permissive", "dangerous"]
 # Filesystem access modes accepted by ``llm_agent_access_mode``.
 AccessMode = Literal["limited", "full"]
 
+
 # Post-run review modes accepted by ``llm_agent_task_reviewer_mode``.
 TaskReviewerMode = Literal["off", "review", "fix"]
+
+# Notification enablement accepted by ``llm_agent_notify_enabled``: "auto" detects
+# a desktop environment, "on" forces the desktop channel, "off" disables everything.
+NotifyMode = Literal["auto", "on", "off"]
+
+# Embedding functions accepted by ``llm_agent_global_memory_embedding_function``.
+GlobalMemoryEmbeddingFunction = Literal["local", "openai", "ollama", "huggingface"]
 
 
 class Settings(BaseSettings):
@@ -129,6 +137,26 @@ class Settings(BaseSettings):
         "Set false to keep the separate describe_image step.",
     )
 
+    # --- Computer tools (tools/computer.py) --------------------------------
+    computer_mcp_command: str = Field(
+        default="env CUA_DRIVER_RS_ENABLE_WAYLAND=1 cua-driver mcp",
+        description="Command that launches the Cua Driver MCP server behind computer_use. "
+        "Empty disables the tool. Set to 'cua-driver mcp' once the driver is installed "
+        "(see README: Computer use).",
+    )
+    computer_timeout: float = Field(
+        default=120.0,
+        gt=0,
+        description="Seconds one computer tool call may take before it is aborted.",
+    )
+    llm_agent_computer_auto_describe: bool = Field(
+        default=True,
+        description="After every screen read, run the vision reviewer automatically and "
+        "return the description with the screenshot path. The computer sub-agent then "
+        "calls only get_window_state/get_desktop_state (with a required purpose) and no "
+        "longer calls describe_image. Set false to keep the separate describe_image step.",
+    )
+
     # --- Tool loop guards --------------------------------------------------
     max_agent_loop: int = Field(
         default=500,
@@ -191,6 +219,72 @@ class Settings(BaseSettings):
     log_payloads: bool = Field(
         default=False,
         description="Log full request/response payloads at DEBUG level (secrets are redacted).",
+    )
+
+    # --- Notifications -----------------------------------------------------
+    notify_enabled: NotifyMode = Field(
+        default="auto",
+        description="Desktop notifications: 'auto' notifies when a desktop environment is detected "
+        "(not under CI, not headless), 'on' forces the desktop channel, 'off' disables everything.",
+    )
+    notify_events: str = Field(
+        default="approval,approval_silent,failure,completion",
+        description="Comma-separated events to deliver: approval, approval_silent, failure, completion. "
+        "Empty means every event; unknown names are ignored.",
+    )
+    notify_min_seconds: int = Field(
+        default=60,
+        ge=0,
+        description="Skip the run-completion notification when the whole run finished in under this "
+        "many seconds (failures always notify); 0 notifies every completion.",
+    )
+
+    # --- Telegram ----------------------------------------------------------
+    telegram_bot_token: str = Field(
+        default="",
+        description="Telegram bot token; empty disables Telegram entirely. Never logged.",
+    )
+    telegram_chat_id: str = Field(
+        default="",
+        description="Telegram chat id that receives run notifications; required to enable the channel.",
+    )
+    telegram_file_chat_id: str = Field(
+        default="",
+        description="Telegram chat id that receives sent files; falls back to telegram_chat_id.",
+    )
+    telegram_max_sends: int = Field(
+        default=5,
+        ge=1,
+        description="Per-run cap on send_file_to_user calls; beyond it the tool refuses further sends.",
+    )
+
+    # --- Web interface (web/) ---------------------------------------------
+    web_host: str = Field(
+        default="0.0.0.0",
+        description="Host the web interface binds to (web/app.py); 0.0.0.0 accepts "
+        "connections on every interface. Set web_auth_token when exposed beyond localhost.",
+    )
+    web_port: int = Field(
+        default=8300,
+        ge=1,
+        le=65535,
+        description="Port the web interface listens on (web/app.py).",
+    )
+    web_auth_token: str = Field(
+        default="",
+        description="Bearer token every /api/ request must send when set; empty disables "
+        "authentication. Never logged.",
+    )
+    web_upload_max_bytes: int = Field(
+        default=32 * 1024 * 1024,
+        ge=1,
+        description="Largest single file the conversation UI may attach to a message (bytes). "
+        "The upload endpoint refuses anything larger with a 413.",
+    )
+    web_upload_max_files: int = Field(
+        default=10,
+        ge=1,
+        description="Most attachments one conversation message may carry; extra ids are refused.",
     )
 
     # --- Demo (main.py) ----------------------------------------------------
@@ -265,6 +359,12 @@ class Settings(BaseSettings):
         description="Comma-separated tool names removed from every agent (executor, planner and "
         "sub-agent) for this run. Deny always wins over an allow-list; empty removes nothing.",
     )
+    llm_agent_tool_disabled: str = Field(
+        default="computer_use,create_directory,move_path,delete_path,search_names,search_content,investigate,browser_fetch",
+        description="Comma-separated tool names disabled for every agent on every run. A disabled "
+        "tool is not built, not offered and its prompt text is left out of the system prompt. "
+        "Always wins over an allow-list; empty disables nothing.",
+    )
     llm_agent_interactive: bool = Field(
         default=False,
         description="Run an interactive multi-turn session in scripts/run_agent.py.",
@@ -305,11 +405,11 @@ class Settings(BaseSettings):
         "review-only mode.",
     )
     llm_agent_plan_interactive: bool = Field(
-        default=False,
+        default=True,
         description="After the planner drafts or revises a plan, ask the user up to "
         "llm_agent_plan_max_questions clarifying questions and replan once with the answers. "
-        "Only applies when a planning phase runs (plan mode only/auto or --replan); skipped "
-        "when stdin is not a TTY.",
+        "In the web UI the questions are a card in the chat; on the CLI stdin prompts are "
+        "used and a non-TTY stdin skips the questionnaire.",
     )
     llm_agent_plan_max_questions: int = Field(
         default=5,
@@ -322,6 +422,18 @@ class Settings(BaseSettings):
         ge=0,
         description="Seconds to wait for one answer to an interactive plan question before "
         "accepting the recommended option; 0 waits indefinitely.",
+    )
+    llm_agent_plan_history_chars: int = Field(
+        default=24_000,
+        ge=0,
+        description="How many characters of prior conversation (most recent kept, oldest "
+        "dropped) the planner sees when revising a plan on an existing task; 0 omits it.",
+    )
+    llm_agent_plan_summary: bool = Field(
+        default=False,
+        description="After the final plan (including any interactive refinement), ask the "
+        "planner model for a concise summary of the planning and show it in the chat; "
+        "off by default because it costs one extra model call on the planner config.",
     )
     llm_agent_plan_dir: str = Field(
         default="plans",
@@ -432,6 +544,30 @@ class Settings(BaseSettings):
         ge=1,
         description="Fix rounds 'fix' mode may run: each round sends the reviewer's "
         "feedback to the executor and re-reviews the result.",
+    )
+
+    # --- Computer sub-agent model (agents/computer_subagent.py) ------------
+    llm_agent_computer_model: str = Field(
+        default="",
+        description="Model for the computer sub-agent; empty reuses model_name.",
+    )
+    llm_agent_computer_api_base: str = Field(
+        default="",
+        description="Base URL for the computer sub-agent; empty reuses api_base/llm_host.",
+    )
+    llm_agent_computer_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="API key for the computer sub-agent; empty reuses api_key.",
+    )
+    llm_agent_computer_context_tokens: int = Field(
+        default=0,
+        ge=0,
+        description="Context window in tokens for the computer sub-agent; 0 reuses "
+        "llm_context_tokens.",
+    )
+    llm_agent_computer_thinking: bool | None = Field(
+        default=None,
+        description="Thinking toggle for the computer sub-agent; None reuses enable_thinking.",
     )
 
     # --- Command execution (tools/execution) ------------------------------
@@ -647,10 +783,92 @@ class Settings(BaseSettings):
         description="Directory (relative to this task's .task/ storage) where fetched payloads "
         "are persisted so they survive context elision and compaction.",
     )
-    llm_agent_memory_dir: str = Field(
+    llm_agent_task_memory_dir: str = Field(
         default="memory",
         description="Directory (relative to the task runtime) holding the append-only findings "
-        "store and materialized working-memory view.",
+        "store and materialized task working-notes view.",
+    )
+    llm_agent_global_memory_dir: str = Field(
+        default="global-memory",
+        description="Directory (relative to llm_agent_dir) holding the durable cross-run "
+        "global memory (ChromaDB collection shared by the planner, executor and reviewer).",
+    )
+    llm_agent_global_memory_embedding_function: GlobalMemoryEmbeddingFunction = Field(
+        default="local",
+        description="Embedding function for the global memory: 'local' runs Chroma's bundled "
+        "all-MiniLM-L6-v2 (ONNX, CPU, no API call); 'openai', 'ollama' and 'huggingface' "
+        "need their own credentials or endpoint.",
+    )
+    llm_agent_global_memory_embedding_model: str = Field(
+        default="",
+        description="Embedding model for the global memory; empty uses the embedding "
+        "function's own default.",
+    )
+    llm_agent_global_memory_auto_recall: bool = Field(
+        default=True,
+        description="Recall relevant global-memory records into the executor's instructions "
+        "at the start of each run, bounded by the recall k/max-chars settings. Off leaves "
+        "only the global_memory_recall tool.",
+    )
+    llm_agent_global_memory_recall_k: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of global-memory records returned by one recall query.",
+    )
+    llm_agent_global_memory_recall_max_chars: int = Field(
+        default=10_000,
+        ge=0,
+        description="Character budget for one global-memory recall result; 0 disables the cap.",
+    )
+    llm_agent_global_memory_content_max_chars: int = Field(
+        default=2_000,
+        ge=1,
+        description="Maximum length of one global-memory record; longer content is truncated.",
+    )
+    llm_agent_global_memory_dedupe_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which a saved global-memory record updates the "
+        "nearest existing record instead of adding a duplicate.",
+    )
+    llm_agent_skills: bool = Field(
+        default=True,
+        description="Enable the reusable skills library: the read-only skills "
+        "tool plus the save_skill authoring handoff.",
+    )
+    llm_agent_skills_dir: str = Field(
+        default="skills",
+        description="Directory (relative to llm_agent_dir) holding the reusable "
+        "skills library; each skill is a folder with a SKILL.md.",
+    )
+    llm_agent_skill_creation: Literal["off", "on"] = Field(
+        default="on",
+        description="Whether the executor may hand off skill authoring via "
+        "save_skill; the read-only skills tool is offered either way.",
+    )
+    llm_agent_skill_dedupe_threshold: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which a skill search result is "
+        "flagged as a near-duplicate of an existing skill.",
+    )
+    llm_agent_skill_recall_k: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum number of skills returned by one skills search query.",
+    )
+    llm_agent_skill_recall_max_chars: int = Field(
+        default=10_000,
+        ge=0,
+        description="Character budget for one skills search result; 0 disables the cap.",
+    )
+    llm_agent_skill_author_max_loop: int = Field(
+        default=30,
+        ge=1,
+        description="Assistant turns the skill-author sub-agent may take; kept "
+        "separate from the generic sub-agent budget.",
     )
     llm_agent_journal_dir: str = Field(
         default="journal",
@@ -686,6 +904,18 @@ class Settings(BaseSettings):
         ge=1,
         description="Tool executions the browser sub-agent may make per assistant turn (the cap "
         "resets each turn); kept separate from the generic sub-agent budget.",
+    )
+    llm_agent_computer_max_loop: int = Field(
+        default=20,
+        ge=1,
+        description="Assistant turns the computer sub-agent may take; kept separate from "
+        "the generic delegated-investigation budget.",
+    )
+    llm_agent_computer_max_calls: int = Field(
+        default=15,
+        ge=1,
+        description="Tool executions the computer sub-agent may make per assistant turn "
+        "(the cap resets each turn); kept separate from the generic sub-agent budget.",
     )
 
     # --- Chat demo overrides (CLI / script arguments) ----------------------
@@ -794,6 +1024,18 @@ def vision_settings(settings: Settings) -> Settings:
         api_key=settings.llm_agent_vision_api_key,
         context_tokens=settings.llm_agent_vision_context_tokens,
         thinking=settings.llm_agent_vision_thinking,
+    )
+
+
+def computer_settings(settings: Settings) -> Settings:
+    """Copy of ``settings`` with the computer sub-agent overrides layered on top."""
+    return _layer_model_overrides(
+        settings,
+        model=settings.llm_agent_computer_model,
+        api_base=settings.llm_agent_computer_api_base,
+        api_key=settings.llm_agent_computer_api_key,
+        context_tokens=settings.llm_agent_computer_context_tokens,
+        thinking=settings.llm_agent_computer_thinking,
     )
 
 

@@ -1,6 +1,9 @@
 litellm~=1.108.17
 pydantic~=2.13
 pydantic-settings~=2.14.0
+# Desktop approval and run-status notifications through the native OS notification center.
+# Pinned to 6.2.x because desktop-notifier 6.3 requires Python 3.11+ while this venv is 3.10.
+desktop-notifier~=6.2.0
 # Image decoding/resizing for vision inputs. Pillow 13 requires Python 3.11;
 # this project's venv is Python 3.10, so the compatible 12.x line is pinned.
 pillow~=12.3
@@ -14,3 +17,10 @@ requests~=2.34.2
 # The wheel does not bundle the browser; run `python -m playwright install chromium`
 # once after installing (see README: Browser tools).
 playwright~=1.65.3
+# Durable cross-run global memory: local embedded vector store (sync PersistentClient,
+# no server) with Chroma's default all-MiniLM-L6-v2 ONNX embedding on CPU.
+chromadb~=1.5.9
+# Web interface: FastAPI app + SSE stream over one subprocess worker per run.
+# Async stays behind the server boundary; the library itself remains synchronous.
+fastapi~=0.162.5
+uvicorn[standard]~=0.54.0

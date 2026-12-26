@@ -23,6 +23,7 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+node_modules/
 
 # Installer logs
 pip-log.txt
@@ -76,3 +77,4 @@ agent_dir/
 .agent-dir
 tmp
 .playwright-mcp/
+.web-settings.json

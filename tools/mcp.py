@@ -2,7 +2,7 @@
 
 Talks JSON-RPC 2.0 to a child process (newline-delimited messages on stdout).
 Only initialize / tools/list / tools/call are implemented — enough for the
-browser toolset. Deliberately no asyncio (repository rule 1).
+browser toolset.
 """
 
 from __future__ import annotations

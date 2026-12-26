@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from core.prompt import can_time_out, read_line
+from core.prompt import can_ask, read_line
 from core.text import shorten
 
 LOGGER = logging.getLogger(__name__)
@@ -172,11 +172,7 @@ def _approved_after_silence(
 
 def prompt_approval(request: dict[str, Any], timeout: int) -> str:
     """Ask on the terminal, returning ``approved``/``denied``/``timeout``/``unavailable``."""
-    try:
-        interactive = sys.stdin.isatty()
-    except (AttributeError, ValueError):
-        interactive = False
-    if not interactive or not can_time_out():
+    if not can_ask():
         return _UNAVAILABLE
 
     _print_request(request, timeout)

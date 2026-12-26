@@ -14,9 +14,10 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.context import estimate_request
 from client.llm_client import LLMClient
-from client.tool_loop import Compaction, FinalTurn, LoopProgress
+from client.tool_loop import Compaction, FinalTurn, LoopProgress, TurnControl, TurnMessage
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
+from tests import support
 
 WEATHER_TOOL: dict[str, Any] = {
     "type": "function",
@@ -151,7 +152,7 @@ def _client(**overrides: Any) -> LLMClient:
     values.update(overrides)
     # _cli_parse_args=[] stops Settings from consuming unittest's argv.
     with mock.patch.dict(os.environ, {}, clear=True):
-        settings = Settings(_cli_parse_args=[], _env_file=None, **values)
+        settings = support.settings(**values)
     return LLMClient(settings)
 
 
@@ -540,6 +541,90 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(messages[-1]["role"], "tool")
         self.assertEqual(messages[-1]["tool_call_id"], "call_1")
 
+    def test_a_message_injected_during_the_final_answer_is_answered(self) -> None:
+        responses = [_response("first answer"), _response("second answer")]
+        completed = {"count": 0}
+        delivered = {"done": False}
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            response = responses[completed["count"]]
+            completed["count"] += 1
+            return response
+
+        def control() -> Any:
+            # The user typed while the first final answer was being generated.
+            if completed["count"] >= 1 and not delivered["done"]:
+                delivered["done"] = True
+                return TurnControl(action="continue", messages=("late direction",))
+            return None
+
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=completion
+        ) as call:
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "goal"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                control=control,
+            )
+
+        self.assertEqual(result.text, "second answer")
+        self.assertEqual(result.iterations, 2)
+        sent = call.call_args_list[1].kwargs["messages"]
+        self.assertEqual(sent[-2], {"role": "assistant", "content": "first answer"})
+        self.assertEqual(sent[-1], {"role": "user", "content": "late direction"})
+
+    def test_a_queued_turn_message_keeps_its_meta_in_the_journal_only(self) -> None:
+        responses = [_response("first answer"), _response("second answer")]
+        completed = {"count": 0}
+        delivered = {"done": False}
+        journal: list[dict[str, object]] = []
+        calls: list[dict[str, Any]] = []
+        attachments = [{"name": "notes.md", "path": ".task/uploads/notes.md", "size": 5, "kind": "text"}]
+        meta = {"user_text": "look at this", "attachments": attachments}
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            calls.append(kwargs)
+            response = responses[completed["count"]]
+            completed["count"] += 1
+            return response
+
+        def control() -> Any:
+            if completed["count"] >= 1 and not delivered["done"]:
+                delivered["done"] = True
+                return TurnControl(
+                    action="continue",
+                    messages=(
+                        TurnMessage(
+                            "look at this\n\nAttached files (saved inside the workspace):\n"
+                            "- `.task/uploads/notes.md` (5 B, text) — read it as needed.",
+                            meta,
+                        ),
+                    ),
+                )
+            return None
+
+        with mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "goal"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                control=control,
+                journal=journal.append,
+            )
+
+        self.assertEqual(result.text, "second answer")
+        injected = [entry for entry in journal if entry.get("role") == "user" and "look at this" in str(entry.get("content"))]
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(injected[0]["meta"], meta)
+        # The provider payload stays the plain role/content message.
+        for call in calls:
+            for message in call["messages"]:  # type: ignore[union-attr]
+                self.assertNotIn("meta", message)
+        # The loop copies the meta, so a later caller edit cannot reach the journal.
+        meta["user_text"] = "changed"
+        self.assertEqual(injected[0]["meta"]["user_text"], "look at this")
+
     def test_max_agent_loop_guard_aborts(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):
@@ -750,6 +835,45 @@ class ToolLoopTests(unittest.TestCase):
 
         self.assertEqual(result.text, "Done.")
         self.assertIn("max_seconds=1", str(result.messages))
+
+    def test_guard_notices_are_journaled_as_notices_without_meta_in_the_payload(self) -> None:
+        responses = [
+            _tool_response(_ToolCall("a", "get_weather", {"city": "A"})),
+            _response("Done."),
+        ]
+        journal: list[dict[str, object]] = []
+        calls: list[dict[str, object]] = []
+
+        def fake_completion(**kwargs: object) -> object:
+            calls.append(kwargs)
+            return responses[len(calls) - 1]
+
+        with mock.patch.object(
+            llm_client_module.time, "monotonic", side_effect=[0.0, 0.0, 2.0]
+        ):
+            with mock.patch.object(
+                llm_client_module, "completion", side_effect=fake_completion
+            ):
+                _client(max_stagnant_rounds=10).complete(
+                    [{"role": "user", "content": "loop"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": lambda city: {"city": city}},
+                    max_seconds=1,
+                    journal=journal.append,
+                )
+
+        notices = [
+            entry for entry in journal if "tool-loop guard" in str(entry.get("content"))
+        ]
+        self.assertTrue(notices)
+        self.assertEqual(
+            notices[0]["meta"],
+            {"kind": "notice", "subtype": "guard", "label": "guard"},
+        )
+        # The provider conversation never carries the journal-only metadata.
+        for call in calls:
+            for message in call["messages"]:  # type: ignore[union-attr]
+                self.assertNotIn("meta", message)
 
     def test_stagnation_guard_aborts_repeated_round(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
@@ -1118,6 +1242,41 @@ class ToolResultContextTests(unittest.TestCase):
                 [{"role": "user", "content": "go"}],
                 tools=[READ_TOOL, WRITE_TOOL],
                 handlers={"read_file": read, "write_file": lambda path, content=None: "ok"},
+            )
+
+        self.assertEqual(reads[0], 2)
+
+    def test_exec_command_clears_the_dedupe_cache(self) -> None:
+        client = self._client()
+        reads = [0]
+
+        def read(path: str) -> str:
+            reads[0] += 1
+            return f"v{reads[0]}"
+
+        exec_tool = {
+            "type": "function",
+            "function": {
+                "name": "exec_command",
+                "description": "Run a command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                },
+            },
+        }
+        responses = [
+            _tool_response(_ToolCall("1", "read_file", {"path": "a"})),
+            _tool_response(_ToolCall("2", "exec_command", {"command": "touch a"})),
+            _tool_response(_ToolCall("3", "read_file", {"path": "a"})),
+            _response("done"),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            client.complete(
+                [{"role": "user", "content": "go"}],
+                tools=[READ_TOOL, exec_tool],
+                handlers={"read_file": read, "exec_command": lambda command: "ok"},
             )
 
         self.assertEqual(reads[0], 2)
@@ -1499,7 +1658,12 @@ class LoopHookTests(unittest.TestCase):
             )
 
         self.assertIn(
-            {"role": "user", "content": "Budget spent; answer now."}, journal
+            {
+                "role": "user",
+                "content": "Budget spent; answer now.",
+                "meta": {"kind": "notice", "subtype": "final_turn", "label": "final turn"},
+            },
+            journal,
         )
 
     def test_final_turn_tool_calls_are_not_executed(self) -> None:
@@ -1670,6 +1834,35 @@ class MeasuredPromptTests(unittest.TestCase):
         self.assertLess(info.after, info.before)
         self.assertEqual(info.limit, 20_000)
         self.assertAlmostEqual(info.ratio, 0.5)
+
+    def test_loop_progress_carries_the_context_measurement(self) -> None:
+        seen: list[LoopProgress] = []
+        client = self._client(llm_context_tokens=200_000, llm_context_compact_ratio=0.9)
+        self._run(client, first=12_000, second=20_000, on_loop=seen.append)
+        self.assertTrue(seen)
+        # The second tool turn is anchored on the provider's 20_000-token count.
+        progress = seen[1]
+        self.assertEqual(progress.context_source, "provider")
+        self.assertEqual(progress.context_limit, 200_000)
+        self.assertGreaterEqual(progress.context_tokens, 20_000)
+
+    def test_loop_progress_marks_an_unmeasured_context_as_the_estimate(self) -> None:
+        seen: list[LoopProgress] = []
+        zero = {"prompt_tokens": 0, "completion_tokens": 1, "total_tokens": 1}
+        responses = [
+            _tool_response(_ToolCall("a", "read_file", {"path": "a"}), usage=zero),
+            _response("done", usage=zero),
+        ]
+        with mock.patch.object(llm_client_module, "completion", side_effect=responses):
+            self._client().complete(
+                [{"role": "user", "content": "go"}],
+                tools=[READ_TOOL],
+                handlers={"read_file": lambda path: "x"},
+                on_loop=seen.append,
+            )
+        self.assertTrue(seen)
+        self.assertEqual(seen[0].context_source, "estimate")
+        self.assertEqual(seen[0].context_limit, 20_000)
 
 
 if __name__ == "__main__":
