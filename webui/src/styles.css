@@ -384,6 +384,66 @@ textarea {
   margin-bottom: 0;
 }
 
+.bubble-attachments,
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bubble-attachments {
+  margin-top: 6px;
+}
+
+/* An attachment-only turn is chips alone: no stray gap above them. */
+.bubble-attachments:first-child {
+  margin-top: 0;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 0.78rem;
+}
+
+.attachment-chip-error {
+  border-color: color-mix(in srgb, var(--fail) 60%, transparent);
+}
+
+.attachment-name {
+  font-weight: 600;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-size {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.attachment-remove {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.72rem;
+  line-height: 1;
+}
+
+.attachment-remove:hover,
+.attachment-remove:focus-visible {
+  color: var(--ink);
+}
+
 .markdown > :first-child {
   margin-top: 0;
 }
@@ -888,6 +948,29 @@ textarea {
   display: flex;
   gap: 10px;
   align-items: flex-end;
+}
+
+.composer-attach {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 1.05rem;
+}
+
+.composer-attach:hover:not(:disabled),
+.composer-attach:focus-visible {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
+.composer-attach:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .composer textarea {

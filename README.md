@@ -340,6 +340,11 @@ UI pieces:
   review-only for one worker without touching `.env`.
 - **Display toggles** — show tool calls (on by default), tool arguments and tool results, persisted
   per browser; every agent message carries a copy button for its raw markdown.
+- **File attachments** — the composer takes files through the paperclip, drag-and-drop or
+  clipboard paste. Each file uploads immediately, the user turn names the saved files under
+  `.task/uploads/`, and the agent reads them with the existing file tools (images via
+  `describe_image`). Size and count caps come from `WEB_UPLOAD_MAX_BYTES` (default 32 MiB per
+  file) and `WEB_UPLOAD_MAX_FILES` (default 10 per message).
 
 ## Results
 

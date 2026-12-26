@@ -234,14 +234,22 @@ function fieldDescriptors() {
 const WORKERS = new Map();
 let runCounter = 0;
 
-function scriptFor(goal) {
+function scriptFor(goal, attachments = []) {
   const items = [];
   let seq = 0;
   const at = (delay, event, end = false) =>
     items.push({ delay, seq: ++seq, event, end, sent: false });
+  const descriptors = attachmentDescriptors(attachments);
+  const note = attachmentNote(descriptors);
   at(0, { v: 3, type: "run_started", goal });
   at(100, { v: 3, type: "log", level: "INFO", text: "2026 run started", logger: "agent.runner" });
-  at(200, { v: 3, type: "transcript", role: "user", content: goal });
+  at(200, {
+    v: 3,
+    type: "transcript",
+    role: "user",
+    content: note ? `${goal}\n\n${note}` : goal,
+    meta: attachmentMeta(descriptors, goal),
+  });
   at(400, { v: 3, type: "message", text: "I'll start by inspecting the workspace.", tool_names: ["list_files"] });
   at(500, { v: 3, type: "transcript", role: "assistant", content: "I'll start by inspecting the workspace.", tool_calls: [{ id: "lc1", function: { name: "list_files", arguments: "{}" } }] });
   at(700, { v: 3, type: "loop", iteration: 1, limit: 20, cumulative_usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 }, total_elapsed_ms: 700, text: "", tool_names: ["list_files"] });
@@ -261,9 +269,9 @@ function scriptFor(goal) {
   return items;
 }
 
-function spawnWorker(taskId, goal) {
+function spawnWorker(taskId, goal, attachments = []) {
   const id = `run-${String(++runCounter).padStart(3, "0")}`;
-  const worker = { id, taskId, items: scriptFor(goal), seq: 0, closed: false, done: false, startedAt: Date.now() };
+  const worker = { id, taskId, items: scriptFor(goal, attachments), seq: 0, closed: false, done: false, startedAt: Date.now() };
   WORKERS.set(id, worker);
   return worker;
 }
@@ -317,6 +325,63 @@ function readBody(request) {
       }
     });
   });
+}
+
+function readRawBody(request) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on("end", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+function attachmentKind(name) {
+  const suffix = String(name).toLowerCase().match(/\.[^.]+$/)?.[0] ?? "";
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp"].includes(suffix)) return "image";
+  if ([".txt", ".md", ".json", ".csv", ".log", ".py", ".ts"].includes(suffix)) return "text";
+  return "binary";
+}
+
+let uploadCounter = 0;
+/** upload_id -> {name, size, kind}, so a run's attachment ids resolve like the server's. */
+const UPLOADS = new Map();
+
+/** The bound descriptors of a request's upload ids (unknown ids are dropped, as on the server). */
+function attachmentDescriptors(ids) {
+  const out = [];
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const staged = UPLOADS.get(String(id));
+    if (!staged) continue;
+    out.push({
+      name: staged.name,
+      path: `.task/uploads/${staged.name}`,
+      size: staged.size,
+      kind: staged.kind,
+    });
+  }
+  return out;
+}
+
+/** The pointer note appended to the model-facing content (never shown in a bubble). */
+function attachmentNote(descriptors) {
+  if (!descriptors.length) return "";
+  const lines = ["Attached files (saved inside the workspace):"];
+  for (const item of descriptors) {
+    const hint =
+      item.kind === "image"
+        ? "inspect with describe_image."
+        : item.kind === "text"
+          ? "read it as needed."
+          : "inspect it as needed.";
+    lines.push(`- \`${item.path}\` (${item.size} B, ${item.kind}) — ${hint}`);
+  }
+  return lines.join("\n");
+}
+
+/** The journal meta a user turn with attachments carries (typed text + files). */
+function attachmentMeta(descriptors, text) {
+  if (!descriptors.length) return {};
+  return { user_text: text, attachments: descriptors };
 }
 
 const server = createServer(async (request, response) => {
@@ -580,9 +645,20 @@ const server = createServer(async (request, response) => {
     return json(response, 200, { path: "logs/agent-2026-12-22.log", lines: RUN_LOG_LINES });
   }
 
+  if (path === "/api/uploads" && request.method === "POST") {
+    const name = url.searchParams.get("name") ?? "";
+    if (!name.trim()) return json(response, 400, { detail: "name must not be empty" });
+    const bytes = await readRawBody(request);
+    const id = `a${String(++uploadCounter).padStart(11, "0")}`;
+    const staged = { name, size: bytes.length, kind: attachmentKind(name) };
+    UPLOADS.set(id, staged);
+    return json(response, 201, { upload_id: id, ...staged });
+  }
+
   if (path === "/api/runs" && request.method === "POST") {
     const body = await readBody(request);
-    if (!body.goal?.trim() && !body.resume && !body.review_only) return json(response, 400, { detail: "a run needs a goal, or resume" });
+    const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+    if (!body.goal?.trim() && !attachments.length && !body.resume && !body.review_only) return json(response, 400, { detail: "a run needs a goal, or resume" });
     const taskId = String(body.task_id ?? "");
     if (taskId) {
       for (const worker of WORKERS.values()) {
@@ -600,7 +676,7 @@ const server = createServer(async (request, response) => {
         return json(response, 422, { detail: `${JSON.stringify(value)} is not a valid ${field}; expected one of ${valid.join(", ")}` });
       }
     }
-    const worker = spawnWorker(taskId, body.goal ?? "");
+    const worker = spawnWorker(taskId, body.goal ?? "", attachments);
     return json(response, 201, { worker_id: worker.id });
   }
 
@@ -646,16 +722,24 @@ const server = createServer(async (request, response) => {
     const worker = WORKERS.get(decodeURIComponent(commandMatch[1]));
     if (!worker) return json(response, 409, { detail: "this run has already ended" });
     const body = await readBody(request);
-    if (commandMatch[2] === "messages" && !body.text?.trim()) return json(response, 400, { detail: "text must not be empty" });
+    if (commandMatch[2] === "messages" && !body.text?.trim() && !(Array.isArray(body.attachments) && body.attachments.length)) return json(response, 400, { detail: "text must not be empty" });
     if (commandMatch[2] === "messages") {
       // The injected user turn rides the transcript a beat later (the run picks
       // it up at the next turn boundary), so the queued chip has a visible life.
+      const descriptors = attachmentDescriptors(body.attachments);
+      const note = attachmentNote(descriptors);
       worker.items.push({
         delay: Date.now() - worker.startedAt + 600,
         seq: ++worker.seq,
         sent: false,
         end: false,
-        event: { v: 3, type: "transcript", role: "user", content: body.text },
+        event: {
+          v: 3,
+          type: "transcript",
+          role: "user",
+          content: `${body.text ?? ""}${note ? `\n\n${note}` : ""}`,
+          meta: attachmentMeta(descriptors, body.text ?? ""),
+        },
       });
     }
     if (commandMatch[2] === "stop") {

@@ -410,15 +410,44 @@ export interface LiveRun {
   events: number;
 }
 
+/** One staged upload from `POST /api/uploads`; the id rides the run/inject body. */
+export interface AttachmentInfo {
+  upload_id: string;
+  name: string;
+  size: number;
+  kind: string;
+}
+
+/** Upload one file's raw bytes to the staging area; returns the id the send carries. */
+export async function uploadAttachment(file: File): Promise<AttachmentInfo> {
+  const headers = new Headers();
+  const token = getAuthToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  headers.set("Content-Type", "application/octet-stream");
+  const response = await fetch(`/api/uploads?name=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers,
+    body: file,
+  });
+  if (!response.ok) throw await errorFromResponse(response);
+  return (await response.json()) as AttachmentInfo;
+}
+
 export const getTaskRun = (taskId: string) =>
   apiFetch<LiveRun[]>(`/api/runs?task_id=${encodeURIComponent(taskId)}`).then(
     (runs) => runs.find((run) => run.alive && !run.done) ?? null,
   );
 
-export const createRun = (goal: string, taskId = "", resume = false, options: RunOptions = {}) =>
+export const createRun = (
+  goal: string,
+  taskId = "",
+  resume = false,
+  options: RunOptions = {},
+  attachments: string[] = [],
+) =>
   apiFetch<{ worker_id: string }>("/api/runs", {
     method: "POST",
-    body: JSON.stringify({ goal, task_id: taskId, resume, ...options }),
+    body: JSON.stringify({ goal, task_id: taskId, resume, ...options, attachments }),
   });
 export const resolveApproval = (workerId: string, nonce: string, decision: string) =>
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/approvals`, {
@@ -440,10 +469,10 @@ export const resolvePlanAnswers = (
     method: "POST",
     body: JSON.stringify({ nonce, answers }),
   });
-export const injectMessage = (workerId: string, text: string) =>
+export const injectMessage = (workerId: string, text: string, attachments: string[] = []) =>
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, attachments }),
   });
 export const pauseRun = (workerId: string) =>
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/pause`, { method: "POST" });

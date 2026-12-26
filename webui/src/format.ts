@@ -13,6 +13,20 @@ export function formatDuration(seconds: number): string {
   return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
 }
 
+/** Human-readable byte count for attachment chips. */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "?";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(1)} ${units[unit]}`;
+}
+
 export function formatElapsed(ms: number | null): string {
   if (ms === null || ms === undefined || ms <= 0) return "";
   return formatDuration(ms / 1000);

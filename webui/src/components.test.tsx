@@ -143,7 +143,7 @@ describe("Composer", () => {
     const box = screen.getByLabelText("Message");
     await userEvent.type(box, "  do the thing  ");
     await userEvent.click(screen.getByTestId("composer-submit"));
-    expect(onSubmit).toHaveBeenCalledWith("do the thing", {});
+    expect(onSubmit).toHaveBeenCalledWith("do the thing", {}, []);
     expect(box).toHaveValue("");
   });
 
@@ -155,7 +155,7 @@ describe("Composer", () => {
     );
     await userEvent.type(screen.getByLabelText("Message"), "more context");
     await userEvent.click(screen.getByTestId("composer-submit"));
-    expect(onInject).toHaveBeenCalledWith("more context");
+    expect(onInject).toHaveBeenCalledWith("more context", []);
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
@@ -176,7 +176,7 @@ describe("Composer", () => {
     await userEvent.type(box, "line one{Shift>}{Enter}{/Shift}two");
     expect(onSubmit).not.toHaveBeenCalled();
     await userEvent.type(box, "{Enter}");
-    expect(onSubmit).toHaveBeenCalledWith("line one\ntwo", {});
+    expect(onSubmit).toHaveBeenCalledWith("line one\ntwo", {}, []);
   });
 
   it("disables the send button without text when not running", () => {
@@ -286,6 +286,78 @@ describe("MessageList", () => {
   it("shows the empty state", () => {
     render(<MessageList messages={[]} />);
     expect(screen.getByTestId("chat-empty")).toBeInTheDocument();
+  });
+
+  it("renders an attached user turn as the typed text plus chips, not the pointer note", () => {
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "user",
+            content:
+              "read the notes\n\nAttached files (saved inside the workspace):\n- `.task/uploads/notes.md` (5 B, text) — read it as needed.",
+            runId: "r1",
+            meta: {
+              user_text: "read the notes",
+              attachments: [
+                { name: "notes.md", path: ".task/uploads/notes.md", size: 5, kind: "text" },
+              ],
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("bubble-text")).toHaveTextContent(/^read the notes$/);
+    expect(screen.queryByText(/Attached files/)).toBeNull();
+    expect(screen.queryByText(/read it as needed/)).toBeNull();
+    expect(screen.getByTestId("bubble-attachment")).toHaveTextContent("notes.md");
+  });
+
+  it("renders an attachment-only turn as chips alone", () => {
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "user",
+            content:
+              "Attached files (saved inside the workspace):\n- `.task/uploads/plot.png` (2 B, image) — inspect with describe_image.",
+            runId: "r1",
+            meta: {
+              user_text: "",
+              attachments: [
+                { name: "plot.png", path: ".task/uploads/plot.png", size: 2, kind: "image" },
+              ],
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId("bubble-text")).toBeNull();
+    expect(screen.getByTestId("bubble-attachment")).toHaveTextContent("plot.png");
+  });
+
+  it("falls back to the content for an older attached turn without typed text", () => {
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "user",
+            content:
+              "old turn\n\nAttached files (saved inside the workspace):\n- `.task/uploads/old.md` (1 B, text) — read it as needed.",
+            runId: "r1",
+            meta: {
+              attachments: [
+                { name: "old.md", path: ".task/uploads/old.md", size: 1, kind: "text" },
+              ],
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("bubble-text")).toHaveTextContent(
+      /Attached files \(saved inside the workspace\)/,
+    );
+    expect(screen.getByTestId("bubble-attachment")).toHaveTextContent("old.md");
   });
 
   it("renders an internal notice as a centered warning card, not a user bubble", () => {
@@ -1077,10 +1149,14 @@ describe("ModeChip", () => {
     expect(screen.getByTestId("mode-chip")).toHaveTextContent("review=review");
     await userEvent.type(screen.getByLabelText("Message"), "go");
     await userEvent.click(screen.getByTestId("composer-submit"));
-    expect(onSubmit).toHaveBeenCalledWith("go", {
-      plan_mode: "auto",
-      task_reviewer_mode: "review",
-    });
+    expect(onSubmit).toHaveBeenCalledWith(
+      "go",
+      {
+        plan_mode: "auto",
+        task_reviewer_mode: "review",
+      },
+      [],
+    );
   });
 
   it("closes on the close button, Escape and a click outside", async () => {

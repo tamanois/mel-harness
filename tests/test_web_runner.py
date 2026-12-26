@@ -23,6 +23,7 @@ from core.config import Settings
 from tools.spec import ToolSet, ToolSpec
 from web import events
 from web import runner as runner_module
+from web import uploads as uploads_module
 
 NOOP_TOOL: dict[str, Any] = {
     "type": "function",
@@ -566,3 +567,176 @@ class RunTotalsTests(unittest.TestCase):
         ]
         self.assertEqual(len(failures), 1)
         self.assertTrue(channel.closed)
+
+
+class AttachmentTests(unittest.TestCase):
+    """Staged uploads bound into the task storage and named in the user turn."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+        self.emitter = _Emitter(self)
+
+    def _stage(self, name: str, data: bytes) -> str:
+        writer = uploads_module.StagedWriter(self.agent_dir, name, max_bytes=4096)
+        writer.write(data)
+        return writer.finish()["upload_id"]
+
+    def _runner(self) -> runner_module.Runner:
+        return runner_module.Runner(_settings(self.agent_dir), self.emitter)
+
+    def test_run_binds_attachments_and_appends_the_note_to_the_first_turn(self):
+        upload_id = self._stage("notes.md", b"hello")
+        seen: list[list[dict[str, Any]]] = []
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            seen.append([dict(message) for message in kwargs["messages"]])
+            return _final()
+
+        runner = self._runner()
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            status = runner.run("read the notes", attachments=[upload_id])
+        self.assertEqual(status, "completed")
+        saved = self.agent_dir / "tasks" / runner.task_id / "storage" / "uploads" / "notes.md"
+        self.assertEqual(saved.read_bytes(), b"hello")
+        user_turns = [str(m.get("content") or "") for m in seen[0] if m.get("role") == "user"]
+        turn = next(content for content in user_turns if content.startswith("read the notes"))
+        self.assertIn(".task/uploads/notes.md", turn)
+        self.assertIn("read it as needed", turn)
+        transcript = [
+            payload
+            for payload in self.emitter.events
+            if payload["type"] == events.KIND_TRANSCRIPT and payload.get("role") == "user"
+        ]
+        self.assertEqual(len(transcript), 1)
+        meta = transcript[0]["meta"]
+        self.assertEqual(meta["attachments"][0]["path"], ".task/uploads/notes.md")
+        self.assertEqual(meta["attachments"][0]["kind"], "text")
+        self.assertEqual(meta["attachments"][0]["size"], 5)
+        # The bubble shows what the person typed; the model still reads the note.
+        self.assertEqual(meta["user_text"], "read the notes")
+        self.assertIn("Attached files (saved inside the workspace):", transcript[0]["content"])
+
+    def test_an_attachment_only_goal_becomes_the_first_turn(self):
+        upload_id = self._stage("plot.png", b"\x89PNG")
+        seen: list[list[dict[str, Any]]] = []
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            seen.append([dict(message) for message in kwargs["messages"]])
+            return _final()
+
+        runner = self._runner()
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            status = runner.run("", attachments=[upload_id])
+        self.assertEqual(status, "completed")
+        user_turns = [str(m.get("content") or "") for m in seen[0] if m.get("role") == "user"]
+        self.assertTrue(user_turns[0].startswith("Attached files (saved inside the workspace):"))
+        self.assertIn(".task/uploads/plot.png", user_turns[0])
+        self.assertIn("inspect with describe_image", user_turns[0])
+        transcript = [
+            payload
+            for payload in self.emitter.events
+            if payload["type"] == events.KIND_TRANSCRIPT and payload.get("role") == "user"
+        ]
+        meta = transcript[0]["meta"]
+        self.assertEqual(meta["user_text"], "")
+        self.assertEqual(meta["attachments"][0]["name"], "plot.png")
+
+    def test_an_unknown_attachment_degrades_to_the_plain_turn(self):
+        seen: list[list[dict[str, Any]]] = []
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            seen.append([dict(message) for message in kwargs["messages"]])
+            return _final()
+
+        runner = self._runner()
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            status = runner.run("do the thing", attachments=["ffffffffffff"])
+        self.assertEqual(status, "completed")
+        user_turns = [str(m.get("content") or "") for m in seen[0] if m.get("role") == "user"]
+        self.assertIn("do the thing", user_turns)
+        transcript = [
+            payload
+            for payload in self.emitter.events
+            if payload["type"] == events.KIND_TRANSCRIPT and payload.get("role") == "user"
+        ]
+        self.assertNotIn("attachments", transcript[0].get("meta") or {})
+        self.assertNotIn("user_text", transcript[0].get("meta") or {})
+
+    def test_a_queued_injection_binds_its_attachment_at_the_turn_boundary(self):
+        upload_id = self._stage("late.md", b"late")
+        seen: list[list[dict[str, Any]]] = []
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            seen.append([dict(message) for message in kwargs["messages"]])
+            return _final()
+
+        runner = self._runner()
+        # Queued before the task exists: binding happens when the loop polls control.
+        runner.inject("look at this", [upload_id])
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            status = runner.run("do the thing")
+        self.assertEqual(status, "completed")
+        user_turns = [str(m.get("content") or "") for m in seen[0] if m.get("role") == "user"]
+        injected = [content for content in user_turns if content.startswith("look at this")]
+        self.assertEqual(len(injected), 1)
+        self.assertIn(".task/uploads/late.md", injected[0])
+        saved = self.agent_dir / "tasks" / runner.task_id / "storage" / "uploads" / "late.md"
+        self.assertTrue(saved.is_file())
+        # The injected turn carries the same display meta as the goal turn.
+        transcript = [
+            payload
+            for payload in self.emitter.events
+            if payload["type"] == events.KIND_TRANSCRIPT and payload.get("role") == "user"
+        ]
+        injected_entry = next(
+            payload
+            for payload in transcript
+            if str(payload.get("content") or "").startswith("look at this")
+        )
+        meta = injected_entry["meta"]
+        self.assertEqual(meta["user_text"], "look at this")
+        self.assertEqual(meta["attachments"][0]["path"], ".task/uploads/late.md")
+        self.assertEqual(meta["attachments"][0]["kind"], "text")
+        self.assertEqual(meta["attachments"][0]["size"], 4)
+
+    def test_an_injection_during_the_final_answer_is_answered(self):
+        upload_id = self._stage("mid-answer.md", b"mid")
+        seen: list[list[dict[str, Any]]] = []
+        runner = self._runner()
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            seen.append([dict(message) for message in kwargs["messages"]])
+            if len(seen) == 1:
+                # The user types while the final answer is being generated.
+                runner.inject("also check this", [upload_id])
+            return _final(f"answer {len(seen)}")
+
+        with mock.patch.object(runner_module, "build_agent", return_value=_agent()), \
+                mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            status = runner.run("do the thing")
+        self.assertEqual(status, "completed")
+        self.assertEqual(len(seen), 2)
+        injected = [
+            str(m.get("content") or "")
+            for m in seen[1]
+            if m.get("role") == "user" and str(m.get("content") or "").startswith("also check this")
+        ]
+        self.assertEqual(len(injected), 1)
+        self.assertIn(".task/uploads/mid-answer.md", injected[0])
+        self.assertEqual(runner._run.text if runner._run else "", "answer 2")
+        transcript = [
+            payload
+            for payload in self.emitter.events
+            if payload["type"] == events.KIND_TRANSCRIPT and payload.get("role") == "user"
+        ]
+        self.assertTrue(
+            any(".task/uploads/mid-answer.md" in str(payload.get("content") or "") for payload in transcript)
+        )
+        saved = self.agent_dir / "tasks" / runner.task_id / "storage" / "uploads" / "mid-answer.md"
+        self.assertTrue(saved.is_file())

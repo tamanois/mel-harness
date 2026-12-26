@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  type AttachmentInfo,
   createRun,
   deleteTask,
   getAuthToken,
@@ -32,7 +33,7 @@ import { HealthPage } from "./components/HealthPage";
 import { DependenciesPage } from "./components/DependenciesPage";
 import { LogsModal } from "./components/LogsModal";
 import { Menu } from "./components/Menu";
-import { MessageList, type ChatMessage } from "./components/MessageList";
+import { MessageList, userTurnText, type ChatMessage } from "./components/MessageList";
 import { SettingsPage } from "./components/SettingsPage";
 import { StatusStrip } from "./components/StatusStrip";
 import { TaskDrawer } from "./components/TaskDrawer";
@@ -53,6 +54,37 @@ import {
 
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
 const PAGE_SIZE = 8;
+
+/** One sent-but-not-yet-echoed user turn, shown optimistically in the chat. */
+interface PendingMessage {
+  id: number;
+  text: string;
+  baseline: number;
+  attachments: AttachmentInfo[];
+}
+
+/** Does a transcript user turn carry this pending message?
+ *
+ *  Compares the *displayed* text (what the person typed, `meta.user_text`) — the
+ *  journaled `content` also names the attached files — and, for a pending item
+ *  with files, requires the turn to carry an attachment of the same name. */
+function pendingCarried(
+  message: { role?: string; content: string; meta?: Record<string, unknown> },
+  pending: { text: string; attachments: AttachmentInfo[] },
+): boolean {
+  if (message.role !== "user") return false;
+  if (userTurnText(message) !== pending.text) return false;
+  if (pending.attachments.length === 0) return true;
+  const raw = message.meta?.attachments;
+  if (!Array.isArray(raw)) return false;
+  const names = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const name = (item as Record<string, unknown>).name;
+    if (typeof name === "string" && name) names.add(name);
+  }
+  return pending.attachments.some((item) => names.has(item.name));
+}
 
 export default function App() {
   const [route] = useRoute();
@@ -97,9 +129,7 @@ export default function App() {
   // Sent messages shown immediately, before the run's transcript event lands.
   // `baseline` is how many matching user messages the server already had at
   // submit time, so a repeated identical message is not cleared too early.
-  const [pendingMessages, setPendingMessages] = useState<
-    Array<{ id: number; text: string; baseline: number }>
-  >([]);
+  const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
   const pendingSeqRef = useRef(0);
   const [nextRunReplan, setNextRunReplan] = useState(false);
   const [nextRunReviewOnly, setNextRunReviewOnly] = useState(false);
@@ -381,15 +411,17 @@ export default function App() {
     setError(err instanceof Error ? err.message : String(err));
   }
 
-  function addPending(text: string): number {
+  function addPending(text: string, attachments: AttachmentInfo[] = []): number {
     const id = ++pendingSeqRef.current;
     setPendingMessages((current) => {
-      const existing = current.filter((pending) => pending.text === text).length;
+      const existing = current.filter(
+        (pending) => pending.text === text && pending.attachments.length === attachments.length,
+      ).length;
       let serverMatches = 0;
       for (const message of liveMessages) {
-        if (message.role === "user" && message.content === text) serverMatches += 1;
+        if (pendingCarried(message, { text, attachments })) serverMatches += 1;
       }
-      return [...current, { id, text, baseline: serverMatches + existing }];
+      return [...current, { id, text, baseline: serverMatches + existing, attachments }];
     });
     return id;
   }
@@ -398,9 +430,10 @@ export default function App() {
     setPendingMessages((current) => current.filter((pending) => pending.id !== id));
   }
 
-  async function handleCreate(goal: string, options: { exec_mode?: string; plan_mode?: string; task_reviewer_mode?: string }) {
+  async function handleCreate(goal: string, options: { exec_mode?: string; plan_mode?: string; task_reviewer_mode?: string }, attachments: AttachmentInfo[] = []) {
     setError("");
-    const pendingId = addPending(goal);
+    const pendingId = addPending(goal, attachments);
+    const attachmentIds = attachments.map((item) => item.upload_id);
     const overrides = {
       ...options,
       replan: nextRunReplan || undefined,
@@ -409,7 +442,7 @@ export default function App() {
     setNextRunReplan(false);
     setNextRunReviewOnly(false);
     try {
-      const run = await createRun(goal, taskId, Boolean(taskId), overrides);
+      const run = await createRun(goal, taskId, Boolean(taskId), overrides, attachmentIds);
       if (!taskId) draftWorkerRef.current = run.worker_id;
       attach(run.worker_id);
       void loadTasks(1);
@@ -420,7 +453,7 @@ export default function App() {
           // Another tab (or a just-started run) owns this task: follow it and
           // treat the message the way the composer would on a live run.
           attach(existing);
-          injectMessage(existing, goal).catch((injectError) => {
+          injectMessage(existing, goal, attachmentIds).catch((injectError) => {
             removePending(pendingId);
             fail(injectError);
           });
@@ -432,10 +465,14 @@ export default function App() {
     }
   }
 
-  function handleInject(text: string) {
+  function handleInject(text: string, attachments: AttachmentInfo[] = []) {
     if (!workerId) return;
-    const pendingId = addPending(text);
-    injectMessage(workerId, text).catch((err) => {
+    const pendingId = addPending(text, attachments);
+    injectMessage(
+      workerId,
+      text,
+      attachments.map((item) => item.upload_id),
+    ).catch((err) => {
       removePending(pendingId);
       fail(err);
     });
@@ -529,6 +566,17 @@ export default function App() {
     role: "user",
     content: pending.text,
     runId: "",
+    // The optimistic bubble already shows chips; its text is the raw typed text
+    // (no note), so `userTurnText` falls back to the content here.
+    meta: pending.attachments.length
+      ? {
+          attachments: pending.attachments.map(({ name, size, kind }) => ({
+            name,
+            size,
+            kind,
+          })),
+        }
+      : undefined,
   }));
   const displayMessages: Omit<ChatMessage, "key">[] =
     route.name === "new" ? pendingChat : [...liveMessages, ...pendingChat];
@@ -540,7 +588,7 @@ export default function App() {
       const next = current.filter((pending) => {
         let carried = 0;
         for (const message of liveMessages) {
-          if (message.role === "user" && message.content === pending.text) carried += 1;
+          if (pendingCarried(message, pending)) carried += 1;
         }
         return carried <= pending.baseline;
       });
@@ -763,7 +811,9 @@ export default function App() {
                 running={running}
                 stopping={stopPending}
                 disabled={route.name === "task" && !taskId}
-                onSubmit={(goal, options) => void handleCreate(goal, options)}
+                onSubmit={(goal, options, attachments) =>
+                  void handleCreate(goal, options, attachments)
+                }
                 onInject={handleInject}
                 onStop={handleStop}
               />

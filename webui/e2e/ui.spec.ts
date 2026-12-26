@@ -21,7 +21,7 @@ async function startRun(page: import("@playwright/test").Page, goal: string) {
   const started = page.waitForResponse(
     (response) => response.url().endsWith("/api/runs") && response.request().method() === "POST",
   );
-  await page.getByLabel("Message").fill(goal);
+  await page.getByTestId("composer-input").fill(goal);
   await page.getByTestId("composer-submit").click();
   const response = await started;
   expect(response.status()).toBe(201);
@@ -129,7 +129,7 @@ test("injects into a running run and shows the message immediately", async ({ pa
   const injected = page.waitForResponse(
     (response) => response.url().endsWith("/messages") && response.request().method() === "POST",
   );
-  await page.getByLabel("Message").fill("extra context");
+  await page.getByTestId("composer-input").fill("extra context");
   await page.getByTestId("composer-submit").click();
   // The optimistic user bubble renders before the injected transcript event.
   await expect(page.getByTestId("message-list")).toContainText("extra context");
@@ -283,7 +283,7 @@ test("sends the per-send mode chip overrides with the run request", async ({ pag
   const started = page.waitForResponse(
     (response) => response.url().endsWith("/api/runs") && response.request().method() === "POST",
   );
-  await page.getByLabel("Message").fill("do it dangerously");
+  await page.getByTestId("composer-input").fill("do it dangerously");
   await page.getByTestId("composer-submit").click();
   const response = await started;
   expect(response.status()).toBe(201);
@@ -343,4 +343,70 @@ test("the server enforces the run contract", async ({ request }) => {
   expect(page.has_more).toBe(true);
   const missing = await request.delete("/api/tasks/no-such-task");
   expect(missing.status()).toBe(404);
+});
+
+test("attaches a picked file and sends its uploaded id with the message", async ({ page }) => {
+  await page.goto("/");
+  const upload = page.waitForResponse(
+    (response) => response.url().includes("/api/uploads") && response.request().method() === "POST",
+  );
+  await page.setInputFiles('[data-testid="composer-file-input"]', {
+    name: "notes.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("# notes\nhello\n"),
+  });
+  const uploadResponse = await upload;
+  expect(uploadResponse.status()).toBe(201);
+  const chip = page.getByTestId("composer-attachment");
+  await expect(chip).toHaveAttribute("data-state", "ready");
+  await expect(chip).toContainText("notes.md");
+  // An attachment alone is enough to enable Send.
+  await expect(page.getByTestId("composer-submit")).toBeEnabled();
+  await page.getByTestId("composer-input").fill("read the notes");
+  const started = page.waitForResponse(
+    (response) => response.url().endsWith("/api/runs") && response.request().method() === "POST",
+  );
+  await page.getByTestId("composer-submit").click();
+  const body = (await started).request().postDataJSON() as Record<string, unknown>;
+  expect(body.goal).toBe("read the notes");
+  expect(body.attachments).toEqual([expect.stringMatching(/^a[0-9a-f]+$/)]);
+  await expect(chip).toHaveCount(0);
+});
+
+test("shows an attached turn as the typed text plus chips, never the pointer note", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await openTask(page, OLD);
+  const upload = page.waitForResponse(
+    (response) => response.url().includes("/api/uploads") && response.request().method() === "POST",
+  );
+  await page.setInputFiles('[data-testid="composer-file-input"]', {
+    name: "brief.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("# brief\nhello\n"),
+  });
+  expect((await upload).status()).toBe(201);
+  await page.getByTestId("composer-input").fill("read the attached brief");
+  const started = page.waitForResponse(
+    (response) => response.url().endsWith("/api/runs") && response.request().method() === "POST",
+  );
+  await page.getByTestId("composer-submit").click();
+  const body = (await started).request().postDataJSON() as Record<string, unknown>;
+  expect(body.task_id).toBe(OLD);
+  expect(body.attachments).toEqual([expect.stringMatching(/^a[0-9a-f]+$/)]);
+  // Wait for the live transcript to render (the scripted assistant turn): the
+  // journaled user turn — whose content names the file — is already there.
+  await expect(page.getByTestId("message-list")).toContainText(
+    "I'll start by inspecting the workspace.",
+  );
+  const userBubble = page
+    .getByTestId("message-list")
+    .locator('[data-role="user"]')
+    .filter({ hasText: "read the attached brief" });
+  await expect(userBubble).toHaveCount(1);
+  await expect(userBubble.getByTestId("bubble-attachment")).toContainText("brief.md");
+  await expect(userBubble).not.toContainText("Attached files (saved inside the workspace)");
+  // Let the run reach its terminal state so the next test finds the task idle.
+  await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
 });

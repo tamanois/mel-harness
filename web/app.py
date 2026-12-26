@@ -52,7 +52,7 @@ from core import run_log
 from core.config import Settings
 from tools.files.checklist import checklist_progress
 from tools.files.service import FileTools
-from web import dependencies, events, log_stream, settings_store
+from web import dependencies, events, log_stream, settings_store, uploads
 from web.workers import AgentWorker, WorkerError, build_worker_env
 
 LOGGER = logging.getLogger("web.app")
@@ -77,6 +77,8 @@ class RunRequest(BaseModel):
     resume: bool = False
     replan: bool = False
     review_only: bool = False
+    #: Staged upload ids (from ``POST /api/uploads``) attached to the goal message.
+    attachments: list[str] = []
     #: Per-run autonomy overrides; empty keeps the configured setting.
     exec_mode: str = ""
     plan_mode: str = ""
@@ -84,7 +86,9 @@ class RunRequest(BaseModel):
 
 
 class MessageRequest(BaseModel):
-    text: str
+    text: str = ""
+    #: Staged upload ids attached to the injected user turn.
+    attachments: list[str] = []
 
 
 class ApprovalRequest(BaseModel):
@@ -311,6 +315,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if record is None:
             raise HTTPException(status_code=404, detail="unknown run")
         return record
+
+    def attachment_ids(raw: list[str]) -> list[str]:
+        """Validate staged upload ids for one message (dedupe, cap, existence)."""
+        current = app.state.settings
+        unique: list[str] = []
+        for value in raw or []:
+            text = str(value or "").strip()
+            if text and text not in unique:
+                unique.append(text)
+        limit = int(current.web_upload_max_files)
+        if len(unique) > limit:
+            raise HTTPException(
+                status_code=422,
+                detail=f"at most {limit} attachments per message",
+            )
+        container = Path(current.llm_agent_dir)
+        for value in unique:
+            if uploads.staged_upload(container, value) is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"unknown or expired attachment: {value!r}",
+                )
+        return unique
+
+    @app.post("/api/uploads", status_code=201)
+    async def upload_attachment(request: Request, name: str = "") -> dict[str, Any]:
+        """Stage one uploaded file (raw body) and return its id and descriptor.
+
+        One request carries one file ("Content-Type: application/octet-stream") so
+        no multipart dependency is needed. The cap is enforced while streaming.
+        """
+        if not str(name).strip():
+            raise HTTPException(status_code=400, detail="name must not be empty")
+        current = app.state.settings
+        container = Path(current.llm_agent_dir)
+        uploads.cleanup_stale(container)
+        writer = uploads.StagedWriter(
+            container, name, max_bytes=int(current.web_upload_max_bytes)
+        )
+        try:
+            async for chunk in request.stream():
+                writer.write(chunk)
+        except uploads.UploadTooLarge as exc:
+            writer.abort()
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except BaseException:
+            writer.abort()
+            raise
+        descriptor = writer.finish()
+        LOGGER.info(
+            "upload staged id=%s kind=%s bytes=%d",
+            descriptor["upload_id"],
+            descriptor["kind"],
+            descriptor["size"],
+        )
+        return descriptor
 
     @app.get("/healthz")
     async def healthz() -> dict[str, bool]:
@@ -875,14 +935,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/runs", status_code=201)
     async def create_run(body: RunRequest) -> dict[str, str]:
-        if not (body.goal.strip() or body.resume or body.review_only):
-            raise HTTPException(status_code=400, detail="a run needs a goal, or resume")
+        attachments = attachment_ids(body.attachments)
+        if not (body.goal.strip() or attachments or body.resume or body.review_only):
+            raise HTTPException(status_code=400, detail="a run needs a goal, attachments, or resume")
         # One live run per task: a second runner on the same task would race the
         # journal and context pointer, so the caller gets the live worker instead.
         if body.task_id.strip():
             with app.state.lock:
                 for worker_id, record in app.state.workers.items():
-                    if record.task_id == body.task_id.strip() and record.worker.alive:
+                    # A run that already emitted its end event is not live: the
+                    # process may still be exiting, but a follow-up belongs to a
+                    # new run, never to the finished one.
+                    if (
+                        record.task_id == body.task_id.strip()
+                        and record.worker.alive
+                        and not record.finished
+                    ):
                         raise HTTPException(
                             status_code=409,
                             detail={
@@ -922,6 +990,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "resume": body.resume,
                     "replan": body.replan,
                     "review_only": body.review_only,
+                    "attachments": attachments,
                     "overrides": overrides,
                 },
                 timeout=30.0,
@@ -937,7 +1006,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         worker_id: str, method: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         record = record_for(worker_id)
-        if not record.worker.alive:
+        # A finished run may still be exiting; accepting a command now would
+        # silently drop it, so tell the caller the run has already ended.
+        if not record.worker.alive or record.finished:
             raise HTTPException(status_code=409, detail="this run has already ended")
         try:
             record.worker.post(method, params)
@@ -947,9 +1018,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/runs/{worker_id}/messages")
     async def inject_message(worker_id: str, body: MessageRequest) -> dict[str, Any]:
-        if not body.text.strip():
+        attachments = attachment_ids(body.attachments)
+        if not body.text.strip() and not attachments:
             raise HTTPException(status_code=400, detail="text must not be empty")
-        return await _command(worker_id, "inject", {"text": body.text})
+        return await _command(
+            worker_id, "inject", {"text": body.text, "attachments": attachments}
+        )
 
     @app.post("/api/runs/{worker_id}/approvals")
     async def resolve_approval(worker_id: str, body: ApprovalRequest) -> dict[str, Any]:

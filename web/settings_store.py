@@ -795,6 +795,15 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
         "web_port", "Port", "int", "Server", restart=True, min=1, max=65535,
         help="TCP port for the web UI and API.",
     ),
+    FieldSpec(
+        "web_upload_max_bytes", "Max attachment size (bytes)", "int", "Server", min=1,
+        help="Largest single file the conversation UI may attach to a message. "
+        "The upload endpoint refuses anything larger.",
+    ),
+    FieldSpec(
+        "web_upload_max_files", "Max attachments per message", "int", "Server", min=1,
+        help="Most files one conversation message may carry.",
+    ),
 )
 
 FIELD_BY_NAME = {spec.name: spec for spec in EDITABLE_FIELDS}
@@ -1067,6 +1076,7 @@ SETTINGS_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     ),
     "Server": (
         ("Security", ("web_auth_token",)),
+        ("Attachments", ("web_upload_max_bytes", "web_upload_max_files")),
         ("Binding", ("web_host", "web_port")),
     ),
 }

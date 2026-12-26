@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDuration, formatElapsed, formatUsage } from "./format";
+import { formatBytes, formatDuration, formatElapsed, formatUsage } from "./format";
 
 describe("formatDuration", () => {
   it("formats milliseconds, seconds, minutes and hours", () => {
@@ -30,5 +30,19 @@ describe("formatUsage", () => {
     expect(formatUsage({ prompt_tokens: null, completion_tokens: null, total_tokens: null })).toBe(
       "prompt=? completion=? total=?",
     );
+  });
+});
+
+describe("formatBytes", () => {
+  it("formats bytes, kilobytes, megabytes and gigabytes", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(2048)).toBe("2.0 KB");
+    expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+    expect(formatBytes(3 * 1024 * 1024 * 1024)).toBe("3.0 GB");
+  });
+  it("returns ? for invalid input", () => {
+    expect(formatBytes(Number.NaN)).toBe("?");
+    expect(formatBytes(-1)).toBe("?");
   });
 });

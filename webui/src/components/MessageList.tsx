@@ -8,6 +8,7 @@ import { CopyButton } from "./CopyButton";
 import { Markdown } from "./Markdown";
 import { PlanCard, type PlanCardPayload } from "./PlanCard";
 import { ToolActivityCard, type ToolCallLike } from "./ToolActivityCard";
+import { formatBytes } from "../format";
 import { useToolVisibility } from "../toolVisibility";
 
 export interface ChatMessage {
@@ -31,6 +32,49 @@ function metaKind(message: { meta?: Record<string, unknown> }): string {
 function metaString(message: { meta?: Record<string, unknown> }, key: string): string {
   const value = message.meta?.[key];
   return typeof value === "string" ? value : "";
+}
+
+interface DisplayAttachment {
+  name: string;
+  path: string;
+  size?: number;
+  kind?: string;
+}
+
+/** The ``meta.attachments`` descriptors a user turn carries, normalized for rendering. */
+function messageAttachments(message: { meta?: Record<string, unknown> }): DisplayAttachment[] {
+  const raw = message.meta?.attachments;
+  if (!Array.isArray(raw)) return [];
+  const out: DisplayAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const name = typeof record.name === "string" ? record.name : "";
+    if (!name) continue;
+    out.push({
+      name,
+      path: typeof record.path === "string" ? record.path : "",
+      size: typeof record.size === "number" ? record.size : undefined,
+      kind: typeof record.kind === "string" ? record.kind : undefined,
+    });
+  }
+  return out;
+}
+
+/** The text a user bubble shows: what the person typed, not the model-facing note.
+ *
+ *  `content` carries the pointer block naming attached files (that is what the
+ *  model reads); `meta.user_text` holds the verbatim typed text, empty for an
+ *  attachment-only turn. Entries without it (plain turns, older journals) fall
+ *  back to `content`. */
+export function userTurnText(message: {
+  role?: string;
+  content: string;
+  meta?: Record<string, unknown>;
+}): string {
+  if (message.role !== "user") return message.content;
+  const typed = message.meta?.user_text;
+  return typeof typed === "string" ? typed : message.content;
 }
 
 /** Merge the planner's plan documents with their summary entries into plan cards.
@@ -240,6 +284,10 @@ function Bubble({
     );
   }
   const calls = showCalls ? message.tool_calls ?? [] : [];
+  const attachments = messageAttachments(message);
+  // The user's own words only: the attachment pointer note stays in the content
+  // the model reads, never in the bubble.
+  const text = userTurnText(message);
   return (
     <div
       className={`bubble bubble-${message.role}${reviewer ? " bubble-reviewer" : ""}`}
@@ -251,9 +299,26 @@ function Bubble({
           task reviewer{label ? ` · ${label}` : ""}
         </header>
       )}
-      {message.content && (
+      {text && (
         <div className="bubble-text" data-testid="bubble-text">
-          {message.role === "user" ? <p>{message.content}</p> : <Markdown text={message.content} />}
+          {message.role === "user" ? <p>{text}</p> : <Markdown text={text} />}
+        </div>
+      )}
+      {attachments.length > 0 && (
+        <div className="bubble-attachments" data-testid="bubble-attachments">
+          {attachments.map((item, index) => (
+            <span
+              key={`${item.name}-${index}`}
+              className="attachment-chip attachment-chip-static"
+              data-testid="bubble-attachment"
+              title={item.path || item.name}
+            >
+              <span className="attachment-name">{item.name}</span>
+              {typeof item.size === "number" && (
+                <span className="attachment-size">{formatBytes(item.size)}</span>
+              )}
+            </span>
+          ))}
         </div>
       )}
       {calls.map((call, callIndex) => {

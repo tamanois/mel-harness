@@ -118,7 +118,8 @@ octet-stream attachment via `FileTools.read_bytes`/`operations.read_file_bytes`,
 `MAX_DOWNLOAD_BYTES`), context snapshot (`GET /api/tasks/{id}/context`), latest-run status summary (`GET /api/tasks/{id}/status`), run list + per-run log tail (`GET /api/tasks/{id}/runs`, `…/runs/<run>/log`), approvals + plan answers, settings GET/PATCH, dependencies probe + whitelisted install actions (`/api/dependencies…`), logs tail, health incl. `name`/`model_configured`/`spa_built`), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples; binds `0.0.0.0` by default (warns when open without a token) |
 | `web/worker.py` | One run per subprocess: JSON-RPC on stdin, versioned events on stdout (real stdout is redirected to the logger); `_apply_overrides` re-copies `Settings` for the run's exec/plan/reviewer modes |
 | `web/workers.py` | Server-side spawner: one worker per run, `build_worker_env(settings)` re-materializes every Settings field as an uppercase env var (None pops a stale var, `SecretStr` unwrapped, containers JSON-dumped) so the subprocess reads the server's live config |
-| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); emits run-wide accounting (`cumulative_usage`, `run_elapsed_ms`, `run_tool_calls_made`, `context_messages` on `loop`; total elapsed/usage on `run_finished` and the run record's `fields`); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer; journals reviewer turns with `meta.scope="task_reviewer"`; passes a stop-only control into the planner and reviewer; builds a Telegram-only notifier (`desktop=False`) and sends the outcome notice with the shared completion summary |
+| `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); emits run-wide accounting (`cumulative_usage`, `run_elapsed_ms`, `run_tool_calls_made`, `context_messages` on `loop`; total elapsed/usage on `run_finished` and the run record's `fields`); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer; journals reviewer turns with `meta.scope="task_reviewer"`; passes a stop-only control into the planner and reviewer; builds a Telegram-only notifier (`desktop=False`) and sends the outcome notice with the shared completion summary; binds conversation-UI attachment ids into the task's `storage/uploads/` and appends the pointer note to the first turn (and at injection boundaries) |
+| `web/uploads.py` | Conversation-UI attachments: raw-body upload staging under `LLM_AGENT_DIR/uploads-staging/<upload_id>/` (TTL 1 h, lazy cleanup), filename sanitizing, kind classification (`image`/`text`/`binary`), binding into a task's `storage/uploads/` (`.task/uploads/<name>`, `-2` on collision, staged file consumed), and the deterministic pointer note (`attachment_note`) appended to the user turn |
 | `web/approvals.py` | `WebApprover`: nonce cards with risk/purpose/narration, blocking `resolve`, `cancel_all` on stop (permanent: a later `ask` is denied without a card); `normalize_decision` maps the wire vocabulary |
 | `web/plan_questions.py` | `PlanQuestioner`: the interactive-plan card channel — emits `plan_questions`, blocks on `resolve`, accepts the recommended answers on timeout, `cancel_all` on stop (permanent: a stop that lands before `ask` never opens a card) |
 | `web/events.py` | The versioned event schema (`SCHEMA_VERSION=3`) incl. the `log` and `plan_questions` kinds; kind-for-kind parity with `webui/src/events.ts` is enforced by `tests/test_web_events_parity.py` |
@@ -266,6 +267,24 @@ unconfigured endpoint never reaches the model as an always-failing tool. Every c
 planner, sub-agent) goes through it, and `cli/run_agent.py` logs one warning naming the missing
 setting. Both requests now carry `web_timeout`; `browser_fetch` carries the separate
 `web_browser_timeout` (higher, because a real Chromium has to launch).
+
+**Web attachments** (`web/uploads.py`, `web/app.py`, `web/runner.py`) — the conversation UI
+attaches files pointer-first. `POST /api/uploads?name=<filename>` takes one raw body (no
+`python-multipart`), caps it at `web_upload_max_bytes`, sanitizes the name and stages it under
+`LLM_AGENT_DIR/uploads-staging/<upload_id>/` (stale entries expire after an hour).
+`POST /api/runs` and `POST /api/runs/{worker}/messages` take `attachments: [upload_id, ...]`
+(capped by `web_upload_max_files`; goal/text or attachments, never both empty). The runner binds
+the ids into the task's storage as `.task/uploads/<name>` (collisions get `-2`; the staged file is
+consumed) and appends a deterministic pointer note to the user turn: images may name
+`describe_image`, text files say “read it as needed”, other binary files say “inspect it as
+needed”. The agent reads files with the existing file tools; no bytes enter the journal,
+transcript events, checkpoints or logs. The note is model-facing text only: the chat bubble
+shows what the person typed plus chips, driven by `meta.user_text` (verbatim typed text, `""`
+for an attachment-only turn) and `meta.attachments` (`name`/`path`/`size`/`kind`) — built by
+`web/uploads.py::attachment_meta` and attached to the goal entry and, through `client/tool_loop.py::TurnMessage`, to injected turns too (a
+`TurnMessage` carries journal-only meta; plain `TurnControl` strings still work).
+`webui/src/components/MessageList.tsx::userTurnText` picks `meta.user_text` when present and
+otherwise renders `content` (older journals keep the note); the tool loop stays text-only.
 
 **Browser tools** — two independent paths: `browser_fetch` (`tools/web.py`, Python Playwright,
 always offered as a fallback) and `browser_explore` (`tools/browser.py`, Playwright MCP).
@@ -681,6 +700,17 @@ assistant-turn boundary inside a phase, and `_interactive_refine` re-checks the 
 questions and after `ask` returns (including timeout answers). A worker killed after
 `STOP_GRACE_SECONDS` emits no `run_finished`; the SPA settles on SSE close by re-reading
 `/api/tasks/{id}/status` instead of staying in "Stopping…".
+
+**Late injections** — a direction queued through the run control lands at the next assistant-turn
+boundary (attachments are bound there too). A queued entry is a string or a `TurnMessage`
+(`client/tool_loop.py`: `text` plus optional journal-only `meta`, e.g. the attachment display
+meta); the loop appends the plain role/content message and mirrors `meta` into the journal
+exactly like the guard notices — it never enters the provider payload. When an answer with no
+tool calls arrives while a
+message is still queued, the tool loop polls the control once more: with turn budget left it
+appends the superseded answer plus the queued user turn(s), keeps looping (so the follow-up answer
+is the run's final answer), and the superseded answer stays in the journal and context. At the
+turn ceiling or on a forced final turn the late message stays queued, as before.
 
 **Task working notes, global memory, evidence and journal** — `web_fetch` persists its full
 payload to `tasks/<id>/storage/<evidence_dir>` (readable as `.task/evidence/`) and returns

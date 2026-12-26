@@ -46,16 +46,30 @@ TurnValidator = Callable[[str], bool]
 
 
 @dataclass(frozen=True, slots=True)
+class TurnMessage:
+    """One queued user turn: the text for the model plus journal-only meta.
+
+    ``meta`` is display metadata for the journal (what the person typed, the
+    attached files), never a provider payload key — it rides the journal observer
+    exactly like the guard notices' meta.
+    """
+
+    text: str
+    meta: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TurnControl:
     """One control decision for the next assistant-turn boundary.
 
     ``action`` is ``"continue"``, ``"pause"`` or ``"stop"``; ``messages`` are
     user turns to append before the next request (delivered for ``continue``
-    too, so an injected direction lands exactly once).
+    too, so an injected direction lands exactly once). An entry is either the
+    text itself or a :class:`TurnMessage` whose ``meta`` reaches the journal only.
     """
 
     action: str
-    messages: tuple[str, ...] = ()
+    messages: tuple[str | TurnMessage, ...] = ()
 
 
 class RunControl(Protocol):
@@ -343,8 +357,8 @@ def run_tool_loop(
         iteration_compaction = initial_compaction if iterations == 0 else None
         decision = _poll_control(logger, control)
         if decision is not None:
-            for text in decision.messages:
-                append({"role": "user", "content": text})
+            for text, meta in _queued_turns(decision.messages):
+                append({"role": "user", "content": text}, meta=meta)
             if decision.action == "pause":
                 raise _loop_error(
                     logger,
@@ -562,6 +576,30 @@ def run_tool_loop(
                 )
                 pending_forced = True
                 continue
+            if not forced and iterations < limits.agent_loop:
+                decision = _poll_control(logger, control)
+                if (
+                    decision is not None
+                    and decision.action == "continue"
+                    and decision.messages
+                ):
+                    # A direction injected while this answer was being generated has
+                    # no later boundary inside the loop: keep the superseded answer
+                    # in the context, append the queued user turn(s), answer next.
+                    logger.info(
+                        "tool loop late injection after answer: messages=%d",
+                        len(decision.messages),
+                    )
+                    append({"role": "assistant", "content": result.text})
+                    for text, meta in _queued_turns(decision.messages):
+                        append({"role": "user", "content": text}, meta=meta)
+                    emit(
+                        iteration_started,
+                        tool_names=[],
+                        text=result.text,
+                        usage=result.usage,
+                    )
+                    continue
             logger.info(
                 "tool loop finished iterations=%d tool_calls_made=%d finish=%s",
                 iterations,
@@ -765,6 +803,23 @@ def run_tool_loop(
 
 def _elapsed_ms(started: float) -> float:
     return (time.perf_counter() - started) * 1000
+
+
+def _queued_turns(
+    messages: Sequence[str | TurnMessage],
+) -> list[tuple[str, dict[str, Any] | None]]:
+    """Split queued user turns into ``(text, journal meta)`` pairs.
+
+    A plain string carries no meta; a :class:`TurnMessage`'s meta is copied so a
+    later mutation by the caller cannot reach the journal.
+    """
+    out: list[tuple[str, dict[str, Any] | None]] = []
+    for item in messages:
+        if isinstance(item, TurnMessage):
+            out.append((item.text, dict(item.meta) if item.meta else None))
+        else:
+            out.append((str(item), None))
+    return out
 
 
 def _poll_control(

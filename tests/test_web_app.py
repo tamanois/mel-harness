@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 
@@ -163,6 +164,7 @@ class RunEndpointTests(_AppTestCase):
                         "resume": False,
                         "replan": False,
                         "review_only": False,
+                        "attachments": [],
                         "overrides": {},
                     },
                 )
@@ -617,6 +619,35 @@ class TaskManagementTests(_AppTestCase):
         self.assertEqual(row["activity"], "")
         self.assertEqual(row["active_worker_id"], "")
 
+    def test_a_finished_but_alive_run_does_not_block_a_follow_up(self):
+        worker = _LiveWorker(
+            [
+                events.event(events.KIND_RUN_STARTED, "r1", task_id="task-live"),
+                events.event(
+                    events.KIND_RUN_FINISHED, "r1", task_id="task-live", status="completed"
+                ),
+            ]
+        )
+        client = self._client(_settings(self.agent_dir), worker=worker)
+        created = client.post("/api/runs", json={"goal": "g", "task_id": "task-live"})
+        self.assertEqual(created.status_code, 201)
+        with self.app_state_workers_lock(client) as workers:
+            record = next(iter(workers.values()))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not record.finished:
+                time.sleep(0.02)
+        self.assertTrue(record.finished)
+        self.assertTrue(record.worker.alive)
+        # A message for the ended run is refused instead of being dropped.
+        refused = client.post(
+            f"/api/runs/{record.worker_id}/messages", json={"text": "late"}
+        )
+        self.assertEqual(refused.status_code, 409)
+        # The task is not live anymore: a follow-up starts a new (resumed) run.
+        follow_up = client.post("/api/runs", json={"goal": "again", "task_id": "task-live"})
+        self.assertEqual(follow_up.status_code, 201)
+        self.assertEqual(len(self.worker.requests), 2)
+
 
 class TaskArtifactTests(_AppTestCase):
     """The plan, workspace and evidence endpoints over one real task layout."""
@@ -1035,6 +1066,100 @@ class StaticServingTests(_AppTestCase):
         with mock.patch.object(web_app, "SPA_DIST", dist):
             client = self._client(_settings(self.agent_dir))
             self.assertEqual(client.get("/healthz").json(), {"ok": True})
+
+
+class UploadAndAttachmentTests(_AppTestCase):
+    def _upload(self, client: TestClient, name: str, data: bytes = b"hello"):
+        return client.post(
+            f"/api/uploads?name={quote(name)}",
+            content=data,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+
+    def test_an_upload_is_staged_and_described(self):
+        client = self._client(_settings(self.agent_dir))
+        response = self._upload(client, "../notes.md", b"hello")
+        self.assertEqual(response.status_code, 201)
+        body = response.json()
+        self.assertEqual(body["name"], "notes.md")
+        self.assertEqual(body["size"], 5)
+        self.assertEqual(body["kind"], "text")
+        staged = self.agent_dir / "uploads-staging" / body["upload_id"] / "notes.md"
+        self.assertEqual(staged.read_bytes(), b"hello")
+
+    def test_an_upload_without_a_name_is_rejected(self):
+        client = self._client(_settings(self.agent_dir))
+        self.assertEqual(client.post("/api/uploads", content=b"x").status_code, 400)
+
+    def test_an_oversize_upload_is_refused_and_leaves_nothing_staged(self):
+        client = self._client(_settings(self.agent_dir, web_upload_max_bytes=4))
+        response = self._upload(client, "big.bin", b"12345")
+        self.assertEqual(response.status_code, 413)
+        staging = self.agent_dir / "uploads-staging"
+        self.assertEqual(list(staging.iterdir()) if staging.is_dir() else [], [])
+
+    def test_an_upload_requires_the_token_when_set(self):
+        client = self._client(_settings(self.agent_dir, web_auth_token="secret"))
+        self.assertEqual(self._upload(client, "a.txt", b"x").status_code, 401)
+
+    def test_creating_a_run_with_attachments_forwards_the_ids(self):
+        client = self._client(_settings(self.agent_dir))
+        upload = self._upload(client, "notes.md", b"hello").json()
+        response = client.post(
+            "/api/runs", json={"goal": "", "attachments": [upload["upload_id"]]}
+        )
+        self.assertEqual(response.status_code, 201)
+        params = self.worker.requests[0][1]
+        self.assertEqual(params["goal"], "")
+        self.assertEqual(params["attachments"], [upload["upload_id"]])
+
+    def test_an_unknown_attachment_is_rejected(self):
+        client = self._client(_settings(self.agent_dir))
+        response = client.post(
+            "/api/runs", json={"goal": "g", "attachments": ["ffffffffffff"]}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.worker.requests, [])
+
+    def test_too_many_attachments_are_rejected(self):
+        client = self._client(_settings(self.agent_dir, web_upload_max_files=1))
+        first = self._upload(client, "a.txt", b"a").json()
+        second = self._upload(client, "b.txt", b"b").json()
+        response = client.post(
+            "/api/runs",
+            json={"goal": "g", "attachments": [first["upload_id"], second["upload_id"]]},
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_an_attachment_only_inject_reaches_the_worker(self):
+        worker = _FakeWorker()
+        client = self._client(_settings(self.agent_dir), worker=worker)
+        worker._alive = True
+        worker._drained = True
+        worker_id = client.post("/api/runs", json={"goal": "g"}).json()["worker_id"]
+        upload = self._upload(client, "notes.md", b"hello").json()
+        response = client.post(
+            f"/api/runs/{worker_id}/messages",
+            json={"text": "", "attachments": [upload["upload_id"]]},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            worker.posted[-1],
+            ("inject", {"text": "", "attachments": [upload["upload_id"]]}),
+        )
+
+    def test_an_inject_with_an_unknown_attachment_is_rejected(self):
+        worker = _FakeWorker()
+        client = self._client(_settings(self.agent_dir), worker=worker)
+        worker._alive = True
+        worker._drained = True
+        worker_id = client.post("/api/runs", json={"goal": "g"}).json()["worker_id"]
+        response = client.post(
+            f"/api/runs/{worker_id}/messages",
+            json={"text": "", "attachments": ["ffffffffffff"]},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(worker.posted, [])
 
 
 if __name__ == "__main__":

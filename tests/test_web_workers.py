@@ -163,6 +163,7 @@ class WorkerLifecycleTests(unittest.TestCase):
                 resume: bool = False,
                 replan: bool = False,
                 review_only: bool = False,
+                attachments: tuple[str, ...] = (),
             ) -> str:
                 self._emit(events.event(events.KIND_RUN_FINISHED, "run-1", status="completed"))
                 return "completed"

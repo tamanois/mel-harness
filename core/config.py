@@ -275,6 +275,17 @@ class Settings(BaseSettings):
         description="Bearer token every /api/ request must send when set; empty disables "
         "authentication. Never logged.",
     )
+    web_upload_max_bytes: int = Field(
+        default=32 * 1024 * 1024,
+        ge=1,
+        description="Largest single file the conversation UI may attach to a message (bytes). "
+        "The upload endpoint refuses anything larger with a 413.",
+    )
+    web_upload_max_files: int = Field(
+        default=10,
+        ge=1,
+        description="Most attachments one conversation message may carry; extra ids are refused.",
+    )
 
     # --- Demo (main.py) ----------------------------------------------------
     llm_show_thinking: bool = Field(

@@ -54,6 +54,13 @@ def _apply_overrides(settings: Settings, overrides: Any) -> Settings:
     return settings.model_copy(update=update) if update else settings
 
 
+def _attachment_list(value: Any) -> list[str]:
+    """Coerce the wire attachment ids to a clean list of non-empty strings."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item.strip()]
+
+
 class _StdoutSink:
     """Captures the CLI helpers' phase banners away from the event channel.
 
@@ -106,6 +113,7 @@ def main() -> int:
         resume: bool = False,
         replan: bool = False,
         review_only: bool = False,
+        attachments: tuple[str, ...] = (),
     ) -> None:
         try:
             with contextlib.redirect_stdout(_StdoutSink()):
@@ -115,6 +123,7 @@ def main() -> int:
                     resume=resume,
                     replan=replan,
                     review_only=review_only,
+                    attachments=attachments,
                 )
             LOGGER.info("web run finished status=%s task=%s", status, runner.task_id)
         except Exception:  # noqa: BLE001 - the loop must survive its run thread
@@ -166,10 +175,11 @@ def main() -> int:
             goal = str(params.get("goal", ""))
             resume = bool(params.get("resume"))
             review_only = bool(params.get("review_only"))
+            attachments = _attachment_list(params.get("attachments"))
             if running.is_set():
                 reply = {"error": "a run is already active"}
-            elif not (goal.strip() or resume or review_only):
-                reply = {"error": "a run needs a goal, or resume to continue"}
+            elif not (goal.strip() or attachments or resume or review_only):
+                reply = {"error": "a run needs a goal, attachments, or resume to continue"}
             else:
                 # One worker serves one run: swapping the runner here applies the
                 # per-run overrides before the run thread touches it.
@@ -181,6 +191,7 @@ def main() -> int:
                     kwargs={
                         "replan": bool(params.get("replan")),
                         "review_only": review_only,
+                        "attachments": tuple(attachments),
                     },
                     daemon=True,
                     name="web-run",
@@ -196,7 +207,10 @@ def main() -> int:
             runner.stop()
             reply = {"result": {"ok": True}}
         elif method == "inject":
-            runner.inject(str(params.get("text", "")))
+            runner.inject(
+                str(params.get("text", "")),
+                attachments=_attachment_list(params.get("attachments")),
+            )
             reply = {"result": {"ok": True}}
         elif method == "resolve_approval":
             try:

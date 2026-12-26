@@ -14,7 +14,7 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.context import estimate_request
 from client.llm_client import LLMClient
-from client.tool_loop import Compaction, FinalTurn, LoopProgress
+from client.tool_loop import Compaction, FinalTurn, LoopProgress, TurnControl, TurnMessage
 from core.config import Settings
 from core.errors import LLMContextLengthError, LLMError, LLMToolLoopError
 
@@ -539,6 +539,90 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(messages[-2]["role"], "assistant")
         self.assertEqual(messages[-1]["role"], "tool")
         self.assertEqual(messages[-1]["tool_call_id"], "call_1")
+
+    def test_a_message_injected_during_the_final_answer_is_answered(self) -> None:
+        responses = [_response("first answer"), _response("second answer")]
+        completed = {"count": 0}
+        delivered = {"done": False}
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            response = responses[completed["count"]]
+            completed["count"] += 1
+            return response
+
+        def control() -> Any:
+            # The user typed while the first final answer was being generated.
+            if completed["count"] >= 1 and not delivered["done"]:
+                delivered["done"] = True
+                return TurnControl(action="continue", messages=("late direction",))
+            return None
+
+        with mock.patch.object(
+            llm_client_module, "completion", side_effect=completion
+        ) as call:
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "goal"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                control=control,
+            )
+
+        self.assertEqual(result.text, "second answer")
+        self.assertEqual(result.iterations, 2)
+        sent = call.call_args_list[1].kwargs["messages"]
+        self.assertEqual(sent[-2], {"role": "assistant", "content": "first answer"})
+        self.assertEqual(sent[-1], {"role": "user", "content": "late direction"})
+
+    def test_a_queued_turn_message_keeps_its_meta_in_the_journal_only(self) -> None:
+        responses = [_response("first answer"), _response("second answer")]
+        completed = {"count": 0}
+        delivered = {"done": False}
+        journal: list[dict[str, object]] = []
+        calls: list[dict[str, Any]] = []
+        attachments = [{"name": "notes.md", "path": ".task/uploads/notes.md", "size": 5, "kind": "text"}]
+        meta = {"user_text": "look at this", "attachments": attachments}
+
+        def completion(*args: Any, **kwargs: Any) -> _Response:
+            calls.append(kwargs)
+            response = responses[completed["count"]]
+            completed["count"] += 1
+            return response
+
+        def control() -> Any:
+            if completed["count"] >= 1 and not delivered["done"]:
+                delivered["done"] = True
+                return TurnControl(
+                    action="continue",
+                    messages=(
+                        TurnMessage(
+                            "look at this\n\nAttached files (saved inside the workspace):\n"
+                            "- `.task/uploads/notes.md` (5 B, text) — read it as needed.",
+                            meta,
+                        ),
+                    ),
+                )
+            return None
+
+        with mock.patch.object(llm_client_module, "completion", side_effect=completion):
+            result = _client(max_stagnant_rounds=10).complete(
+                [{"role": "user", "content": "goal"}],
+                tools=[WEATHER_TOOL],
+                handlers={"get_weather": lambda city: {"city": city}},
+                control=control,
+                journal=journal.append,
+            )
+
+        self.assertEqual(result.text, "second answer")
+        injected = [entry for entry in journal if entry.get("role") == "user" and "look at this" in str(entry.get("content"))]
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(injected[0]["meta"], meta)
+        # The provider payload stays the plain role/content message.
+        for call in calls:
+            for message in call["messages"]:  # type: ignore[union-attr]
+                self.assertNotIn("meta", message)
+        # The loop copies the meta, so a later caller edit cannot reach the journal.
+        meta["user_text"] = "changed"
+        self.assertEqual(injected[0]["meta"]["user_text"], "look at this")
 
     def test_max_agent_loop_guard_aborts(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))

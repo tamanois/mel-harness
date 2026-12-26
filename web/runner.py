@@ -44,9 +44,11 @@ from agents.tasks import (  # noqa: E402
     runs_dir,
     runtime_relative,
     update_task_manifest,
+    STORAGE_DIR,
+    TASKS_DIR,
 )
 from client.llm_client import LLMClient  # noqa: E402
-from client.tool_loop import Compaction, LoopProgress, TurnControl  # noqa: E402
+from client.tool_loop import Compaction, LoopProgress, TurnControl, TurnMessage  # noqa: E402
 # The CLI owns the phase machinery and the executor builder; the Runner imports
 # them so there is exactly one way a plan or an executor gets assembled.
 from cli.run_agent import (  # noqa: E402
@@ -70,7 +72,7 @@ from core.config import Settings  # noqa: E402
 from core.metrics import token_totals  # noqa: E402
 from tools.files.checklist import checklist_progress  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
-from web import events  # noqa: E402
+from web import events, uploads  # noqa: E402
 from web.approvals import WebApprover, normalize_decision  # noqa: E402
 from web.plan_questions import PlanQuestioner  # noqa: E402
 
@@ -95,6 +97,12 @@ _LOG_LEVELS = {
 }
 
 
+def _with_note(text: str, note: str) -> str:
+    """Join the user's text and an attachment pointer note, dropping empty parts."""
+    parts = [part.strip() for part in (text, note) if part and part.strip()]
+    return "\n\n".join(parts)
+
+
 class Runner:
     """Runs one task's goal turn to completion or a stop, emitting events as it goes.
 
@@ -110,7 +118,7 @@ class Runner:
         self._settings = settings
         self._emit = emit
         self._lock = threading.Lock()
-        self._pending: list[str] = []
+        self._pending: list[tuple[str, tuple[str, ...]]] = []
         self._paused = False
         self._stop = False
         self._resumed = threading.Event()
@@ -199,15 +207,18 @@ class Runner:
         self._calls_total = self._calls_base + max(0, int(progress.tool_calls_made or 0))
         return self._calls_total
 
-    def inject(self, text: str) -> None:
+    def inject(self, text: str, attachments: Sequence[str] = ()) -> None:
         """Queue user direction; it lands as a user turn at the next boundary.
 
-        A user message on a paused run is the instruction to continue, so an
-        injection also clears the pause (auto-resume) and wakes the loop.
+        ``attachments`` are staged upload ids: they are bound into the task's
+        storage and named in a pointer block when the turn lands. A user message
+        on a paused run is the instruction to continue, so an injection also
+        clears the pause (auto-resume) and wakes the loop.
         """
-        if text.strip():
+        ids = tuple(str(item).strip() for item in attachments if str(item).strip())
+        if text.strip() or ids:
             with self._lock:
-                self._pending.append(text)
+                self._pending.append((text, ids))
                 was_paused = self._paused
                 self._paused = False
             if was_paused:
@@ -225,6 +236,7 @@ class Runner:
 
     def _control(self) -> TurnControl | None:
         """One control poll, made at every assistant-turn boundary by the loop."""
+        pending: list[tuple[str, tuple[str, ...]]] = []
         with self._lock:
             if self._stop:
                 return TurnControl(action="stop")
@@ -232,10 +244,44 @@ class Runner:
                 # Injected messages stay queued until the run resumes.
                 return TurnControl(action="pause")
             if self._pending:
-                messages = tuple(self._pending)
+                pending = list(self._pending)
                 self._pending.clear()
-                return TurnControl(action="continue", messages=messages)
-        return None
+        if not pending:
+            return None
+        return TurnControl(
+            action="continue",
+            messages=tuple(self._injected_turn(text, ids) for text, ids in pending),
+        )
+
+    def _task_storage(self) -> Path:
+        """This task's storage root (the directory addressed as ``.task/``)."""
+        return Path(self._settings.llm_agent_dir) / TASKS_DIR / self.task_id / STORAGE_DIR
+
+    def _bind_uploads(self, storage: Path, upload_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Move staged uploads into ``storage/uploads`` and describe the bound files."""
+        if not upload_ids:
+            return []
+        bound = uploads.bind_uploads(self._settings.llm_agent_dir, storage, upload_ids)
+        LOGGER.info(
+            "attachments bound task=%s count=%d files=%s",
+            self.task_id,
+            len(bound),
+            ", ".join(item.name for item in bound),
+        )
+        return [item.to_dict() for item in bound]
+
+    def _injected_turn(self, text: str, upload_ids: Sequence[str]) -> TurnMessage:
+        """Bind any injected attachments, compose the turn and describe how to show it."""
+        bound: list[dict[str, Any]] = []
+        if upload_ids:
+            try:
+                bound = self._bind_uploads(self._task_storage(), upload_ids)
+            except Exception as exc:  # noqa: BLE001 - a lost attachment must not kill the run
+                LOGGER.warning("injected attachments could not be saved: %s", exc)
+        composed = _with_note(text, uploads.attachment_note(bound))
+        if composed:
+            return TurnMessage(composed, uploads.attachment_meta(bound, text) or None)
+        return TurnMessage("(attachment could not be saved)" if upload_ids else text)
 
     # ---------------------------------------------------------------------- run
 
@@ -247,10 +293,13 @@ class Runner:
         resume: bool = False,
         replan: bool = False,
         review_only: bool = False,
+        attachments: Sequence[str] = (),
     ) -> str:
         """Run the goal (or continuation) to completion or a stop; returns the status.
 
-        The status is ``completed``, ``stopped``, ``failed`` or ``aborted``; a
+        ``attachments`` are staged upload ids bound into this task's storage once
+        the task is resolved; the user turn then names the saved files. The status
+        is ``completed``, ``stopped``, ``failed`` or ``aborted``; a
         :class:`web.events` ``run_finished`` event always closes the run, even
         when the task could not be resolved.
         """
@@ -269,6 +318,13 @@ class Runner:
             )
             return "failed"
         self.task_id = layout.task_id
+        bound: list[dict[str, Any]] = []
+        if attachments:
+            try:
+                bound = self._bind_uploads(layout.storage, attachments)
+            except Exception as exc:  # noqa: BLE001 - a lost attachment must not kill the run
+                LOGGER.warning("attachments could not be saved: %s", exc)
+        note = uploads.attachment_note(bound)
         workspace_settings = bind_workspace(settings, layout)
         # A resumed run gets the same orientation the CLI gives it: the manifest
         # keeps the verbatim goal, prior runs' journals say what already happened,
@@ -293,6 +349,12 @@ class Runner:
             if (resume or review_only)
             else ""
         )
+        # The planner and the executor's memory query see the attached files too;
+        # the manifest keeps the verbatim human goal.
+        plan_goal = _with_note(goal_text, note)
+        # What the person typed for THIS turn (the manifest goal can be an earlier
+        # run's): the chat bubble renders this beside the attachment chips.
+        typed_goal = goal.strip()
         # Cold resume: the task's context pointer names the checkpoint this run
         # continues from. When it carries a conversation, the checkpoint IS the
         # context — no journal-orientation intro is prepended.
@@ -305,19 +367,24 @@ class Runner:
                     resume_checkpoint = loaded
         if resume_checkpoint is not None:
             # The stored conversation already contains the original goal, so a
-            # goal-empty resume means "continue", not "re-issue the goal".
-            first_turn = goal.strip() or CONTINUE_PROMPT
+            # goal-empty resume means "continue", not "re-issue the goal" — unless
+            # the turn carries an attachment note, which is the turn itself.
+            base_turn = goal.strip() or ("" if note else CONTINUE_PROMPT)
+            first_turn = _with_note(base_turn, note)
             self._orientation_tag = False
         else:
             self._orientation_tag = bool(resume and not review_only)
-            first_turn = _first_turn(
-                goal_text or CONTINUE_PROMPT,
-                resume=resume,
-                task_id=layout.task_id,
-                prior_messages=prior_messages,
-                has_plan=bool(manifest and manifest.plan_file),
-                goal=manifest.goal if resume and manifest is not None else "",
-                last_run=prior_run,
+            first_turn = _with_note(
+                _first_turn(
+                    goal_text or ("" if note else CONTINUE_PROMPT),
+                    resume=resume,
+                    task_id=layout.task_id,
+                    prior_messages=prior_messages,
+                    has_plan=bool(manifest and manifest.plan_file),
+                    goal=manifest.goal if resume and manifest is not None else "",
+                    last_run=prior_run,
+                ),
+                note,
             )
         record = run_log.start_record(
             runs_dir(layout),
@@ -396,7 +463,7 @@ class Runner:
             status = self._execute(
                 workspace_settings,
                 layout,
-                goal_text,
+                plan_goal,
                 resume=resume,
                 replan=replan,
                 review_only=review_only,
@@ -412,6 +479,8 @@ class Runner:
                 run_checkpoint=run_checkpoint,
                 record_fields=record_fields,
                 first_turn=first_turn,
+                attachments=bound,
+                user_text=typed_goal,
                 notes=notes,
                 prior_messages=prior_messages,
             )
@@ -547,6 +616,8 @@ class Runner:
         run_checkpoint: Any,
         record_fields: dict[str, Any],
         first_turn: str,
+        attachments: Sequence[Mapping[str, Any]] = (),
+        user_text: str = "",
         notes: list[str],
         prior_messages: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
@@ -557,8 +628,15 @@ class Runner:
         # request first, then the planner's activity, the summary and the execution.
         if append_entry is not None and not review_only:
             entry: dict[str, Any] = {"role": "user", "content": first_turn}
+            meta: dict[str, Any] = {}
             if self._orientation_tag:
-                entry["meta"] = {"kind": "orientation"}
+                meta["kind"] = "orientation"
+            if attachments:
+                # typed text + bound files, so the bubble needs no note parsing;
+                # the content itself keeps the pointer note for the model.
+                meta.update(uploads.attachment_meta(attachments, user_text))
+            if meta:
+                entry["meta"] = meta
             append_entry(entry)
         mode = str(settings.llm_agent_plan_mode)
         plan: planner.Plan | None = None
