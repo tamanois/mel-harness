@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import date, datetime
+from datetime import date
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -52,7 +53,7 @@ from core import run_log
 from core.config import Settings
 from tools.files.checklist import checklist_progress
 from tools.files.service import FileTools
-from web import dependencies, events, log_stream, settings_store, uploads
+from web import dependencies, events, log_stream, settings_store, transcript, uploads
 from web.workers import AgentWorker, WorkerError, build_worker_env
 
 LOGGER = logging.getLogger("web.app")
@@ -224,6 +225,50 @@ class _RunRecord:
                 return
 
 
+class _Idempotency:
+    """Bounded TTL memo of a client's ``Idempotency-Key`` to its first outcome.
+
+    A retried submission over a flaky link must not spawn a second worker or
+    inject the same message twice. Single-process server state: entries expire
+    after ``ttl`` seconds and the oldest are evicted past ``max_entries``.
+    """
+
+    def __init__(self, *, ttl: float = 600.0, max_entries: int = 256) -> None:
+        self._ttl = ttl
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._seen: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        if not key:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._seen.get(key)
+            if entry is None:
+                return None
+            stored_at, payload = entry
+            if now - stored_at > self._ttl:
+                self._seen.pop(key, None)
+                return None
+            return dict(payload)
+
+    def put(self, key: str, payload: dict[str, Any]) -> None:
+        if not key:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._seen = {
+                stored: value
+                for stored, value in self._seen.items()
+                if now - value[0] <= self._ttl
+            }
+            self._seen[key] = (now, dict(payload))
+            while len(self._seen) > self._max:
+                oldest = min(self._seen, key=lambda stored: self._seen[stored][0])
+                self._seen.pop(oldest, None)
+
+
 def _int_field(value: Any) -> int:
     """A non-negative int from a persisted JSON field, else 0."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -301,6 +346,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.workers = {}
     app.state.lock = threading.Lock()
+    app.state.idempotency = _Idempotency()
     app.state.deps = dependencies.build_manager(cwd=Path(__file__).resolve().parent.parent)
 
     @app.middleware("http")
@@ -314,6 +360,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return JSONResponse({"error": "unauthorized"}, status_code=401)
             request.state.user = request.headers.get("x-user", "").strip() or "default"
         return await call_next(request)
+
+    # Compress the JSON/static surface for slow links (VPN). Starlette's default
+    # exclusions keep ``text/event-stream`` uncompressed, so SSE stays live.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     def record_for(worker_id: str) -> _RunRecord:
         with app.state.lock:
@@ -822,97 +872,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/api/tasks/{task_id}/transcript")
-    async def task_transcript(task_id: str, limit: int = 2000) -> dict[str, Any]:
-        """The whole task as one conversation: every run's journal, oldest first.
+    async def task_transcript(
+        task_id: str, limit: int = 2000, before: str = ""
+    ) -> dict[str, Any]:
+        """The task as one conversation: every run's journal, oldest first, paged.
 
         Each entry carries its ``run_id`` so the chat view can draw run dividers.
-        Legacy tasks (no ``context.json`` pointer, therefore pre-checkpoint) serve
-        only their newest run — their journals were never meant to be one story —
-        and the response says ``legacy: true`` so the UI can explain the cut.
+        ``before`` is an exclusive keyset cursor (``<run_id>:<index>``, from the
+        previous page's ``next_before``); empty serves the newest page. Legacy
+        tasks (no ``context.json`` pointer, therefore pre-checkpoint) serve only
+        their newest run — their journals were never meant to be one story — and
+        the response says ``legacy: true`` so the UI can explain the cut.
         """
         current = app.state.settings
         runtime = _task_runtime(current, task_id)
-        journal_dir = (
-            runtime / current.llm_agent_journal_dir
-            if current.llm_agent_journal_dir.strip()
-            else runtime / "journal"
-        )
-        journal_files = sorted(journal_dir.glob("journal-*.jsonl")) if journal_dir.is_dir() else []
-        pointer = checkpoint.read_task_context(runtime)
-        legacy = len(journal_files) > 1 and pointer is None
-        collected: list[dict[str, Any]] = []
-        for journal_path in journal_files:
-            run_id = journal_path.stem.removeprefix("journal-")
-            run_messages: list[dict[str, Any]] = []
-            started_at = ""
-            status = ""
-            try:
-                with journal_path.open("r", encoding="utf-8") as handle:
-                    for line in handle:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            entry = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(entry, dict):
-                            continue
-                        kind = entry.get("type")
-                        if kind == "run_start":
-                            started_at = str(entry.get("started_at") or entry.get("ts") or "")
-                            continue
-                        if kind == "run_end":
-                            status = str(entry.get("status") or "")
-                            continue
-                        if kind:
-                            continue  # any future marker is metadata, not a message
-                        entry = dict(entry)
-                        entry["run_id"] = run_id
-                        run_messages.append(entry)
-            except OSError:
-                continue
-            # Journals are named by run id (hex), so filename order is not run
-            # order: sort by the run_start stamp, falling back to the file mtime.
-            try:
-                fallback = datetime.fromtimestamp(journal_path.stat().st_mtime).isoformat()
-            except OSError:
-                fallback = ""
-            collected.append(
-                {
-                    "run_id": run_id,
-                    "started_at": started_at,
-                    "status": status,
-                    "run_messages": run_messages,
-                    "sort_key": started_at or fallback,
-                }
+        try:
+            page = transcript.read_transcript(
+                runtime,
+                current.llm_agent_journal_dir.strip(),
+                limit=limit,
+                before=before,
             )
-        collected.sort(key=lambda item: (item["sort_key"], item["run_id"]))
-        if legacy and collected:
-            # A legacy task serves only its newest run: the last one it started.
-            collected = collected[-1:]
-        messages: list[dict[str, Any]] = []
-        runs: list[dict[str, Any]] = []
-        for item in collected:
-            runs.append(
-                {
-                    "run_id": item["run_id"],
-                    "started_at": item["started_at"],
-                    "status": item["status"],
-                    "messages": len(item["run_messages"]),
-                }
-            )
-            messages.extend(item["run_messages"])
-        total = len(messages)
-        count = max(1, min(int(limit), 10000))
-        messages = messages[-count:]
-        return {
-            "task_id": task_id,
-            "messages": messages,
-            "runs": runs,
-            "legacy": legacy,
-            "truncated": total > len(messages),
-        }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"task_id": task_id, **page}
 
     @app.get("/api/logs/tail")
     async def tail_log(lines: int = 50) -> dict[str, Any]:
@@ -940,10 +923,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
 
     @app.post("/api/runs", status_code=201)
-    async def create_run(body: RunRequest) -> dict[str, str]:
+    async def create_run(body: RunRequest, request: Request) -> dict[str, str]:
         attachments = attachment_ids(body.attachments)
         if not (body.goal.strip() or attachments or body.resume or body.review_only):
             raise HTTPException(status_code=400, detail="a run needs a goal, attachments, or resume")
+        # A retried submission (same Idempotency-Key) returns the run it already
+        # created instead of spawning a second worker.
+        memo_key = (
+            f"run:{request.headers.get('idempotency-key', '').strip()}"
+            if request.headers.get("idempotency-key", "").strip()
+            else ""
+        )
+        if memo_key:
+            replay = app.state.idempotency.get(memo_key)
+            if replay is not None:
+                return {"worker_id": str(replay.get("worker_id", ""))}
         # One live run per task: a second runner on the same task would race the
         # journal and context pointer, so the caller gets the live worker instead.
         if body.task_id.strip():
@@ -1006,6 +1000,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 app.state.workers.pop(worker_id, None)
             worker.terminate()
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if memo_key:
+            app.state.idempotency.put(memo_key, {"worker_id": worker_id})
         return {"worker_id": worker_id}
 
     async def _command(
@@ -1023,13 +1019,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/runs/{worker_id}/messages")
-    async def inject_message(worker_id: str, body: MessageRequest) -> dict[str, Any]:
+    async def inject_message(
+        worker_id: str, body: MessageRequest, request: Request
+    ) -> dict[str, Any]:
         attachments = attachment_ids(body.attachments)
         if not body.text.strip() and not attachments:
             raise HTTPException(status_code=400, detail="text must not be empty")
-        return await _command(
+        header_key = request.headers.get("idempotency-key", "").strip()
+        memo_key = f"message:{worker_id}:{header_key}" if header_key else ""
+        if memo_key:
+            replay = app.state.idempotency.get(memo_key)
+            if replay is not None:
+                return {"ok": True}
+        result = await _command(
             worker_id, "inject", {"text": body.text, "attachments": attachments}
         )
+        if memo_key:
+            app.state.idempotency.put(memo_key, {"ok": True})
+        return result
 
     @app.post("/api/runs/{worker_id}/approvals")
     async def resolve_approval(worker_id: str, body: ApprovalRequest) -> dict[str, Any]:

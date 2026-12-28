@@ -182,6 +182,43 @@ class RunEndpointTests(_AppTestCase):
         )
         self.assertEqual(len(client.get("/api/runs").json()), 1)
 
+    def test_a_retried_create_with_the_same_idempotency_key_returns_the_same_run(self):
+        client = self._client(_settings(self.agent_dir))
+        headers = {"Idempotency-Key": "create-1"}
+        first = client.post("/api/runs", json={"goal": "g"}, headers=headers)
+        second = client.post("/api/runs", json={"goal": "g"}, headers=headers)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.json()["worker_id"], second.json()["worker_id"])
+        self.assertEqual(len(self.worker.requests), 1)
+        # A different key is a fresh submission.
+        third = client.post(
+            "/api/runs", json={"goal": "g"}, headers={"Idempotency-Key": "create-2"}
+        )
+        self.assertNotEqual(third.json()["worker_id"], first.json()["worker_id"])
+        self.assertEqual(len(self.worker.requests), 2)
+
+    def test_a_retried_inject_with_the_same_idempotency_key_reaches_the_worker_once(self):
+        worker = _FakeWorker()
+        client = self._client(_settings(self.agent_dir), worker=worker)
+        worker_id = client.post("/api/runs", json={"goal": "g"}).json()["worker_id"]
+        worker._alive = True
+        worker._drained = True
+        headers = {"Idempotency-Key": "msg-1"}
+        first = client.post(
+            f"/api/runs/{worker_id}/messages", json={"text": "more"}, headers=headers
+        )
+        second = client.post(
+            f"/api/runs/{worker_id}/messages", json={"text": "more"}, headers=headers
+        )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual([m for m, _ in worker.posted if m == "inject"], ["inject"])
+        # Without a key every send still lands.
+        client.post(f"/api/runs/{worker_id}/messages", json={"text": "more"})
+        client.post(f"/api/runs/{worker_id}/messages", json={"text": "more"})
+        self.assertEqual(len([m for m, _ in worker.posted if m == "inject"]), 3)
+
     def test_commands_reach_a_live_worker(self):
         worker = _FakeWorker()
         client = self._client(_settings(self.agent_dir), worker=worker)
@@ -425,6 +462,40 @@ class SettingsAndHistoryTests(_AppTestCase):
             ["older goal", "older answer", "newer goal", "newer answer"],
         )
         self.assertEqual([run["run_id"] for run in merged["runs"]], ["zz-run", "aa-run"])
+
+    def test_large_json_responses_are_gzipped_on_request(self):
+        client = self._client(_settings(self.agent_dir))
+        plain = client.get("/api/settings", headers={"Accept-Encoding": "identity"})
+        self.assertIsNone(plain.headers.get("content-encoding"))
+        compressed = client.get("/api/settings", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(compressed.headers.get("content-encoding"), "gzip")
+        self.assertIn("fields", compressed.json())
+
+    def test_the_transcript_endpoint_pages_backwards_with_a_before_cursor(self):
+        journal = self.agent_dir / "tasks" / "task-pages" / "runtime" / "journal"
+        journal.mkdir(parents=True)
+        lines = ['{"type":"run_start","run_id":"run-1","ts":"2026-12-22T12:00:00"}']
+        for index in range(5):
+            lines.append(json.dumps({"role": "user", "content": f"m{index}"}))
+        lines.append('{"type":"run_end","run_id":"run-1","status":"completed"}')
+        (journal / "journal-run-1.jsonl").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+        client = self._client(_settings(self.agent_dir))
+
+        first = client.get("/api/tasks/task-pages/transcript?limit=2").json()
+        self.assertEqual([m["content"] for m in first["messages"]], ["m3", "m4"])
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["next_before"], "run-1:3")
+
+        second = client.get(
+            f"/api/tasks/task-pages/transcript?limit=2&before={first['next_before']}"
+        ).json()
+        self.assertEqual([m["content"] for m in second["messages"]], ["m1", "m2"])
+        self.assertTrue(second["has_more"])
+
+        bad = client.get("/api/tasks/task-pages/transcript?before=nope")
+        self.assertEqual(bad.status_code, 400)
 
     def test_the_context_endpoint_reports_the_snapshot_the_model_would_see(self):
         runtime = self.agent_dir / "tasks" / "task-ctx" / "runtime"
@@ -811,8 +882,15 @@ class SseTests(_AppTestCase):
         ]
         client = self._client(_settings(self.agent_dir), worker=_FakeWorker(scripted))
         worker_id = client.post("/api/runs", json={"goal": "g"}).json()["worker_id"]
-        with client.stream("GET", f"/api/runs/{worker_id}/events") as response:
+        with client.stream(
+            "GET",
+            f"/api/runs/{worker_id}/events",
+            headers={"Accept-Encoding": "gzip"},
+        ) as response:
             self.assertEqual(response.status_code, 200)
+            # The event stream is never compressed (Starlette excludes it), so
+            # small writes reach the browser immediately.
+            self.assertNotEqual(response.headers.get("content-encoding"), "gzip")
             payloads = [
                 json.loads(line[len("data: ") :])
                 for line in response.iter_lines()

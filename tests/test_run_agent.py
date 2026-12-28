@@ -2227,7 +2227,9 @@ class PlanSummaryTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(run_agent, "_generate_plan_summary") as generate, \
                 redirect_stdout(out), self.assertNoLogs(run_agent.LOGGER.name, level="WARNING"):
-            run_agent._record_plan_summary(_settings(), seen.append, "goal", self._plan())
+            run_agent._record_plan_summary(
+                _settings(llm_agent_plan_summary=False), seen.append, "goal", self._plan()
+            )
 
         generate.assert_not_called()
         self.assertEqual(out.getvalue(), "")
@@ -2556,12 +2558,14 @@ class PlanModeDispatchTests(unittest.TestCase):
         self.assertTrue(summary_kwargs["revised"])
         self.assertEqual(summary_kwargs["previous_plan"], draft.text)
 
-    def test_plan_summary_is_not_generated_by_default(self) -> None:
+    def test_plan_summary_is_skipped_when_disabled(self) -> None:
         with mock.patch.object(run_agent, "build_session", return_value="session"), \
                 mock.patch.object(run_agent, "_turn", side_effect=self._turn), \
                 mock.patch.object(run_agent, "_plan_phase", return_value=self._plan()), \
                 redirect_stdout(io.StringIO()):
-            code = run_agent._run_goal(self._settings("only"), {})
+            code = run_agent._run_goal(
+                self._settings("only", llm_agent_plan_summary=False), {}
+            )
 
         self.assertEqual(code, 0)
         self.summary_generate.assert_not_called()

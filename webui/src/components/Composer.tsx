@@ -31,6 +31,24 @@ interface PendingAttachment {
   error?: string;
 }
 
+function PaperclipIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  );
+}
+
 export function Composer({
   mode,
   running = false,
@@ -47,12 +65,16 @@ export function Composer({
   /** A stop is already in flight. */
   stopping?: boolean;
   disabled?: boolean;
-  onSubmit: (goal: string, options: RunOptions, attachments: AttachmentInfo[]) => void;
-  onInject: (text: string, attachments: AttachmentInfo[]) => void;
+  onSubmit: (goal: string, options: RunOptions, attachments: AttachmentInfo[]) => Promise<void> | void;
+  onInject: (text: string, attachments: AttachmentInfo[]) => Promise<void> | void;
   onStop: () => void;
 }) {
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [sending, setSending] = useState(false);
+  // State alone is not a lock: two triggers in one task (a fast double click
+  // or Enter + click) both read the pre-update state. The ref is the guard.
+  const sendingRef = useRef(false);
   // The mode overrides are a browser-wide persisted preference, not per-component.
   const options = useRunOptions();
   const areaRef = useRef<HTMLTextAreaElement>(null);
@@ -74,7 +96,8 @@ export function Composer({
     .map((item) => item.info);
   // While a run executes an EMPTY box (and no attachments) is the Stop gesture;
   // with text or a file the button sends (injects) instead.
-  const showStop = running && !stopping && !text.trim() && attachments.length === 0;
+  const showStop =
+    running && !stopping && !sending && !text.trim() && attachments.length === 0;
 
   function addFiles(files: File[]) {
     if (disabled || stopping) return;
@@ -138,28 +161,37 @@ export function Composer({
     setAttachments((current) => current.filter((item) => item.key !== key));
   }
 
-  function submit() {
+  async function submit() {
     const trimmed = text.trim();
-    if (disabled || stopping || uploading) return;
+    if (disabled || stopping || uploading || sendingRef.current) return;
     if (!trimmed && ready.length === 0) {
       // Empty box while a run executes: that's the Stop gesture.
       if (running) onStop();
       return;
     }
     const sent = [...ready];
-    if (injecting) {
-      onInject(trimmed, sent);
-    } else {
-      onSubmit(trimmed, options, sent);
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      if (injecting) {
+        await onInject(trimmed, sent);
+      } else {
+        await onSubmit(trimmed, options, sent);
+      }
+      setText("");
+      setAttachments([]);
+    } catch {
+      /* The shell shows the error banner; the draft stays so it can be resent. */
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
-    setText("");
-    setAttachments([]);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      submit();
+      void submit();
     }
   }
 
@@ -218,7 +250,7 @@ export function Composer({
           disabled={disabled || stopping}
           onClick={() => fileRef.current?.click()}
         >
-          📎
+          <PaperclipIcon />
         </button>
         <textarea
           ref={areaRef}
@@ -255,11 +287,11 @@ export function Composer({
             className="primary"
             data-testid="composer-submit"
             disabled={
-              disabled || stopping || uploading || (!text.trim() && ready.length === 0)
+              disabled || stopping || uploading || sending || (!text.trim() && ready.length === 0)
             }
-            onClick={submit}
+            onClick={() => void submit()}
           >
-            {stopping ? "Stopping…" : "Send"}
+            {stopping ? "Stopping…" : sending ? "Sending…" : "Send"}
           </button>
         )}
       </div>

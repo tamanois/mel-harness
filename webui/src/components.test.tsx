@@ -1,5 +1,5 @@
 import { act } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCard } from "./components/ApprovalCard";
@@ -8,6 +8,7 @@ import { ContextPanel } from "./components/ContextPanel";
 import { PlanQuestionsCard } from "./components/PlanQuestionsCard";
 import { WorkingIndicator } from "./components/WorkingIndicator";
 import { DisplayToggles, ToolVisibilityFields } from "./components/DisplayToggles";
+import { Menu } from "./components/Menu";
 import { MessageList, type ChatMessage } from "./components/MessageList";
 import { PlanPanel } from "./components/PlanPanel";
 import { StatusStrip } from "./components/StatusStrip";
@@ -183,6 +184,62 @@ describe("Composer", () => {
     render(<Composer mode="resume" onSubmit={vi.fn()} onInject={vi.fn()} onStop={vi.fn()} />);
     expect(screen.getByTestId("composer-submit")).toBeDisabled();
   });
+
+  it("locks submission while sending and clears the draft only on success", async () => {
+    let finish: () => void = () => undefined;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "do it");
+    await userEvent.click(screen.getByTestId("composer-submit"));
+    expect(screen.getByTestId("composer-submit")).toBeDisabled();
+    expect(screen.getByTestId("composer-submit")).toHaveTextContent("Sending…");
+    await userEvent.click(screen.getByTestId("composer-submit"));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(box).toHaveValue("do it");
+    await act(async () => {
+      finish();
+    });
+    expect(box).toHaveValue("");
+  });
+
+  it("keeps the draft when sending fails", async () => {
+    const onSubmit = vi.fn().mockRejectedValue(new Error("offline"));
+    render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "keep me");
+    await userEvent.click(screen.getByTestId("composer-submit"));
+    expect(box).toHaveValue("keep me");
+    expect(screen.getByTestId("composer-submit")).not.toBeDisabled();
+  });
+
+  it("submits once even when two click events fire before the next render", async () => {
+    let finish: () => void = () => undefined;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "once");
+    const button = screen.getByTestId("composer-submit");
+    // Two triggers in the same task: the state update has not flushed yet.
+    act(() => {
+      button.click();
+      button.click();
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish();
+    });
+  });
 });
 
 describe("ToolActivityCard", () => {
@@ -216,6 +273,113 @@ describe("ToolActivityCard", () => {
     await userEvent.click(screen.getByTestId("tool-card-toggle"));
     expect(screen.getByTestId("tool-card-args")).toBeInTheDocument();
     expect(screen.getByTestId("tool-card-result")).toHaveTextContent("running…");
+  });
+});
+
+describe("MessageList paging", () => {
+  const heightDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+  const clientDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
+  beforeEach(() => {
+    // Make the list taller than the viewport so auto-fill does not fire on mount.
+    Object.defineProperty(Element.prototype, "scrollHeight", { configurable: true, value: 1200 });
+    Object.defineProperty(Element.prototype, "clientHeight", { configurable: true, value: 400 });
+  });
+  afterEach(() => {
+    if (heightDescriptor) Object.defineProperty(Element.prototype, "scrollHeight", heightDescriptor);
+    else Reflect.deleteProperty(Element.prototype, "scrollHeight");
+    if (clientDescriptor) Object.defineProperty(Element.prototype, "clientHeight", clientDescriptor);
+    else Reflect.deleteProperty(Element.prototype, "clientHeight");
+  });
+  const page: Omit<ChatMessage, "key">[] = [
+    { role: "user", content: "loaded turn", runId: "r1" },
+    { role: "assistant", content: "loaded answer", runId: "r1" },
+  ];
+
+  it("shows bubble skeletons while the first page loads", () => {
+    render(<MessageList messages={[]} loading />);
+    expect(screen.getByTestId("message-skeleton")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-empty")).toBeNull();
+  });
+
+  it("shows an earlier-page control and a loader while it fetches", async () => {
+    const onLoadOlder = vi.fn();
+    const { rerender } = render(
+      <MessageList messages={page} hasOlder onLoadOlder={onLoadOlder} />,
+    );
+    await userEvent.click(screen.getByTestId("load-earlier"));
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    rerender(<MessageList messages={page} hasOlder loadingOlder onLoadOlder={onLoadOlder} />);
+    expect(screen.getByTestId("loading-older")).toBeInTheDocument();
+    expect(screen.queryByTestId("load-earlier")).toBeNull();
+  });
+
+  it("requests older messages when the person scrolls up near the top", () => {
+    const onLoadOlder = vi.fn();
+    render(<MessageList messages={page} hasOlder onLoadOlder={onLoadOlder} />);
+    const scroller = screen.getByTestId("chat-scroll");
+    // Moving down (or starting from the top) never asks for history...
+    scroller.scrollTop = 10;
+    fireEvent.scroll(scroller);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+    // ...but scrolling back up into the top threshold does.
+    scroller.scrollTop = 600;
+    fireEvent.scroll(scroller);
+    scroller.scrollTop = 10;
+    fireEvent.scroll(scroller);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not pull older pages when the initial bottom jump scrolls through the top", () => {
+    const onLoadOlder = vi.fn();
+    render(<MessageList messages={page} hasOlder onLoadOlder={onLoadOlder} />);
+    const scroller = screen.getByTestId("chat-scroll");
+    // The instant follow to the bottom moves down from 0: no upward trigger.
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    scroller.scrollTop = 1100;
+    fireEvent.scroll(scroller);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+  });
+
+  it("never asks for older messages when there is no older history", () => {
+    const onLoadOlder = vi.fn();
+    render(<MessageList messages={page} onLoadOlder={onLoadOlder} />);
+    const scroller = screen.getByTestId("chat-scroll");
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+  });
+
+  it("keeps the reading position and does not jump down when an older page prepends", () => {
+    let height = 1200;
+    Object.defineProperty(Element.prototype, "scrollHeight", {
+      configurable: true,
+      get: () => height,
+    });
+    const onLoadOlder = vi.fn();
+    const older: Omit<ChatMessage, "key">[] = [
+      { role: "user", content: "older question", runId: "r0" },
+      { role: "assistant", content: "older answer", runId: "r0" },
+    ];
+    const scrollSpy = vi.spyOn(Element.prototype, "scrollIntoView");
+    const { rerender } = render(
+      <MessageList messages={page} hasOlder onLoadOlder={onLoadOlder} />,
+    );
+    scrollSpy.mockClear();
+    const scroller = screen.getByTestId("chat-scroll");
+    // Scroll up to the top: the anchor is captured at scrollTop 0.
+    scroller.scrollTop = 600;
+    fireEvent.scroll(scroller);
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+    height = 1500; // the prepended page added 300px
+    rerender(<MessageList messages={[...older, ...page]} onLoadOlder={onLoadOlder} />);
+    // The former top message stays put (0 + 300), and nothing jumped to the bottom.
+    expect(scroller.scrollTop).toBe(300);
+    expect(scrollSpy).not.toHaveBeenCalled();
+    scrollSpy.mockRestore();
   });
 });
 
@@ -687,6 +851,65 @@ describe("WorkspacePanel", () => {
     await userEvent.click(screen.getByTestId("workspace-entry-plot.bin"));
     expect(screen.getByTestId("workspace-content")).toHaveTextContent("(binary file)");
   });
+
+  it("hides dotfiles until the show-hidden toggle is on, and remembers it", async () => {
+    localStorage.removeItem("webui.showHiddenFiles");
+    vi.mocked(listFiles).mockResolvedValue({
+      path: ".",
+      entries: [
+        { path: ".env", type: "file" },
+        { path: "notes.txt", type: "file" },
+      ],
+      truncated: false,
+    });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    expect(await screen.findByTestId("workspace-entry-notes.txt")).toBeInTheDocument();
+    expect(screen.queryByTestId("workspace-entry-.env")).toBeNull();
+    await userEvent.click(screen.getByTestId("workspace-show-hidden"));
+    expect(screen.getByTestId("workspace-entry-.env")).toBeInTheDocument();
+    expect(localStorage.getItem("webui.showHiddenFiles")).toBe("true");
+    localStorage.removeItem("webui.showHiddenFiles");
+  });
+
+  it("explains when the directory only holds hidden files", async () => {
+    localStorage.removeItem("webui.showHiddenFiles");
+    vi.mocked(listFiles).mockResolvedValue({
+      path: ".",
+      entries: [{ path: ".env", type: "file" }],
+      truncated: false,
+    });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    expect(await screen.findByTestId("workspace-hidden-hint")).toHaveTextContent(
+      "1 hidden file",
+    );
+  });
+});
+
+describe("Menu", () => {
+  it("marks radio items with aria-checked and selects directly", async () => {
+    const onSelect = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <Menu
+        items={[
+          { label: "Theme: System", checked: false, onSelect },
+          { label: "Theme: Dark", checked: true, onSelect },
+          { label: "Plain", onSelect },
+        ]}
+        onClose={onClose}
+      />,
+    );
+    const dark = screen.getByTestId("menu-item-Theme: Dark");
+    expect(dark).toHaveAttribute("role", "menuitemradio");
+    expect(dark).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("menu-item-Theme: System")).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("menu-item-Plain")).toHaveAttribute("role", "menuitem");
+    await userEvent.click(dark);
+    expect(onSelect).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+  });
 });
 
 describe("filenameFromDisposition", () => {
@@ -715,6 +938,7 @@ const card: Card = {
   justification: "Deletes a directory tree permanently.",
   onTimeout: "deny",
   timeoutSeconds: 300,
+  expiresAt: 0,
 };
 
 describe("ApprovalCard", () => {
@@ -928,6 +1152,7 @@ describe("PlanQuestionsCard", () => {
   const card = {
     nonce: "q-1",
     timeoutSeconds: 120,
+    expiresAt: 0,
     questions: [
       {
         question: "Which format?",
@@ -951,22 +1176,54 @@ describe("PlanQuestionsCard", () => {
 
   it("accepts a custom answer and the recommendations shortcut", async () => {
     const onResolve = vi.fn().mockResolvedValue(undefined);
-    render(<PlanQuestionsCard card={card} onResolve={onResolve} />);
+    const first = render(<PlanQuestionsCard card={card} onResolve={onResolve} />);
     await userEvent.type(screen.getByTestId("plan-custom-0"), "Parquet");
     await userEvent.click(screen.getByTestId("plan-questions-submit"));
     expect(onResolve).toHaveBeenLastCalledWith("q-1", [
       { question: "Which format?", answer: "Parquet", source: "custom" },
     ]);
+    // A submitted card stays busy until the shell dismisses it; no second POST.
+    expect(screen.getByTestId("plan-questions-submit")).toBeDisabled();
+    await userEvent.click(screen.getByTestId("plan-questions-recommended"));
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    first.unmount();
+    render(<PlanQuestionsCard card={card} onResolve={onResolve} />);
     await userEvent.click(screen.getByTestId("plan-questions-recommended"));
     expect(onResolve).toHaveBeenLastCalledWith("q-1", [
       { question: "Which format?", answer: "Markdown", source: "recommended" },
     ]);
   });
 
+  it("counts the auto-accept time down and hides itself at zero", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-28T10:00:00Z"));
+    try {
+      const expiresAt = Date.now() / 1000 + 65;
+      render(
+        <PlanQuestionsCard
+          card={{ ...card, timeoutSeconds: 65, expiresAt }}
+          onResolve={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("plan-questions-timeout")).toHaveTextContent("1:05");
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByTestId("plan-questions-timeout")).toHaveTextContent("1:04");
+      act(() => {
+        vi.advanceTimersByTime(64_000);
+      });
+      expect(screen.queryByTestId("plan-questions-card")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows one numbered question at a time with working Back and Next", async () => {
     const multiCard = {
       nonce: "q-2",
       timeoutSeconds: 120,
+      expiresAt: 0,
       questions: [
         {
           question: "Which format?",

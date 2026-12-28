@@ -105,7 +105,16 @@ class PlanDispatchTests(_PhaseRunnerCase):
         with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase):
             status = runner.run("plan the thing")
         self.assertEqual(status, "completed")
-        self.assertEqual(self._phases(), [("plan", "started"), ("plan", "completed")])
+        # The summary runs as a short second plan phase after the plan itself.
+        self.assertEqual(
+            self._phases(),
+            [
+                ("plan", "started"),
+                ("plan", "completed"),
+                ("plan", "started"),
+                ("plan", "completed"),
+            ],
+        )
         finished = self._events(events.KIND_RUN_FINISHED)
         self.assertEqual(len(finished), 1)
         self.assertEqual(finished[0]["status"], "completed")
@@ -270,6 +279,111 @@ class PlanDispatchTests(_PhaseRunnerCase):
         self.assertEqual(transcript[0]["role"], "user")
         self.assertEqual(transcript[0]["content"], "plan the thing")
         self.assertEqual(transcript[1]["meta"]["kind"], "plan")
+
+    def test_the_draft_plan_is_held_until_refinement_and_summary_finish(self):
+        questions = [
+            PlanQuestion(
+                question="Which format?",
+                options=(PlanOption("Markdown", True), PlanOption("CSV")),
+            )
+        ]
+        seen_during_summary: list[list[dict[str, Any]]] = []
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            journal = kwargs["journal"]
+            assert journal is not None
+            attempt = "refine" if kwargs.get("answers") else "draft"
+            tagged = planner.tag_plan_entries(journal, attempt=attempt)
+            assert tagged is not None
+            tagged({"role": "assistant", "content": f"{attempt.upper()} PLAN"})
+            tagged(
+                {
+                    "role": "assistant",
+                    "content": f"{attempt.upper()} PLAN",
+                    "meta": {"final": True},
+                }
+            )
+            return RunResult(status=RunStatus.COMPLETED, text=f"{attempt.upper()} PLAN"), Plan(
+                path=PLAN_PATH, text=f"{attempt.upper()} PLAN"
+            )
+
+        def summary_side_effect(*args: Any, **kwargs: Any) -> str:
+            seen_during_summary.append(list(self.emitter.events))
+            return "Generated planning summary."
+
+        self.generate_summary.side_effect = summary_side_effect
+        runner = self._runner(
+            llm_agent_plan_mode="only",
+            llm_agent_plan_interactive=True,
+            llm_agent_plan_answer_timeout=10,
+        )
+        statuses: list[str] = []
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(
+                    runner_module, "_generate_plan_questions", return_value=questions
+                ):
+            thread = threading.Thread(target=lambda: statuses.append(runner.run("plan it")))
+            thread.start()
+            self.addCleanup(thread.join, 15)
+            card = self._wait_for_event(events.KIND_PLAN_QUESTIONS)
+            # While the questions are open, the planner's tool/answer chatter has
+            # streamed, but no plan document is visible yet.
+            open_docs = [
+                payload
+                for payload in self._events(events.KIND_TRANSCRIPT)
+                if (payload.get("meta") or {}).get("kind") == "plan"
+                and (payload.get("meta") or {}).get("final")
+            ]
+            self.assertEqual(open_docs, [])
+            self.assertTrue(
+                any(
+                    (payload.get("meta") or {}).get("kind") == "plan"
+                    and not (payload.get("meta") or {}).get("final")
+                    for payload in self._events(events.KIND_TRANSCRIPT)
+                )
+            )
+            runner.resolve_plan_answers(
+                card["nonce"],
+                [{"question": "Which format?", "answer": "CSV", "source": "option"}],
+            )
+            thread.join(10)
+
+        self.assertEqual(statuses, ["completed"])
+        # During the summary call the plan document is still held back.
+        self.assertEqual(len(seen_during_summary), 1)
+        during_docs = [
+            payload
+            for payload in seen_during_summary[0]
+            if payload["type"] == events.KIND_TRANSCRIPT
+            and (payload.get("meta") or {}).get("kind") == "plan"
+            and (payload.get("meta") or {}).get("final")
+        ]
+        self.assertEqual(during_docs, [])
+        self.assertTrue(
+            any(
+                payload["type"] == events.KIND_PHASE
+                and payload["label"] == "plan"
+                and payload["status"] == "started"
+                and payload.get("text") == "summarizing the plan"
+                for payload in seen_during_summary[0]
+            )
+        )
+        # Only the refined plan document is released, then its summary, in order.
+        final_docs = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan"
+            and (payload.get("meta") or {}).get("final")
+        ]
+        self.assertEqual([entry["content"] for entry in final_docs], ["REFINE PLAN"])
+        transcript = self._events(events.KIND_TRANSCRIPT)
+        plan_index = transcript.index(final_docs[0])
+        summary_index = next(
+            index
+            for index, payload in enumerate(transcript)
+            if (payload.get("meta") or {}).get("kind") == "plan_summary"
+        )
+        self.assertLess(plan_index, summary_index)
 
     def test_summary_generation_failure_degrades_without_failing_the_run(self):
         body = "## Steps\n1. first step\n"
@@ -636,6 +750,51 @@ class StopDuringPlanningTests(_PhaseRunnerCase):
         self.assertNotIn(("goal", "started"), phases)
         self.assertEqual(len(self._events(events.KIND_RUN_STOPPED)), 1)
         self.assertEqual(self._events(events.KIND_RUN_FINISHED)[0]["status"], "stopped")
+
+    def test_stop_while_waiting_releases_the_draft_plan_without_a_summary(self):
+        questions = [
+            PlanQuestion(
+                question="Which format?",
+                options=(PlanOption("Markdown", True), PlanOption("CSV")),
+            )
+        ]
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            journal = kwargs["journal"]
+            assert journal is not None
+            tagged = planner.tag_plan_entries(journal, attempt="draft")
+            assert tagged is not None
+            tagged({"role": "assistant", "content": "DRAFT PLAN", "meta": {"final": True}})
+            return RunResult(status=RunStatus.COMPLETED, text="DRAFT PLAN"), Plan(
+                path=PLAN_PATH, text="DRAFT PLAN"
+            )
+
+        runner = self._runner(
+            llm_agent_plan_mode="only",
+            llm_agent_plan_interactive=True,
+            llm_agent_plan_answer_timeout=60,
+        )
+        statuses: list[str] = []
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(
+                    runner_module, "_generate_plan_questions", return_value=questions
+                ):
+            thread = threading.Thread(target=lambda: statuses.append(runner.run("plan it")))
+            thread.start()
+            self.addCleanup(thread.join, 15)
+            self._wait_for_event(events.KIND_PLAN_QUESTIONS)
+            runner.stop()
+            thread.join(10)
+
+        self.assertEqual(statuses, ["stopped"])
+        self.generate_summary.assert_not_called()
+        final_docs = [
+            payload
+            for payload in self._events(events.KIND_TRANSCRIPT)
+            if (payload.get("meta") or {}).get("kind") == "plan"
+            and (payload.get("meta") or {}).get("final")
+        ]
+        self.assertEqual([entry["content"] for entry in final_docs], ["DRAFT PLAN"])
 
     def test_stop_during_the_plan_phase_skips_questions_summary_and_goal(self):
         runner = self._runner(

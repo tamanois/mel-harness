@@ -418,7 +418,7 @@ class Settings(BaseSettings):
         "may ask; the model's batch is truncated to this.",
     )
     llm_agent_plan_answer_timeout: int = Field(
-        default=120,
+        default=600,
         ge=0,
         description="Seconds to wait for one answer to an interactive plan question before "
         "accepting the recommended option; 0 waits indefinitely.",
@@ -430,10 +430,10 @@ class Settings(BaseSettings):
         "dropped) the planner sees when revising a plan on an existing task; 0 omits it.",
     )
     llm_agent_plan_summary: bool = Field(
-        default=False,
+        default=True,
         description="After the final plan (including any interactive refinement), ask the "
         "planner model for a concise summary of the planning and show it in the chat; "
-        "off by default because it costs one extra model call on the planner config.",
+        "on by default, set false to skip the extra planner call.",
     )
     llm_agent_plan_dir: str = Field(
         default="plans",

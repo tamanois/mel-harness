@@ -244,9 +244,10 @@ export function LogsModal({
               type="button"
               className="link"
               data-testid="logs-refresh"
+              disabled={loading}
               onClick={() => void loadFile(selectedRun)}
             >
-              refresh
+              {loading ? "refreshing…" : "refresh"}
             </button>
           )}
           <button type="button" data-testid="logs-close" onClick={onClose}>

@@ -103,6 +103,49 @@ def _with_note(text: str, note: str) -> str:
     return "\n\n".join(parts)
 
 
+class _PlanDocumentHold:
+    """Buffers the planner's final plan document until the plan stops changing.
+
+    Planner tool turns and guard notices stream straight through; only the entry
+    tagged ``meta.kind == "plan"`` with ``meta.final`` — the document the chat
+    renders as the plan card — is held. The shell releases the winning entry after
+    interactive refinement and the summary call, so the browser never shows a
+    draft revision or an un-summarized full plan before the final one is ready.
+    """
+
+    def __init__(self, sink: Callable[[Mapping[str, Any]], None]) -> None:
+        self._sink = sink
+        self._held: list[dict[str, Any]] = []
+
+    def __call__(self, entry: Mapping[str, Any]) -> None:
+        meta = entry.get("meta")
+        if isinstance(meta, Mapping) and meta.get("kind") == "plan" and meta.get("final"):
+            self._held.append(dict(entry))
+            return
+        self._sink(entry)
+
+    def take(self, attempts: Sequence[str]) -> Mapping[str, Any] | None:
+        """Drop the held documents and return the newest from ``attempts``."""
+        wanted = set(attempts)
+        chosen: Mapping[str, Any] | None = None
+        for entry in reversed(self._held):
+            meta = entry.get("meta")
+            attempt = str(meta.get("attempt") or "") if isinstance(meta, Mapping) else ""
+            if attempt in wanted:
+                chosen = entry
+                break
+        self._held.clear()
+        return chosen
+
+    def release(self, entry: Mapping[str, Any] | None) -> None:
+        """Emit a taken plan document (if any) to the real sink."""
+        if entry is not None:
+            self._sink(entry)
+
+    def drop(self) -> None:
+        self._held.clear()
+
+
 class Runner:
     """Runs one task's goal turn to completion or a stop, emitting events as it goes.
 
@@ -659,6 +702,8 @@ class Runner:
                 plan.state = planner.plan_state_path(plan.path)
                 if resume and (replan or mode in _PLANNING_MODES):
                     base = plan
+                    hold = _PlanDocumentHold(append_entry) if append_entry is not None else None
+                    plan_sink = hold if hold is not None else None
                     plan_run, revised = self._run_plan_phase(
                         settings,
                         goal,
@@ -668,24 +713,34 @@ class Runner:
                         history=plan_history,
                         global_memory=global_memory,
                         skills=skills,
-                        append_entry=append_entry,
+                        append_entry=plan_sink,
                     )
                     if self._stop:
+                        if hold is not None:
+                            hold.release(hold.take(["revise"]))
                         return self._stopped(layout, "plan")
                     if revised is None:
                         LOGGER.warning("plan revision failed; continuing with the existing plan")
+                        if hold is not None:
+                            hold.drop()
                         plan = base
                     else:
-                        plan, _refined = self._interactive_refine(
+                        plan, refined_again = self._interactive_refine(
                             settings,
                             goal,
                             revised,
                             task_root=layout.storage,
                             global_memory=global_memory,
                             skills=skills,
-                            append_entry=append_entry,
+                            append_entry=plan_sink,
                         )
                         if self._stop:
+                            if hold is not None:
+                                hold.release(
+                                    hold.take(
+                                        ["refine", "revise"] if refined_again else ["revise"]
+                                    )
+                                )
                             return self._stopped(layout, "plan")
                         self._emit_plan_summary(
                             settings,
@@ -695,6 +750,8 @@ class Runner:
                             revised=True,
                             history=plan_history,
                             previous_plan=base.text,
+                            hold=hold,
+                            release_attempts=("refine", "revise") if refined_again else ("revise",),
                         )
             elif mode == "existing" and resume:
                 self._fail("this task has no plan to continue")
@@ -709,6 +766,8 @@ class Runner:
                 self._fail("no plan file found; start with plan mode auto or only")
                 return "failed"
         if plan is None and not review_only and mode in _PLANNING_MODES and goal.strip():
+            hold = _PlanDocumentHold(append_entry) if append_entry is not None else None
+            plan_sink = hold if hold is not None else None
             plan_run, plan = self._run_plan_phase(
                 settings,
                 goal,
@@ -716,11 +775,15 @@ class Runner:
                 history=plan_history,
                 global_memory=global_memory,
                 skills=skills,
-                append_entry=append_entry,
+                append_entry=plan_sink,
             )
             if self._stop:
+                if hold is not None:
+                    hold.release(hold.take(["draft"]))
                 return self._stopped(layout, "plan")
             if plan is None and mode == "only":
+                if hold is not None:
+                    hold.drop()
                 self._fail("the plan phase produced no usable plan")
                 return "failed"
             if plan is not None:
@@ -732,9 +795,11 @@ class Runner:
                     task_root=layout.storage,
                     global_memory=global_memory,
                     skills=skills,
-                    append_entry=append_entry,
+                    append_entry=plan_sink,
                 )
                 if self._stop:
+                    if hold is not None:
+                        hold.release(hold.take(["refine", "draft"] if refined else ["draft"]))
                     return self._stopped(layout, "plan")
                 self._emit_plan_summary(
                     settings,
@@ -744,7 +809,11 @@ class Runner:
                     revised=refined,
                     history=plan_history,
                     previous_plan=draft_plan.text if refined else "",
+                    hold=hold,
+                    release_attempts=("refine",) if refined else ("draft",),
                 )
+            elif hold is not None:
+                hold.drop()
 
         # A stop that landed during the summary call must still end the run here,
         # before the executor (or a plan-only completion) starts more work.
@@ -1031,38 +1100,59 @@ class Runner:
         revised: bool = False,
         history: str = "",
         previous_plan: str = "",
+        hold: "_PlanDocumentHold | None" = None,
+        release_attempts: Sequence[str] = (),
     ) -> None:
-        """Ask the planner model for a summary and journal/stream it as a card entry."""
-        if append_entry is None or not settings.llm_agent_plan_summary:
+        """Release the final plan document, then journal/stream its summary card.
+
+        The winning plan document is held back until here so the chat never shows a
+        draft plan or an un-summarized full plan while the summary call runs. Both
+        entries are appended back to back — plan first, then summary — keeping the
+        journal order the merged-plan view expects on reload.
+        """
+        if append_entry is None:
             return
-        try:
-            text = _generate_plan_summary(
-                settings,
-                goal,
-                plan,
-                revised=revised,
-                history=history,
-                previous_plan=previous_plan,
+        summary_entry: dict[str, Any] | None = None
+        if settings.llm_agent_plan_summary:
+            self._emit_phase("plan", "started", text="summarizing the plan")
+            text = ""
+            try:
+                text = _generate_plan_summary(
+                    settings,
+                    goal,
+                    plan,
+                    revised=revised,
+                    history=history,
+                    previous_plan=previous_plan,
+                )
+            except Exception as exc:  # noqa: BLE001 - the summary must never fail the run
+                LOGGER.warning("planning summary unavailable: %s", exc)
+            else:
+                text = text.strip()
+                if not text:
+                    LOGGER.warning(
+                        "planning summary unavailable: the planner returned no summary"
+                    )
+            self._emit_phase(
+                "plan",
+                "completed",
+                text="plan summary ready" if text else "keeping the plan as written",
             )
-        except Exception as exc:  # noqa: BLE001 - the summary must never fail the run
-            LOGGER.warning("planning summary unavailable: %s", exc)
-            return
-        text = text.strip()
-        if not text:
-            LOGGER.warning("planning summary unavailable: the planner returned no summary")
-            return
-        append_entry(
-            {
-                "role": "assistant",
-                "content": text,
-                "meta": {
-                    "kind": "plan_summary",
-                    "label": "planning summary",
-                    "plan_file": plan.path,
-                    "revised": revised,
-                },
-            }
-        )
+            if text:
+                summary_entry = {
+                    "role": "assistant",
+                    "content": text,
+                    "meta": {
+                        "kind": "plan_summary",
+                        "label": "planning summary",
+                        "plan_file": plan.path,
+                        "revised": revised,
+                    },
+                }
+        if hold is not None:
+            hold.release(hold.take(release_attempts))
+        if summary_entry is not None:
+            append_entry(summary_entry)
 
     def _closing_audit(
         self,

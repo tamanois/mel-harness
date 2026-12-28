@@ -1,8 +1,9 @@
 /** A read-only browser over the task's workspace and `.task/` evidence. */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { downloadFile, listFiles, readFile, type FileContent, type FileEntry } from "../api";
 import { saveBlob } from "../download";
+import { SkeletonRows } from "./Skeleton";
 
 const TABS: Array<{ id: string; label: string; root: string }> = [
   { id: "workspace", label: "workspace", root: "." },
@@ -10,6 +11,13 @@ const TABS: Array<{ id: string; label: string; root: string }> = [
 ];
 
 const EVIDENCE_ROOT = ".task/evidence";
+const HIDDEN_PREF_KEY = "webui.showHiddenFiles";
+
+/** Dot-entries (`.env`, `.git`, …) are hidden unless the person opts in. */
+function isHiddenEntry(entry: FileEntry): boolean {
+  const name = entry.path.split("/").pop() ?? entry.path;
+  return name.startsWith(".");
+}
 
 function DownloadIcon() {
   return (
@@ -37,17 +45,35 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
   const [content, setContent] = useState<FileContent | null>(null);
   const [error, setError] = useState("");
   const [downloading, setDownloading] = useState<Record<string, boolean>>({});
+  const [loadingDir, setLoadingDir] = useState(false);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const dirRequestRef = useRef(0);
+  const fileRequestRef = useRef(0);
+  const [showHidden, setShowHidden] = useState<boolean>(
+    () => localStorage.getItem(HIDDEN_PREF_KEY) === "true",
+  );
+
+  function toggleHidden(next: boolean) {
+    setShowHidden(next);
+    localStorage.setItem(HIDDEN_PREF_KEY, String(next));
+  }
 
   const root = TABS.find((entry) => entry.id === tab)?.root ?? TABS[0].root;
 
   const refresh = useCallback(
     (at: string) => {
+      // Only the newest listing may land: a fast double-navigation must not let
+      // the earlier directory's entries overwrite the one the person is looking at.
+      const request = ++dirRequestRef.current;
+      setLoadingDir(true);
       listFiles(taskId, at)
         .then((listing) => {
+          if (request !== dirRequestRef.current) return;
           setEntries(listing.entries);
           setError("");
         })
         .catch((err) => {
+          if (request !== dirRequestRef.current) return;
           const message = err instanceof Error ? err.message : String(err);
           // A fresh task has no evidence directory yet: an empty tab, not an error.
           if (at === EVIDENCE_ROOT && message.startsWith("path not found")) {
@@ -57,6 +83,9 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
           }
           setEntries(null);
           setError(message);
+        })
+        .finally(() => {
+          if (request === dirRequestRef.current) setLoadingDir(false);
         });
     },
     [taskId],
@@ -65,6 +94,8 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
   useEffect(() => {
     setPath(root);
     setContent(null);
+    fileRequestRef.current += 1;
+    setLoadingFile(false);
     refresh(root);
   }, [root, refresh]);
 
@@ -72,15 +103,29 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
     if (entry.type === "directory") {
       setPath(entry.path);
       setContent(null);
+      fileRequestRef.current += 1;
+      setLoadingFile(false);
       refresh(entry.path);
       return;
     }
+    // A newer file click wins; the older read is dropped when it lands.
+    const request = ++fileRequestRef.current;
+    setContent(null);
+    setLoadingFile(true);
     readFile(taskId, entry.path)
       .then((file) => {
+        if (request !== fileRequestRef.current) return;
         setContent(file);
         setError("");
       })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        if (request === fileRequestRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (request === fileRequestRef.current) setLoadingFile(false);
+      });
   }
 
   function download(at: string) {
@@ -101,24 +146,38 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
     path === root ? "" : prefix && path.startsWith(prefix) ? path.slice(prefix.length) : path;
   const segments = relative === "" || relative === "." ? [] : relative.split("/");
   const rootLabel = tab === "evidence" ? "evidence" : "workspace";
+  const visible =
+    entries === null ? null : showHidden ? entries : entries.filter((entry) => !isHiddenEntry(entry));
+  const hiddenCount = entries === null ? 0 : entries.length - (visible?.length ?? 0);
   return (
     <section className="workspace-panel" data-testid="workspace-panel">
       <details>
         <summary>files</summary>
-        <div className="workspace-tabs" role="tablist">
-          {TABS.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              role="tab"
-              aria-selected={entry.id === tab}
-              data-testid={`workspace-tab-${entry.id}`}
-              className={entry.id === tab ? "workspace-tab-active" : undefined}
-              onClick={() => setTab(entry.id)}
-            >
-              {entry.label}
-            </button>
-          ))}
+        <div className="workspace-tabs">
+          <div className="workspace-tablist" role="tablist">
+            {TABS.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                role="tab"
+                aria-selected={entry.id === tab}
+                data-testid={`workspace-tab-${entry.id}`}
+                className={entry.id === tab ? "workspace-tab-active" : undefined}
+                onClick={() => setTab(entry.id)}
+              >
+                {entry.label}
+              </button>
+            ))}
+          </div>
+          <label className="workspace-hidden-toggle" title="Show dotfiles such as .env">
+            <input
+              type="checkbox"
+              data-testid="workspace-show-hidden"
+              checked={showHidden}
+              onChange={(event) => toggleHidden(event.target.checked)}
+            />
+            show hidden
+          </label>
         </div>
         <p className="workspace-path" data-testid="workspace-path">
           {segments.length === 0 ? (
@@ -163,16 +222,32 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
             {error}
           </p>
         )}
-        {entries === null ? (
+        {loadingDir ? (
+          <>
+            <SkeletonRows rows={4} />
+            <span className="sr-only" role="status">
+              loading files…
+            </span>
+          </>
+        ) : entries === null ? (
           !error && <p className="workspace-empty">loading…</p>
         ) : entries.length === 0 ? (
           <p className="workspace-empty" data-testid="workspace-empty">
             {tab === "evidence" ? "no evidence collected yet" : "empty directory"}
           </p>
+        ) : visible !== null && visible.length === 0 ? (
+          <p className="workspace-empty" data-testid="workspace-hidden-hint">
+            {hiddenCount} hidden {hiddenCount === 1 ? "file" : "files"} — turn on “show hidden” to
+            view
+          </p>
         ) : (
           <ul className="workspace-entries" data-testid="workspace-entries">
-            {entries.map((entry) => (
-              <li key={entry.path} className="workspace-row">
+            {(visible ?? []).map((entry) => (
+              <li
+                key={entry.path}
+                className={`workspace-row${isHiddenEntry(entry) ? " workspace-row-hidden" : ""}`}
+                data-hidden={isHiddenEntry(entry) ? "true" : undefined}
+              >
                 <button type="button" className="link workspace-entry-link" data-testid={`workspace-entry-${entry.path}`} onClick={() => open(entry)}>
                   {entry.type === "directory" ? "📁" : entry.type === "symlink" ? "🔗" : "📄"} {entry.path}
                 </button>
@@ -192,6 +267,11 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
               </li>
             ))}
           </ul>
+        )}
+        {loadingFile && !content && (
+          <p className="workspace-empty" data-testid="workspace-preview-loading" role="status">
+            loading file…
+          </p>
         )}
         {content && (
           <div className="workspace-preview">
