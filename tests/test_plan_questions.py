@@ -79,6 +79,47 @@ class PlanQuestionerTests(unittest.TestCase):
         self.assertIsNotNone(answers)
         self.assertEqual([answer.answer for answer in answers or []], ["Markdown", "one"])
         self.assertTrue(all(answer.source == "recommended" for answer in answers or []))
+        card = emitted[0]
+        self.assertGreater(card["expires_at"], 0)
+        # The timeout resolves the card so the UI hides it without waiting for the run.
+        self.assertTrue(emitted[-1]["resolved"])
+        self.assertTrue(emitted[-1]["timed_out"])
+        self.assertEqual(
+            [answer["source"] for answer in emitted[-1]["answers"]],
+            ["recommended", "recommended"],
+        )
+
+    def test_zero_timeout_waits_for_the_answer_instead_of_using_the_default(self) -> None:
+        emitted: list[dict[str, Any]] = []
+        questioner = PlanQuestioner(emitted.append)
+        result: list[Any] = []
+        thread = threading.Thread(
+            target=lambda: result.append(questioner.ask(_questions(), timeout=0))
+        )
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        card = _wait_emitted(emitted)
+        self.assertEqual(card["timeout_seconds"], 0)
+        self.assertEqual(card["expires_at"], 0.0)
+        self.assertTrue(
+            questioner.resolve(
+                card["nonce"],
+                [
+                    {"question": "Which format?", "answer": "JSON", "source": "option"},
+                    {"question": "How many files?", "answer": "several", "source": "option"},
+                ],
+            )
+        )
+        thread.join(5)
+        self.assertEqual([answer.answer for answer in result[0]], ["JSON", "several"])
+
+    def test_missing_timeout_falls_back_to_the_default(self) -> None:
+        from web.plan_questions import DEFAULT_TIMEOUT_SECONDS, _timeout_seconds
+
+        self.assertEqual(DEFAULT_TIMEOUT_SECONDS, 600)
+        self.assertEqual(_timeout_seconds(None), 600)
+        self.assertEqual(_timeout_seconds(45), 45)
+        self.assertEqual(_timeout_seconds(0), 0)
 
     def test_cancel_all_wakes_with_no_answers(self) -> None:
         emitted: list[dict[str, Any]] = []

@@ -33,11 +33,13 @@ function Section({
   title,
   items,
   actions,
+  busy = false,
   onInstall,
 }: {
   title: string;
   items: DependencyItem[];
   actions: DependencyAction[];
+  busy?: boolean;
   onInstall: (id: string) => void;
 }) {
   return (
@@ -74,7 +76,7 @@ function Section({
                     type="button"
                     className="link deps-install"
                     data-testid={`deps-install-${action.id}`}
-                    disabled={!action.available}
+                    disabled={!action.available || busy}
                     title={action.available ? "" : action.reason}
                     onClick={() => onInstall(action.id)}
                   >
@@ -103,16 +105,22 @@ export function DependenciesPage({ onBack }: { onBack: () => void }) {
   const [actions, setActions] = useState<DependencyAction[]>([]);
   const [job, setJob] = useState<DependencyJob | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [starting, setStarting] = useState(false);
   const timerRef = useRef<number | null>(null);
 
   const load = () => {
+    if (loading) return;
+    setLoading(true);
     getDependencies()
       .then((payload) => {
         setProbe(payload.probe);
         setActions(payload.actions);
         setJob(payload.job);
+        setError("");
       })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setLoading(false));
   };
 
   useEffect(() => {
@@ -144,9 +152,12 @@ export function DependenciesPage({ onBack }: { onBack: () => void }) {
   }, [job?.status, job?.job_id]);
 
   const install = (actionId: string) => {
+    if (starting || job?.status === "running") return;
+    setStarting(true);
     startDependencyInstall(actionId)
       .then(setJob)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setStarting(false));
   };
 
   const categories = probe
@@ -167,8 +178,8 @@ export function DependenciesPage({ onBack }: { onBack: () => void }) {
             {probe.summary.optional > 0 ? ` · ${probe.summary.optional} optional` : ""}
           </span>
         )}
-        <button type="button" data-testid="deps-recheck" onClick={load}>
-          re-check
+        <button type="button" data-testid="deps-recheck" disabled={loading} onClick={load}>
+          {loading ? "checking…" : "re-check"}
         </button>
       </header>
       {error && (
@@ -200,6 +211,7 @@ export function DependenciesPage({ onBack }: { onBack: () => void }) {
             title={category}
             items={probe.items.filter((item) => item.category === category)}
             actions={actions}
+            busy={starting || job?.status === "running"}
             onInstall={install}
           />
         ))}

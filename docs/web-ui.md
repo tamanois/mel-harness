@@ -25,20 +25,30 @@ subprocess worker streaming versioned SSE events (schema v3) and exits when done
 `GET`/`PATCH /api/settings`; secrets never reach the browser and show as "(set)". `GET /api/health`
 reports the resolved config and whether a model looks configured.
 `POST /api/dependencies/actions/{id}` runs one whitelisted install at a time with bounded output.
+JSON responses are gzipped on request (SSE stays uncompressed), and `POST /api/runs` /
+`…/messages` honour an `Idempotency-Key` so a retried send cannot duplicate a run or message.
 
 UI pieces:
 
 - **Status strip** — hydrated from `GET /api/tasks/{id}/status` when no worker is live (status,
   elapsed, turns, tokens, plan steps).
 - **Plan mode & cards** — the mode chip offers `off | only | auto` (`only`/`auto` revise an existing
-  plan); interactive planning adds a clarifying-questions card. Each run's planning outcome renders
-  as one card (optional summary, collapsed full plan, drafts hidden; `LLM_AGENT_PLAN_SUMMARY=true`).
+  plan); interactive planning adds a clarifying-questions card with a live countdown (`10 min`
+  default, `LLM_AGENT_PLAN_ANSWER_TIMEOUT`) that closes as soon as you submit (or when the
+  countdown ends). Each run's planning outcome renders as one card (summary, collapsed full plan,
+  drafts hidden; `LLM_AGENT_PLAN_SUMMARY=true` by default). The plan card is only revealed once it
+  is final — after interactive refinement and the summary call, which the working indicator shows
+  as "summarizing the plan" — so a draft plan or an un-summarized full plan never flashes by.
+- **Transcript paging** — a conversation opens on its newest 30 messages and loads 30 more each
+  time you scroll to the top (with a loading row and stable scroll position); a shorter viewport
+  fills itself automatically.
 - **Plan panel** — the plan as Markdown with its step checklist, updated as ticks move.
 - **Approval card** — risk, purpose, narration and reviewer justification; **Approve** / **Deny**
   post to the run's approval endpoint.
 - **Context panel** — provider-measured usage (`provider` vs `estimate`) and last compaction detail.
 - **Workspace panel** — read-only workspace and `.task/` evidence browser with byte-for-byte
-  download.
+  download. Dotfiles (`.env`, `.git`, …) are hidden by default; a *show hidden* toggle (persisted
+  per browser) reveals them, dimmed. The filter is a display preference, not access control.
 - **Task reviewer** — `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` audits after a run, plan or not.
   Its own turns stream into the chat under a reviewer caption, and its final assessment is one
   labelled block; the evidence prompt stays hidden.
@@ -47,7 +57,9 @@ UI pieces:
   later runs until you clear it (persisted in this browser), and the task menu adds replan and
   review-only for one worker without touching `.env`.
 - **Display toggles** — show tool calls (on by default), tool arguments and tool results, persisted
-  per browser; every agent message carries a copy button for its raw markdown.
+  per browser; every agent message carries a copy button for its raw markdown. The side menu picks
+  the theme (System / Light / Dark) directly, and actions that wait on the server show skeleton
+  placeholders or a busy button so they cannot be triggered twice.
 - **File attachments** — the composer takes files through the paperclip, drag-and-drop or
   clipboard paste. Each file uploads immediately, the user turn names the saved files under
   `.task/uploads/`, and the agent reads them with the existing file tools (images via

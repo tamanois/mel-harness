@@ -14,6 +14,9 @@ const api = vi.hoisted(() => {
     transcripts: {} as Record<string, unknown[]>,
     created: [] as unknown[][],
     injected: [] as unknown[][],
+    transcriptCalls: [] as Array<Record<string, unknown>>,
+    /** When set, `getTaskStatus` waits for it before answering. */
+    statusGate: null as Promise<void> | null,
   };
   return { state };
 });
@@ -55,25 +58,44 @@ vi.mock("./api", async (importOriginal) => {
       api.state.live
         ? { worker_id: "w1", task_id: "T", alive: true, done: false, events: 0 }
         : null,
-    getTaskStatus: async () => ({
-      task_id: "T",
-      run_id: "r1",
-      status: "completed",
-      elapsed_ms: 10,
-      iteration: 1,
-      cumulative_usage: {},
-      steps_done: 0,
-      steps_total: 0,
-      plan_file: "",
-      plan_state: "",
-    }),
-    getTaskTranscript: async (taskId: string) => ({
-      task_id: taskId,
-      messages: [...(api.state.transcripts[taskId] ?? api.state.serverMessages)],
-      runs: [],
-      legacy: false,
-      truncated: false,
-    }),
+    getTaskStatus: async () => {
+      if (api.state.statusGate) await api.state.statusGate;
+      return {
+        task_id: "T",
+        run_id: "r1",
+        status: "completed",
+        elapsed_ms: 10,
+        iteration: 1,
+        cumulative_usage: {},
+        steps_done: 0,
+        steps_total: 0,
+        plan_file: "",
+        plan_state: "",
+      };
+    },
+    getTaskTranscript: async (
+      taskId: string,
+      options: { limit?: number; before?: string } = {},
+    ) => {
+      api.state.transcriptCalls.push({ taskId, ...options });
+      const all = [...(api.state.transcripts[taskId] ?? api.state.serverMessages)];
+      const limit = options.limit ?? 2000;
+      let end = all.length;
+      if (options.before) {
+        const parsed = Number(options.before.split(":")[1]);
+        if (Number.isFinite(parsed)) end = parsed;
+      }
+      const start = Math.max(0, end - limit);
+      return {
+        task_id: taskId,
+        messages: all.slice(start, end),
+        runs: [],
+        legacy: false,
+        has_more: start > 0,
+        next_before: start > 0 ? `idx:${start}` : "",
+        truncated: start > 0,
+      };
+    },
     streamRun: (_id: string, handlers: typeof api.state) => {
       api.state.onEvent = handlers.onEvent as (ev: unknown) => void;
       api.state.onFinish = handlers.onFinish as () => void;
@@ -100,6 +122,7 @@ describe("App message sending", () => {
     api.state.transcripts = {};
     api.state.created = [];
     api.state.injected = [];
+    api.state.statusGate = null;
   });
 
   it("forwards the uploaded attachment ids with the message", async () => {
@@ -404,6 +427,139 @@ describe("App stop settling and browser notifications", () => {
 
     Object.defineProperty(document, "hidden", { value: false, configurable: true });
     vi.unstubAllGlobals();
+  });
+
+  it("loads the newest transcript page on open and prepends older pages", async () => {
+    const history = Array.from({ length: 35 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: `m${index}`,
+      run_id: "r1",
+    }));
+    api.state.transcripts["T-long"] = history;
+    api.state.live = false;
+    api.state.transcriptCalls = [];
+    window.location.hash = "#/tasks/T-long";
+    // Keep the list taller than the viewport so paging waits for the scroll/click.
+    const heightDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+    const clientDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
+    Object.defineProperty(Element.prototype, "scrollHeight", { configurable: true, value: 1200 });
+    Object.defineProperty(Element.prototype, "clientHeight", { configurable: true, value: 400 });
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      await waitFor(() => expect(screen.getByText("m34")).toBeInTheDocument());
+      // Only the last 30 messages (m5..m34) are loaded by default.
+      expect(screen.queryByText("m4")).toBeNull();
+      expect(api.state.transcriptCalls[0]).toMatchObject({ taskId: "T-long", limit: 30 });
+
+      await user.click(screen.getByTestId("load-earlier"));
+      await waitFor(() => expect(screen.getByText("m0")).toBeInTheDocument());
+      const olderCall = api.state.transcriptCalls.find((call) => Boolean(call.before));
+      expect(olderCall).toMatchObject({
+        taskId: "T-long",
+        limit: 30,
+        before: "idx:5",
+      });
+      expect(screen.queryByTestId("load-earlier")).toBeNull();
+    } finally {
+      if (heightDescriptor) Object.defineProperty(Element.prototype, "scrollHeight", heightDescriptor);
+      else Reflect.deleteProperty(Element.prototype, "scrollHeight");
+      if (clientDescriptor) Object.defineProperty(Element.prototype, "clientHeight", clientDescriptor);
+      else Reflect.deleteProperty(Element.prototype, "clientHeight");
+    }
+  });
+
+  it("keeps an older page that loaded before the saved status hydrated", async () => {
+    const history = Array.from({ length: 35 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: `m${index}`,
+      run_id: "r1",
+    }));
+    api.state.transcripts["T-long"] = history;
+    api.state.live = false;
+    api.state.transcriptCalls = [];
+    let releaseStatus: () => void = () => undefined;
+    api.state.statusGate = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+    window.location.hash = "#/tasks/T-long";
+    const heightDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+    const clientDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
+    Object.defineProperty(Element.prototype, "scrollHeight", { configurable: true, value: 1200 });
+    Object.defineProperty(Element.prototype, "clientHeight", { configurable: true, value: 400 });
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      await waitFor(() => expect(screen.getByText("m34")).toBeInTheDocument());
+      await user.click(screen.getByTestId("load-earlier"));
+      await waitFor(() => expect(screen.getByText("m0")).toBeInTheDocument());
+
+      // The saved status resolves late (slow link): the already loaded window
+      // must survive the hydration instead of being replaced by one page.
+      api.state.statusGate = null;
+      await act(async () => {
+        releaseStatus();
+        await Promise.resolve();
+      });
+      // Give the hydration's follow-up effects every chance to run.
+      await waitFor(() => expect(screen.getByTestId("status-strip")).toBeInTheDocument());
+      expect(screen.getByText("m0")).toBeInTheDocument();
+      expect(screen.getByText("m34")).toBeInTheDocument();
+      expect(api.state.transcriptCalls.filter((call) => !call.before)).toHaveLength(1);
+    } finally {
+      api.state.statusGate = null;
+      if (heightDescriptor) Object.defineProperty(Element.prototype, "scrollHeight", heightDescriptor);
+      else Reflect.deleteProperty(Element.prototype, "scrollHeight");
+      if (clientDescriptor) Object.defineProperty(Element.prototype, "clientHeight", clientDescriptor);
+      else Reflect.deleteProperty(Element.prototype, "clientHeight");
+    }
+  });
+
+  it("keeps paged-back history when a live run finishes", async () => {
+    const history = Array.from({ length: 35 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: `m${index}`,
+      run_id: "r0",
+    }));
+    api.state.transcripts["T-long"] = history;
+    api.state.live = true;
+    api.state.transcriptCalls = [];
+    window.location.hash = "#/tasks/T-long";
+    const heightDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+    const clientDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight");
+    Object.defineProperty(Element.prototype, "scrollHeight", { configurable: true, value: 1200 });
+    Object.defineProperty(Element.prototype, "clientHeight", { configurable: true, value: 400 });
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      await waitFor(() => expect(screen.getByText("m34")).toBeInTheDocument());
+      await user.click(screen.getByTestId("load-earlier"));
+      await waitFor(() => expect(screen.getByText("m0")).toBeInTheDocument());
+
+      await act(async () => {
+        api.state.onEvent(ev("run_started", { task_id: "T-long", goal: "follow-up" }));
+      });
+      await act(async () => {
+        api.state.onEvent(ev("transcript", { role: "user", content: "follow-up" }));
+      });
+      await act(async () => {
+        api.state.onEvent(ev("transcript", { role: "assistant", content: "live answer" }));
+      });
+      await act(async () => {
+        api.state.onEvent(ev("run_finished", { task_id: "T-long", status: "completed" }));
+      });
+
+      await waitFor(() => expect(screen.getByText("live answer")).toBeInTheDocument());
+      // The paged-back top stays on screen beside the finished run's answer.
+      expect(screen.getByText("m0")).toBeInTheDocument();
+      expect(screen.getByText("m34")).toBeInTheDocument();
+      expect(api.state.transcriptCalls.filter((call) => !call.before)).toHaveLength(1);
+    } finally {
+      if (heightDescriptor) Object.defineProperty(Element.prototype, "scrollHeight", heightDescriptor);
+      else Reflect.deleteProperty(Element.prototype, "scrollHeight");
+      if (clientDescriptor) Object.defineProperty(Element.prototype, "clientHeight", clientDescriptor);
+      else Reflect.deleteProperty(Element.prototype, "clientHeight");
+    }
   });
 
   it("does not notify when the preference is off", async () => {

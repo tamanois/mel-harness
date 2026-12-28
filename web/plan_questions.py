@@ -11,6 +11,7 @@ enter the planner's transcript or the executor's payload.
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Literal
@@ -19,7 +20,7 @@ from agents.planner import PlanAnswer, PlanQuestion
 from web import events
 
 #: How long one question batch waits when the request carries no timeout.
-DEFAULT_TIMEOUT_SECONDS = 120
+DEFAULT_TIMEOUT_SECONDS = 600
 
 #: Answer sources accepted on the wire.
 _SOURCES = frozenset({"recommended", "option", "custom"})
@@ -58,7 +59,7 @@ class PlanQuestioner:
             if self._cancelled:
                 return None
             self._pending[nonce] = (waited, batch, questions)
-        seconds = int(timeout or DEFAULT_TIMEOUT_SECONDS)
+        seconds = _timeout_seconds(timeout)
         self._emit(
             events.event(
                 events.KIND_PLAN_QUESTIONS,
@@ -75,6 +76,9 @@ class PlanQuestioner:
                     for question in questions
                 ],
                 timeout_seconds=seconds,
+                # Absolute unix seconds so the browser can count down accurately
+                # even after a reconnect replays this event; 0 = waits forever.
+                expires_at=time.time() + seconds if seconds > 0 else 0.0,
             )
         )
         answered = waited.wait(seconds if seconds > 0 else None)
@@ -83,9 +87,35 @@ class PlanQuestioner:
             cancelled = self._cancelled
         if cancelled:
             return None
+        if batch:
+            # A resolve raced in as the wait returned: it already emitted the card's
+            # resolved event and appended the answers.
+            return batch[0]
         if answered:
-            return batch[0] if batch else None
-        return [_recommended_answer(question) for question in questions]
+            # The event was set without answers (only cancel_all does that, and it
+            # is caught above): nothing was collected.
+            return None
+        recommended = [_recommended_answer(question) for question in questions]
+        # A timeout resolves the card like an answer does, so the UI closes it now
+        # instead of leaving it on screen until the run ends.
+        self._emit(
+            events.event(
+                events.KIND_PLAN_QUESTIONS,
+                self.run_id,
+                nonce=nonce,
+                resolved=True,
+                timed_out=True,
+                answers=[
+                    {
+                        "question": answer.question,
+                        "answer": answer.answer,
+                        "source": answer.source,
+                    }
+                    for answer in recommended
+                ],
+            )
+        )
+        return recommended
 
     def resolve(self, nonce: str, answers: Sequence[Mapping[str, Any]]) -> bool:
         """Land one wait's answers on a pending card; ``False`` when the nonce is unknown."""
@@ -163,6 +193,13 @@ class PlanQuestioner:
             )
             waited.set()
         return len(entries)
+
+
+def _timeout_seconds(timeout: int | None) -> int:
+    """Seconds to wait: ``None`` uses the default, ``0`` means wait indefinitely."""
+    if timeout is None:
+        return DEFAULT_TIMEOUT_SECONDS
+    return max(0, int(timeout))
 
 
 def _source_literal(value: str) -> Literal["recommended", "option", "custom"]:

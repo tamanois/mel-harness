@@ -2,7 +2,7 @@
  *  #/settings, #/health) and the `⋯` side menu. One live run attaches via SSE;
  *  the rest of the conversation reloads from the merged task transcript. */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   type AttachmentInfo,
@@ -23,6 +23,7 @@ import {
   stopRun,
   streamRun,
   type TaskInfo,
+  type TranscriptMessage,
 } from "./api";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { PlanQuestionsCard } from "./components/PlanQuestionsCard";
@@ -41,7 +42,16 @@ import { TaskSidebar } from "./components/TaskSidebar";
 import { WorkingIndicator } from "./components/WorkingIndicator";
 import { copyText } from "./clipboard";
 import { navigate, useRoute } from "./routes";
-import { applyEvent, hydrateRunState, initialRunState, withConnected, type RunState } from "./state";
+import type { RunEvent } from "./events";
+import {
+  applyEvents,
+  dismissApproval,
+  dismissPlanQuestions,
+  hydrateRunState,
+  initialRunState,
+  withConnected,
+  type RunState,
+} from "./state";
 import { useTheme } from "./theme";
 import { APP_NAME } from "./brand";
 import {
@@ -54,13 +64,45 @@ import {
 
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
 const PAGE_SIZE = 8;
+/** Messages per transcript page: the newest page on open, then one per scroll-up. */
+const TRANSCRIPT_PAGE = 30;
+/** The full-transcript export ceiling (the server's own maximum). */
+const EXPORT_LIMIT = 10_000;
 
 /** One sent-but-not-yet-echoed user turn, shown optimistically in the chat. */
 interface PendingMessage {
   id: number;
   text: string;
-  baseline: number;
   attachments: AttachmentInfo[];
+}
+
+/** One fetched transcript entry mapped onto the chat list's shape. */
+function toChatMessage(message: TranscriptMessage): Omit<ChatMessage, "key"> {
+  return {
+    role: message.role,
+    content:
+      typeof message.content === "string"
+        ? message.content
+        : message.content === null || message.content === undefined
+          ? ""
+          : JSON.stringify(message.content),
+    tool_calls: message.tool_calls,
+    tool_call_id: message.tool_call_id,
+    meta: message.meta,
+    runId: message.run_id ?? "",
+  };
+}
+
+/** One live transcript event mapped onto the chat list's shape. */
+function liveToChat(message: RunState["messages"][number]): Omit<ChatMessage, "key"> {
+  return {
+    role: message.role,
+    content: message.content,
+    tool_calls: message.tool_calls,
+    tool_call_id: message.tool_call_id,
+    meta: message.meta,
+    runId: message.run_id,
+  };
 }
 
 /** Does a transcript user turn carry this pending message?
@@ -102,6 +144,7 @@ export default function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [stopPending, setStopPending] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState("");
 
   const [tasks, setTasks] = useState<TaskInfo[]>([]);
@@ -124,13 +167,22 @@ export default function App() {
     navigate(last ? { name: "task", taskId: last } : { name: "new" });
   };
   const [baseMessages, setBaseMessages] = useState<Omit<ChatMessage, "key">[]>([]);
+  const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const [olderCursor, setOlderCursor] = useState("");
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderInFlightRef = useRef(false);
+  const olderRequestRef = useRef(0);
+  /** Older pages currently prepended in front of the newest one. */
+  const olderPagesRef = useRef(0);
   const [state, setState] = useState<RunState | null>(null);
   const [workerId, setWorkerId] = useState("");
   // Sent messages shown immediately, before the run's transcript event lands.
-  // `baseline` is how many matching user messages the server already had at
-  // submit time, so a repeated identical message is not cleared too early.
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
   const pendingSeqRef = useRef(0);
+  // The request id of the last submission: a failed send that is retried with
+  // the same draft reuses it, so the server cannot duplicate the run/message.
+  const submissionKeysRef = useRef<{ signature: string; key: string } | null>(null);
   const [nextRunReplan, setNextRunReplan] = useState(false);
   const [nextRunReviewOnly, setNextRunReviewOnly] = useState(false);
   const streamRef = useRef<AbortController | null>(null);
@@ -192,43 +244,76 @@ export default function App() {
   // ---- transcript -------------------------------------------------------------------
 
   const transcriptRequestRef = useRef(0);
-  const reloadTranscript = useCallback(
-    async (id: string) => {
-      // Only the newest request may land: a switch to another task (or the
-      // New-task draft) must not be overwritten by an older fetch resolving late.
-      const request = ++transcriptRequestRef.current;
-      if (!id) {
-        setBaseMessages([]);
-        return;
+  const reloadTranscript = useCallback(async (id: string) => {
+    // Only the newest request may land: a switch to another task (or the
+    // New-task draft) must not be overwritten by an older fetch resolving late.
+    const request = ++transcriptRequestRef.current;
+    // Any in-flight older page belongs to the list being replaced.
+    olderRequestRef.current += 1;
+    olderInFlightRef.current = false;
+    olderPagesRef.current = 0;
+    setLoadingOlder(false);
+    if (!id) {
+      setBaseMessages([]);
+      setHasOlder(false);
+      setOlderCursor("");
+      setTranscriptLoading(false);
+      return;
+    }
+    setTranscriptLoading(true);
+    try {
+      const result = await getTaskTranscript(id, { limit: TRANSCRIPT_PAGE });
+      if (request !== transcriptRequestRef.current) return;
+      setBaseMessages(result.messages.map(toChatMessage));
+      setHasOlder(Boolean(result.has_more));
+      setOlderCursor(result.next_before || "");
+    } catch (err) {
+      if (request !== transcriptRequestRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === transcriptRequestRef.current) setTranscriptLoading(false);
+    }
+  }, []);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!taskId || !hasOlder || !olderCursor || olderInFlightRef.current) return;
+    olderInFlightRef.current = true;
+    const request = ++olderRequestRef.current;
+    setLoadingOlder(true);
+    try {
+      const result = await getTaskTranscript(taskId, {
+        limit: TRANSCRIPT_PAGE,
+        before: olderCursor,
+      });
+      if (request !== olderRequestRef.current) return;
+      const older = result.messages.map(toChatMessage);
+      if (older.length > 0) {
+        olderPagesRef.current += 1;
+        setBaseMessages((current) => [...older, ...current]);
       }
-      try {
-        const result = await getTaskTranscript(id);
-        if (request !== transcriptRequestRef.current) return;
-        setBaseMessages(
-          result.messages.map((message) => ({
-            role: message.role,
-            content:
-              typeof message.content === "string"
-                ? message.content
-                : message.content === null || message.content === undefined
-                  ? ""
-                  : JSON.stringify(message.content),
-            tool_calls: message.tool_calls,
-            tool_call_id: message.tool_call_id,
-            meta: message.meta,
-            runId: message.run_id ?? "",
-          })),
-        );
-      } catch (err) {
+      setHasOlder(Boolean(result.has_more));
+      setOlderCursor(result.next_before || "");
+    } catch (err) {
+      if (request === olderRequestRef.current) {
         setError(err instanceof Error ? err.message : String(err));
       }
-    },
-    [],
-  );
+    } finally {
+      if (request === olderRequestRef.current) {
+        olderInFlightRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  }, [taskId, hasOlder, olderCursor]);
 
   useEffect(() => {
     lastSeqRef.current = null;
     setStopPending(false);
+    // A task switch starts from the newest page; the previous task's bubbles
+    // must not sit under the new title while it loads.
+    olderPagesRef.current = 0;
+    setBaseMessages([]);
+    setHasOlder(false);
+    setOlderCursor("");
     void reloadTranscript(taskId);
     // The task list carries live status: refresh it when the selected task changes.
     void loadTasks(loadedPagesRef.current || 1);
@@ -288,18 +373,37 @@ export default function App() {
 
   useEffect(() => {
     if (!workerId) return;
+    // Coalesce events into one state update per batch (microtask) so a burst of
+    // transcript events — e.g. a plan document and its summary, or the replay on
+    // attach — renders once instead of flashing intermediate frames.
+    const pending: RunEvent[] = [];
+    let scheduled = false;
+    const flush = () => {
+      scheduled = false;
+      if (pending.length === 0) return;
+      const batch = pending.splice(0, pending.length);
+      setState((current) => (current === null ? current : applyEvents(current, batch)));
+    };
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      if (typeof queueMicrotask === "function") queueMicrotask(flush);
+      else void Promise.resolve().then(flush);
+    };
     const controller = streamRun(
       workerId,
       {
         onEvent: (event) => {
           if (typeof event.seq === "number") lastSeqRef.current = event.seq;
-          setState((current) => (current === null ? current : applyEvent(current, event)));
+          pending.push(event);
+          schedule();
         },
         onId: (seq) => {
           lastSeqRef.current = seq;
         },
         onDrop: () => setState((current) => (current === null ? current : withConnected(current, false))),
         onFinish: () => {
+          flush();
           // The worker has exited: re-list so a finished task's live pulse clears
           // (the terminal refresh can race the server marking the worker done).
           void loadTasks(loadedPagesRef.current || 1);
@@ -333,7 +437,12 @@ export default function App() {
     );
     streamRef.current = controller;
     setState((current) => (current === null ? initialRunState() : withConnected(current, true)));
-    return () => controller.abort();
+    return () => {
+      // Drop buffered events of the stream being torn down: a new worker resets
+      // the state and must not receive the previous run's tail.
+      pending.length = 0;
+      controller.abort();
+    };
   }, [workerId, loadTasks]);
 
   const terminal = state !== null && TERMINAL.has(state.status);
@@ -372,13 +481,30 @@ export default function App() {
 
   // A finished run: pull the merged transcript back (it supersedes the live
   // messages), refresh the sidebar's pulse/age, and settle the stop state.
-  useEffect(() => {
+  // A layout effect so folding the live tail into a paged-back window lands
+  // before paint and the finished turn never flashes away.
+  useLayoutEffect(() => {
     if (!terminal) return;
     setStopPending(false);
     // Only the route's own task has a merged transcript to reload; while the
     // draft route is still active its worker's task id is not on screen yet.
     if (!taskId) return;
-    void reloadTranscript(taskId);
+    // A task opened from its saved status (no live run this page load) already
+    // fetched its newest page; fetching it again could land after an older page
+    // was loaded and replace the whole window with that single page.
+    const current = stateRef.current;
+    if (current?.hydrated) return;
+    if (current && olderPagesRef.current > 0 && current.messages.length > 0) {
+      // Keep the pages the person paged back through: fold the finished run's
+      // live messages into the loaded window instead of resetting to one page.
+      const runId = current.runId;
+      setBaseMessages((existing) => [
+        ...existing.filter((message) => !runId || message.runId !== runId),
+        ...current.messages.map(liveToChat),
+      ]);
+    } else {
+      void reloadTranscript(taskId);
+    }
     void loadTasks(1);
   }, [terminal, taskId, reloadTranscript, loadTasks]);
 
@@ -413,21 +539,33 @@ export default function App() {
 
   function addPending(text: string, attachments: AttachmentInfo[] = []): number {
     const id = ++pendingSeqRef.current;
-    setPendingMessages((current) => {
-      const existing = current.filter(
-        (pending) => pending.text === text && pending.attachments.length === attachments.length,
-      ).length;
-      let serverMatches = 0;
-      for (const message of liveMessages) {
-        if (pendingCarried(message, { text, attachments })) serverMatches += 1;
-      }
-      return [...current, { id, text, baseline: serverMatches + existing, attachments }];
-    });
+    setPendingMessages((current) => [...current, { id, text, attachments }]);
     return id;
+  }
+
+  function keyForSubmission(signature: string): string {
+    if (submissionKeysRef.current?.signature === signature) {
+      return submissionKeysRef.current.key;
+    }
+    const key =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    submissionKeysRef.current = { signature, key };
+    return key;
   }
 
   function removePending(id: number) {
     setPendingMessages((current) => current.filter((pending) => pending.id !== id));
+  }
+
+  function dismissCard(kind: "approval" | "plan", nonce: string) {
+    setState((current) => {
+      if (current === null) return current;
+      return kind === "approval"
+        ? dismissApproval(current, nonce)
+        : dismissPlanQuestions(current, nonce);
+    });
   }
 
   async function handleCreate(goal: string, options: { exec_mode?: string; plan_mode?: string; task_reviewer_mode?: string }, attachments: AttachmentInfo[] = []) {
@@ -442,7 +580,18 @@ export default function App() {
     setNextRunReplan(false);
     setNextRunReviewOnly(false);
     try {
-      const run = await createRun(goal, taskId, Boolean(taskId), overrides, attachmentIds);
+      const requestKey = keyForSubmission(
+        `create|${taskId}|${goal}|${attachmentIds.join(",")}`,
+      );
+      const run = await createRun(
+        goal,
+        taskId,
+        Boolean(taskId),
+        overrides,
+        attachmentIds,
+        requestKey,
+      );
+      submissionKeysRef.current = null;
       if (!taskId) draftWorkerRef.current = run.worker_id;
       attach(run.worker_id);
       void loadTasks(1);
@@ -453,29 +602,46 @@ export default function App() {
           // Another tab (or a just-started run) owns this task: follow it and
           // treat the message the way the composer would on a live run.
           attach(existing);
-          injectMessage(existing, goal, attachmentIds).catch((injectError) => {
+          try {
+            await injectMessage(
+              existing,
+              goal,
+              attachmentIds,
+              keyForSubmission(`inject|${existing}|${goal}|${attachmentIds.join(",")}`),
+            );
+            submissionKeysRef.current = null;
+          } catch (injectError) {
             removePending(pendingId);
             fail(injectError);
-          });
+            throw injectError;
+          }
           return;
         }
       }
       removePending(pendingId);
       fail(err);
+      // Rethrow so the composer keeps the draft text and attachments for a retry.
+      throw err;
     }
   }
 
-  function handleInject(text: string, attachments: AttachmentInfo[] = []) {
+  async function handleInject(text: string, attachments: AttachmentInfo[] = []) {
     if (!workerId) return;
     const pendingId = addPending(text, attachments);
-    injectMessage(
-      workerId,
-      text,
-      attachments.map((item) => item.upload_id),
-    ).catch((err) => {
+    const attachmentIds = attachments.map((item) => item.upload_id);
+    try {
+      await injectMessage(
+        workerId,
+        text,
+        attachmentIds,
+        keyForSubmission(`inject|${workerId}|${text}|${attachmentIds.join(",")}`),
+      );
+      submissionKeysRef.current = null;
+    } catch (err) {
       removePending(pendingId);
       fail(err);
-    });
+      throw err;
+    }
   }
 
   function handleStop() {
@@ -488,9 +654,12 @@ export default function App() {
   }
 
   function handlePauseResume() {
-    if (!workerId || !state) return;
+    if (!workerId || !state || actionBusy) return;
     const action = state.status === "paused" ? resumeRun : pauseRun;
-    action(workerId).catch(fail);
+    setActionBusy(true);
+    action(workerId)
+      .catch(fail)
+      .finally(() => setActionBusy(false));
   }
 
   function handleDeleteTask() {
@@ -511,9 +680,18 @@ export default function App() {
       .finally(() => setDeleting(false));
   }
 
-  function exportTranscript() {
+  async function exportTranscript() {
     if (!taskId) return;
-    const lines = liveMessages.map((message) => {
+    // Export the whole task, not just the pages currently loaded in the view.
+    let messages: Omit<ChatMessage, "key">[];
+    try {
+      const result = await getTaskTranscript(taskId, { limit: EXPORT_LIMIT });
+      messages = result.messages.map(toChatMessage);
+    } catch (err) {
+      fail(err);
+      return;
+    }
+    const lines = messages.map((message) => {
       if (message.role === "tool") {
         return "**tool result**\n\n```\n" + message.content + "\n```";
       }
@@ -551,14 +729,7 @@ export default function App() {
             // The live run replays its transcript from seq 0, so its own journal
             // entries would otherwise show twice beside the fetched transcript.
             ...baseMessages.filter((message) => !state.runId || message.runId !== state.runId),
-            ...state.messages.map((message) => ({
-              role: message.role,
-              content: message.content,
-              tool_calls: message.tool_calls,
-              tool_call_id: message.tool_call_id,
-              meta: message.meta,
-              runId: message.run_id,
-            })),
+            ...state.messages.map(liveToChat),
           ]
         : baseMessages;
 
@@ -581,17 +752,16 @@ export default function App() {
   const displayMessages: Omit<ChatMessage, "key">[] =
     route.name === "new" ? pendingChat : [...liveMessages, ...pendingChat];
 
-  // A pending user bubble clears as soon as the server transcript carries it.
+  // A pending user bubble clears as soon as the run's live transcript (which
+  // replays from seq 0) or the reloaded newest page carries it. No history
+  // counting is needed now that only the newest page is fetched.
   useEffect(() => {
     if (pendingMessages.length === 0) return;
+    const source = state && state.messages.length > 0 ? state.messages : baseMessages;
     setPendingMessages((current) => {
-      const next = current.filter((pending) => {
-        let carried = 0;
-        for (const message of liveMessages) {
-          if (pendingCarried(message, pending)) carried += 1;
-        }
-        return carried <= pending.baseline;
-      });
+      const next = current.filter(
+        (pending) => !source.some((message) => pendingCarried(message, pending)),
+      );
       return next.length === current.length ? current : next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -645,16 +815,17 @@ export default function App() {
               { label: "Settings", onSelect: () => navigate({ name: "settings", field: "" }) },
               { label: "Dependencies", onSelect: () => navigate({ name: "dependencies" }) },
               { label: "Health", onSelect: () => navigate({ name: "health" }) },
-              {
-                label: `Theme: ${themeMode}`,
-                onSelect: () =>
-                  setTheme(themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system"),
-              },
+              ...(["system", "light", "dark"] as const).map((mode) => ({
+                label: `Theme: ${mode}`,
+                checked: themeMode === mode,
+                onSelect: () => setTheme(mode),
+              })),
               {
                 label:
                   browserNotifyPermission() === "denied"
                     ? "Browser notifications (blocked)"
-                    : `${browserNotify ? "✓ " : ""}Browser notifications`,
+                    : "Browser notifications",
+                checked: browserNotify,
                 onSelect: () => {
                   if (browserNotify) setBrowserNotify(false);
                   else void enableBrowserNotify();
@@ -715,6 +886,7 @@ export default function App() {
                 <TaskMenuButton
                   running={running}
                   paused={Boolean(paused)}
+                  busy={actionBusy}
                   replan={nextRunReplan}
                   reviewOnly={nextRunReviewOnly}
                   onPauseResume={handlePauseResume}
@@ -773,7 +945,13 @@ export default function App() {
         ) : (
           <>
             <div className="chat-body">
-              <MessageList messages={showChat ? displayMessages : []} />
+              <MessageList
+                messages={showChat ? displayMessages : []}
+                loading={route.name === "task" && transcriptLoading && baseMessages.length === 0}
+                hasOlder={route.name === "task" && hasOlder}
+                loadingOlder={loadingOlder}
+                onLoadOlder={() => void loadOlderMessages()}
+              />
               {route.name === "task" && workerId && state && (
                 <>
                   <WorkingIndicator state={state} />
@@ -781,7 +959,17 @@ export default function App() {
                     <ApprovalCard
                       card={state.approval}
                       onResolve={(nonce, decision) =>
-                        resolveApproval(workerId, nonce, decision).then(() => undefined)
+                        resolveApproval(workerId, nonce, decision)
+                          .then(() => dismissCard("approval", nonce))
+                          .catch((err) => {
+                            // A card that already timed out (or was answered in another
+                            // tab) is closed, not an error to show.
+                            if (err instanceof ApiError && err.status === 404) {
+                              dismissCard("approval", nonce);
+                              return;
+                            }
+                            throw err;
+                          })
                       }
                     />
                   )}
@@ -790,7 +978,15 @@ export default function App() {
                       key={state.planQuestions.nonce}
                       card={state.planQuestions}
                       onResolve={(nonce, answers) =>
-                        resolvePlanAnswers(workerId, nonce, answers).then(() => undefined)
+                        resolvePlanAnswers(workerId, nonce, answers)
+                          .then(() => dismissCard("plan", nonce))
+                          .catch((err) => {
+                            if (err instanceof ApiError && err.status === 404) {
+                              dismissCard("plan", nonce);
+                              return;
+                            }
+                            throw err;
+                          })
                       }
                     />
                   )}
@@ -811,9 +1007,7 @@ export default function App() {
                 running={running}
                 stopping={stopPending}
                 disabled={route.name === "task" && !taskId}
-                onSubmit={(goal, options, attachments) =>
-                  void handleCreate(goal, options, attachments)
-                }
+                onSubmit={handleCreate}
                 onInject={handleInject}
                 onStop={handleStop}
               />
@@ -920,6 +1114,7 @@ export default function App() {
 function TaskMenuButton({
   running,
   paused,
+  busy = false,
   replan,
   reviewOnly,
   onPauseResume,
@@ -931,6 +1126,7 @@ function TaskMenuButton({
 }: {
   running: boolean;
   paused: boolean;
+  busy?: boolean;
   replan: boolean;
   reviewOnly: boolean;
   onPauseResume: () => void;
@@ -961,15 +1157,18 @@ function TaskMenuButton({
             ...(running
               ? [{
                   label: paused ? "Resume run" : "Pause run",
+                  disabled: busy,
                   onSelect: onPauseResume,
                 }]
               : []),
             {
-              label: `${replan ? "✓ " : ""}Replan next run`,
+              label: "Replan next run",
+              checked: replan,
               onSelect: onToggleReplan,
             },
             {
-              label: `${reviewOnly ? "✓ " : ""}Review only`,
+              label: "Review only",
+              checked: reviewOnly,
               onSelect: onToggleReviewOnly,
             },
             { label: "Export transcript", onSelect: onExport },

@@ -13,6 +13,7 @@ const DIST = new URL("../dist", import.meta.url).pathname;
 
 const DEMO_TASK = "2026-12-22-1200-demo";
 const OLD_TASK = "2026-12-21-0930-old";
+const PAGED_TASK = "2026-12-20-0900-paged";
 
 const TASKS = [
   { task_id: DEMO_TASK, goal: "summarize the workspace", created_at: "2026-12-22T12:00:00", updated_at: "2026-12-22T12:05:00", latest_run: "demo-run-b", plan_file: "plans/plan-demo.md" },
@@ -46,6 +47,8 @@ const TRANSCRIPT = {
       { run_id: "demo-run-b", started_at: "2026-12-22T12:04:00", status: "completed", messages: 2 },
     ],
     legacy: false,
+    has_more: false,
+    next_before: "",
     truncated: false,
   },
   [OLD_TASK]: {
@@ -53,6 +56,28 @@ const TRANSCRIPT = {
     messages: [{ role: "user", content: "older goal", run_id: "old-run" }],
     runs: [{ run_id: "old-run", started_at: "2026-12-21T09:31:00", status: "completed", messages: 1 }],
     legacy: true,
+    has_more: false,
+    next_before: "",
+    truncated: false,
+  },
+  [PAGED_TASK]: {
+    task_id: PAGED_TASK,
+    messages: Array.from({ length: 40 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: `paged message ${index}`,
+      run_id: "paged-run",
+    })),
+    runs: [
+      {
+        run_id: "paged-run",
+        started_at: "2026-12-20T09:00:00",
+        status: "completed",
+        messages: 40,
+      },
+    ],
+    legacy: false,
+    has_more: false,
+    next_before: "",
     truncated: false,
   },
 };
@@ -96,6 +121,7 @@ const DEMO_FILES = {
   entries: [
     { path: "notes.txt", type: "file", size_bytes: 42 },
     { path: "plot.bin", type: "file", size_bytes: 12 },
+    { path: ".env", type: "file", size_bytes: 28 },
     { path: "docs", type: "directory" },
   ],
 };
@@ -546,7 +572,44 @@ const server = createServer(async (request, response) => {
     const taskId = decodeURIComponent(transcriptMatch[1]);
     const base = TRANSCRIPT[taskId];
     if (!base) return json(response, 404, { detail: `no transcript for ${taskId}` });
-    return json(response, 200, base);
+    const rawLimit = Number(url.searchParams.get("limit") || 2000);
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? rawLimit : 2000, 10000));
+    const before = url.searchParams.get("before") || "";
+    let end = base.messages.length;
+    if (before) {
+      // Cursor is `<run_id>:<index within that run>` (keyset, not an offset).
+      const [runId, rawIndex] = before.split(":");
+      const index = Number(rawIndex);
+      const counts = {};
+      end = 0;
+      for (let i = 0; i < base.messages.length; i += 1) {
+        const id = base.messages[i].run_id || "";
+        const within = counts[id] ?? 0;
+        counts[id] = within + 1;
+        if (id === runId && within === index) {
+          end = i;
+          break;
+        }
+      }
+    }
+    const start = Math.max(0, end - limit);
+    const page = base.messages.slice(start, end);
+    let nextBefore = "";
+    if (start > 0 && page.length > 0) {
+      const firstRun = page[0].run_id || "";
+      let within = 0;
+      for (let i = 0; i < start; i += 1) {
+        if ((base.messages[i].run_id || "") === firstRun) within += 1;
+      }
+      nextBefore = `${firstRun}:${within}`;
+    }
+    return json(response, 200, {
+      ...base,
+      messages: page,
+      has_more: start > 0,
+      next_before: nextBefore,
+      truncated: start > 0,
+    });
   }
 
   const taskRunsMatch = path.match(/^\/api\/tasks\/([^/]+)\/runs$/);

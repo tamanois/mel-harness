@@ -3,6 +3,7 @@
 
 import type { TaskInfo } from "../api";
 import { phaseLabel } from "../state";
+import { SkeletonRows } from "./Skeleton";
 
 /** The live status of a row: "running"/"paused" (the phase when known), else "". */
 export function taskActivity(task: TaskInfo): string {
@@ -60,7 +61,15 @@ export function TaskSidebar({
       >
         ＋ New task
       </button>
-      <div className="task-list" data-testid="task-list">
+      <div className="task-list" data-testid="task-list" aria-busy={loading && tasks.length === 0}>
+        {tasks.length === 0 && loading && (
+          <>
+            <SkeletonRows rows={4} />
+            <span className="sr-only" role="status">
+              loading tasks…
+            </span>
+          </>
+        )}
         {tasks.length === 0 && !loading && (
           <p className="task-sidebar-empty" data-testid="task-sidebar-empty">
             No tasks yet.

@@ -309,11 +309,11 @@ class PlanningSettingsTests(unittest.TestCase):
 
         self.assertTrue(settings.llm_agent_plan_interactive)
         self.assertEqual(settings.llm_agent_plan_max_questions, 5)
-        self.assertEqual(settings.llm_agent_plan_answer_timeout, 120)
+        self.assertEqual(settings.llm_agent_plan_answer_timeout, 600)
         self.assertEqual(settings.llm_agent_plan_history_chars, 24_000)
 
-    def test_plan_summary_defaults_to_off(self) -> None:
-        self.assertFalse(self._settings().llm_agent_plan_summary)
+    def test_plan_summary_defaults_to_on(self) -> None:
+        self.assertTrue(self._settings().llm_agent_plan_summary)
 
     def test_plan_summary_parses_from_the_cli(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
