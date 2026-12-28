@@ -19,13 +19,15 @@ Usage:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import logging
 import posixpath
 import shutil
+import signal
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,10 +58,11 @@ from agents.tasks import (  # noqa: E402
 )
 from client.llm_client import LLMClient  # noqa: E402
 from cli.console import print_compaction_event as _print_compaction_event  # noqa: E402
-from client.tool_loop import LoopProgress, RunControl  # noqa: E402
+from client.tool_loop import LoopProgress, RunControl, stop_control  # noqa: E402
 from core import notify  # noqa: E402
 from core import prompt as prompt_io  # noqa: E402
 from core import run_log  # noqa: E402
+from core.cancel import CancelScope  # noqa: E402
 from core.config import (  # noqa: E402
     Settings,
     computer_settings,
@@ -243,12 +246,18 @@ def _warn_exec_mode(settings: Settings) -> None:
 
 
 def _command_reviewer(
-    settings: Settings, goal: str, file_tools: FileTools
+    settings: Settings,
+    goal: str,
+    file_tools: FileTools,
+    *,
+    control: RunControl | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
     """A command-reviewer callable backed by its Agent and its own client.
 
     The agent is built once per run. It re-roots ``file_tools`` on the shared
     workspace, so a review can read what a command runs but never ``.task/`` storage.
+    ``control`` lets a run stop polling at the review's next assistant-turn boundary
+    (a cancelled review fails closed: the command is rejected, never run).
     """
     client = LLMClient(
         command_reviewer_settings(settings),
@@ -258,7 +267,12 @@ def _command_reviewer(
 
     def run(request: dict[str, Any]) -> dict[str, Any] | None:
         return command_reviewer_agent.review_command(
-            agent, client, goal, request, on_compaction_event=_print_compaction_event
+            agent,
+            client,
+            goal,
+            request,
+            on_compaction_event=_print_compaction_event,
+            control=control,
         )
 
     return run
@@ -376,6 +390,7 @@ def build_toolset(
     runtime_root: str | Path | None = None,
     notifier: notify.Notifier | None = None,
     prompt: Callable[[dict[str, Any], int], str] | None = None,
+    cancel: CancelScope | None = None,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -384,9 +399,12 @@ def build_toolset(
     ``state_target`` is this run's plan state file: when it is set, the checklist
     tools are offered already bound to it, so they take no path to get wrong.
     ``prompt`` overrides the exec-approval channel: a web run injects its own
-    prompter so the ask rides the browser instead of the terminal.
+    prompter so the ask rides the browser instead of the terminal. ``cancel`` is the
+    run's cancel scope: commands, jobs, MCP servers and nested sub-agents observe
+    it, so a stop reaches work that is blocked rather than polling a control.
     """
     gate = ToolGate.from_settings(settings)
+    control = stop_control(lambda: cancel.cancelled) if cancel is not None else None
     parts = [clock_tool()]
     if gate.may_build("web_search", "web_fetch", "browser_fetch"):
         # Persist every fetched payload and return a bounded preview plus its path,
@@ -411,6 +429,7 @@ def build_toolset(
             JobRegistry(
                 runtime_root,
                 max_log_bytes=settings.llm_agent_exec_job_max_bytes,
+                cancel=cancel,
             )
             if runtime_root is not None
             else None
@@ -427,12 +446,13 @@ def build_toolset(
                 approval_timeout=settings.llm_agent_exec_approval_timeout,
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
                 command_reviewer=(
-                    _command_reviewer(settings, goal, file_tools)
+                    _command_reviewer(settings, goal, file_tools, control=control)
                     if exec_mode in {"review", "permissive"}
                     else None
                 ),
                 narration=narration,
                 jobs=registry,
+                cancel=cancel,
                 prompt=(
                     prompt
                     if prompt is not None
@@ -443,7 +463,7 @@ def build_toolset(
     if memory_store is not None:
         parts.append(task_working_notes_tool(memory_store))
         if gate.may_build("investigate"):
-            runner = _investigator(settings, file_tools, evidence)
+            runner = _investigator(settings, file_tools, evidence, control=control)
             parts.append(investigate_tool(runner, memory_store))
     if (
         global_memory is not None
@@ -468,7 +488,11 @@ def build_toolset(
         # Skill authoring is a delegation, not a tool of the executor: the author
         # sub-agent writes inside the skills library and tests its scripts in place;
         # the handler verifies the library afterwards (summary/changes/hint).
-        parts.append(save_skill_tool(_skill_author(settings, skills), skills))
+        parts.append(
+            save_skill_tool(
+                _skill_author(settings, skills, cancel=cancel, control=control), skills
+            )
+        )
     if state_target and gate.may_build("tick_checklist_item", "checklist_status"):
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
@@ -512,7 +536,11 @@ def _investigator_agent(
 
 
 def _investigator(
-    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+    settings: Settings,
+    file_tools: FileTools,
+    evidence: EvidenceSink,
+    *,
+    control: RunControl | None = None,
 ) -> Callable[[str], RunResult]:
     """A runner that answers an objective with a fresh, read-only sub-agent."""
     agent = _investigator_agent(settings, file_tools, evidence)
@@ -520,13 +548,18 @@ def _investigator(
     def run(prompt: str) -> RunResult:
         # A fresh session per investigation keeps the parent context isolated.
         return ChatSession(
-            LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+            LLMClient(settings),
+            agent,
+            on_compaction_event=_print_compaction_event,
+            control=control,
         ).send(prompt)
 
     return run
 
 
-def _skill_author_agent(settings: Settings, skills: SkillStore) -> Agent:
+def _skill_author_agent(
+    settings: Settings, skills: SkillStore, *, cancel: CancelScope | None = None
+) -> Agent:
     """A fresh skill-author agent whose file tools and shell live in the skills library.
 
     The library is confined even in full-access mode: the author needs no other part
@@ -545,24 +578,39 @@ def _skill_author_agent(settings: Settings, skills: SkillStore) -> Agent:
                 approval_timeout=settings.llm_agent_exec_approval_timeout,
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
                 command_reviewer=(
-                    _command_reviewer(settings, "Authoring a reusable skill", library)
+                    _command_reviewer(
+                        settings,
+                        "Authoring a reusable skill",
+                        library,
+                        control=stop_control(lambda: cancel.cancelled) if cancel else None,
+                    )
                     if exec_mode in ("review", "permissive")
                     else None
                 ),
+                cancel=cancel,
             )
         )
     return skill_author_agent.build_skill_author(settings, candidates=candidates)
 
 
-def _skill_author(settings: Settings, skills: SkillStore) -> Callable[[str], RunResult]:
+def _skill_author(
+    settings: Settings,
+    skills: SkillStore,
+    *,
+    cancel: CancelScope | None = None,
+    control: RunControl | None = None,
+) -> Callable[[str], RunResult]:
     """A runner that authors one skill with a fresh, library-confined sub-agent."""
-    agent = _skill_author_agent(settings, skills)
+    agent = _skill_author_agent(settings, skills, cancel=cancel)
 
     def run(prompt: str) -> RunResult:
         # A fresh session per authoring keeps the executor's context isolated.
         try:
             return ChatSession(
-                LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+                LLMClient(settings),
+                agent,
+                on_compaction_event=_print_compaction_event,
+                control=control,
             ).send(prompt)
         finally:
             # Rescan so the executor's next `skills` call sees the new skill.
@@ -594,6 +642,8 @@ def _browser_runner(
     evidence: EvidenceSink,
     browser: ToolSet,
     stats: BrowserStats | None = None,
+    *,
+    control: RunControl | None = None,
 ) -> Callable[[str], RunResult]:
     """A runner that explores with a fresh browser sub-agent and returns its report."""
     agent = _browser_agent(settings, file_tools, evidence, browser, stats=stats)
@@ -601,7 +651,10 @@ def _browser_runner(
     def run(prompt: str) -> RunResult:
         # A fresh session per exploration keeps the executor's context small.
         return ChatSession(
-            LLMClient(settings), agent, on_compaction_event=_print_compaction_event
+            LLMClient(settings),
+            agent,
+            on_compaction_event=_print_compaction_event,
+            control=control,
         ).send(prompt)
 
     return run
@@ -640,7 +693,11 @@ def _browser_event(event: Mapping[str, Any]) -> None:
 
 
 def _browser_explore_toolset(
-    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+    settings: Settings,
+    file_tools: FileTools,
+    evidence: EvidenceSink,
+    *,
+    cancel: CancelScope | None = None,
 ) -> ToolSet:
     """browser_explore bound to its sub-agent, or empty when it cannot work.
 
@@ -668,10 +725,18 @@ def _browser_explore_toolset(
         timeout=settings.browser_timeout,
         sink=record_screenshot,
         cwd=str(file_tools.root),
+        cancel=cancel,
     )
     if not browser.names:
         return ToolSet()
-    runner = _browser_runner(settings, file_tools, evidence, browser, stats=stats)
+    runner = _browser_runner(
+        settings,
+        file_tools,
+        evidence,
+        browser,
+        stats=stats,
+        control=stop_control(lambda: cancel.cancelled) if cancel is not None else None,
+    )
     return browser_explore_tool(runner, stats=stats, on_event=_browser_event)
 
 
@@ -695,6 +760,8 @@ def _computer_runner(
     evidence: EvidenceSink,
     computer: ToolSet,
     stats: ComputerStats | None = None,
+    *,
+    control: RunControl | None = None,
 ) -> Callable[[str], RunResult]:
     """A runner that explores with a fresh computer sub-agent on its own model config."""
     agent = _computer_agent(settings, file_tools, evidence, computer, stats=stats)
@@ -704,6 +771,7 @@ def _computer_runner(
             LLMClient(computer_settings(settings)),
             agent,
             on_compaction_event=_print_compaction_event,
+            control=control,
         ).send(prompt)
 
     return run
@@ -723,7 +791,11 @@ def _computer_event(event: Mapping[str, Any]) -> None:
 
 
 def _computer_explore_toolset(
-    settings: Settings, file_tools: FileTools, evidence: EvidenceSink
+    settings: Settings,
+    file_tools: FileTools,
+    evidence: EvidenceSink,
+    *,
+    cancel: CancelScope | None = None,
 ) -> ToolSet:
     """computer_use bound to its sub-agent, or empty when it cannot work.
 
@@ -748,10 +820,18 @@ def _computer_explore_toolset(
         timeout=settings.computer_timeout,
         sink=record_screenshot,
         cwd=str(file_tools.root),
+        cancel=cancel,
     )
     if not computer.names:
         return ToolSet()
-    runner = _computer_runner(settings, file_tools, evidence, computer, stats=stats)
+    runner = _computer_runner(
+        settings,
+        file_tools,
+        evidence,
+        computer,
+        stats=stats,
+        control=stop_control(lambda: cancel.cancelled) if cancel is not None else None,
+    )
     return computer_use_tool(runner, stats=stats, on_event=_computer_event)
 
 
@@ -771,6 +851,7 @@ def build_agent(
     goal: str = "",
     notifier: notify.Notifier | None = None,
     prompt: Callable[[dict[str, Any], int], str] | None = None,
+    cancel: CancelScope | None = None,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
 
@@ -806,14 +887,15 @@ def build_agent(
             runtime_root=runtime_root,
             notifier=notifier,
             prompt=prompt,
+            cancel=cancel,
         )
         # Only the delegation tools (browser_explore, computer_use) reach the executor;
         # the raw MCP tools stay in their sub-agents, so their output never grows the
         # executor's context.
         candidates = candidates.merge(
-            _browser_explore_toolset(settings, file_tools, evidence)
+            _browser_explore_toolset(settings, file_tools, evidence, cancel=cancel)
         ).merge(
-            _computer_explore_toolset(settings, file_tools, evidence)
+            _computer_explore_toolset(settings, file_tools, evidence, cancel=cancel)
         )
         policy = apply_settings(EXECUTOR_POLICY, settings)
         toolset = resolve(candidates, policy, label="executor")
@@ -881,6 +963,8 @@ def build_session(
     runtime_root: str | Path | None = None,
     goal: str = "",
     notifier: notify.Notifier | None = None,
+    control: RunControl | None = None,
+    cancel: CancelScope | None = None,
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -902,12 +986,14 @@ def build_session(
             runtime_root=runtime_root,
             goal=goal,
             notifier=notifier,
+            cancel=cancel,
         ),
         on_loop=_print_loop if show_loop else None,
         on_message=_message_observer(show_loop, narration),
         journal=journal,
         on_compaction=on_compaction,
         on_compaction_event=_print_compaction_event,
+        control=control,
     )
 
 
@@ -923,13 +1009,15 @@ def build_planner_session(
     on_message: Callable[[str, Sequence[str]], None] | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
     control: RunControl | None = None,
+    cancel: CancelScope | None = None,
 ) -> ChatSession:
     """Planner session: its own client (own model/base/key) over a read-only toolset.
 
     ``on_loop``/``on_message`` replace the console observers so a web run can
     stream the planner's turns as events instead of printing them; ``journal``
     mirrors the planner's assistant/tool messages into the task transcript;
-    ``control`` lets a run stop polling at the next assistant-turn boundary.
+    ``control`` lets a run stop polling at the next assistant-turn boundary, and
+    ``cancel`` reaches the delegations the planner can spawn.
     """
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
     # Delegation tools reach the planner only when their wiring can work: browser_explore
@@ -946,7 +1034,7 @@ def build_planner_session(
             settings.llm_agent_evidence_dir,
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
-        delegation = _browser_explore_toolset(settings, file_tools, evidence)
+        delegation = _browser_explore_toolset(settings, file_tools, evidence, cancel=cancel)
     gate = ToolGate.from_settings(settings)
     extra: list[ToolSet] = []
     if global_memory is not None and gate.may_build("global_memory_recall"):
@@ -1321,6 +1409,7 @@ def _plan_phase(
     on_message: Callable[[str, Sequence[str]], None] | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
     control: RunControl | None = None,
+    cancel: CancelScope | None = None,
 ) -> tuple[RunResult | None, planner.Plan | None]:
     """Run the planner and resolve its plan file.
 
@@ -1372,6 +1461,7 @@ def _plan_phase(
         on_message=on_message,
         journal=tagged_journal,
         control=control,
+        cancel=cancel,
     )
     run = _turn(session, prompt, label="plan", fields=_plan_fields(settings))
     if tagged_journal is not None and run.text is not None:
@@ -1661,6 +1751,7 @@ def _interactive_plan_refinement(
     global_memory: GlobalMemory | None = None,
     skills: SkillStore | None = None,
     journal: Callable[[Mapping[str, Any]], None] | None = None,
+    control: RunControl | None = None,
 ) -> planner.Plan | None:
     """Ask up to N questions about the draft and replan once with the answers.
 
@@ -1714,6 +1805,7 @@ def _interactive_plan_refinement(
         global_memory=global_memory,
         skills=skills,
         journal=journal,
+        control=control,
     )
     if refined is None:
         LOGGER.warning("interactive plan: plan refinement failed; keeping the draft plan")
@@ -1889,7 +1981,7 @@ def _task_review(
             settings.llm_agent_evidence_dir,
             logical_prefix=".task/" if file_tools.task_sandbox else "",
         )
-        runner = _investigator(settings, file_tools, evidence)
+        runner = _investigator(settings, file_tools, evidence, control=control)
         extras.append(investigate_tool(runner, memory_store))
     if global_memory is not None and gate.may_build("global_memory_recall"):
         extras.append(global_memory_recall_tool(global_memory))
@@ -2306,10 +2398,72 @@ def _plan_only_summary(
     )
 
 
+@contextlib.contextmanager
+def _interrupt_as_stop(cancel: CancelScope) -> Iterator[None]:
+    """Route the first Ctrl+C to ``cancel.cancel()``; a second re-raises.
+
+    The first press is the same graceful stop the web Stop button sends: the loop
+    ends at its next assistant-turn boundary and the commands, jobs and MCP servers
+    the run started are killed. A second press restores the default handler and
+    raises ``KeyboardInterrupt`` so the process can still be exited at once.
+    """
+    previous: Any = None
+    installed = False
+    presses = 0
+
+    def handler(_signum: int, _frame: Any) -> None:
+        nonlocal presses
+        presses += 1
+        if presses == 1:
+            LOGGER.warning(
+                "interrupt received: stopping the run (Ctrl+C again to exit now)"
+            )
+            cancel.cancel()
+            return
+        try:
+            signal.signal(signal.SIGINT, previous)
+        except (ValueError, OSError):
+            pass
+        raise KeyboardInterrupt
+
+    try:
+        previous = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, handler)
+        installed = True
+    except (ValueError, OSError):
+        LOGGER.debug("SIGINT handler not installed (not the main thread)")
+    try:
+        yield
+    finally:
+        if installed:
+            try:
+                signal.signal(signal.SIGINT, previous)
+            except (ValueError, OSError):
+                pass
+
+
 def _run_goal(
-    settings: Settings, fields: dict[str, Any], *, notifier: notify.Notifier | None = None
+    settings: Settings,
+    fields: dict[str, Any],
+    *,
+    notifier: notify.Notifier | None = None,
+    cancel: CancelScope | None = None,
 ) -> int:
     """Run the configured goal, honouring the planning mode."""
+    scope = cancel if cancel is not None else CancelScope()
+    with _interrupt_as_stop(scope):
+        return _run_goal_body(settings, fields, notifier=notifier, cancel=scope)
+
+
+def _run_goal_body(
+    settings: Settings,
+    fields: dict[str, Any],
+    *,
+    notifier: notify.Notifier | None = None,
+    cancel: CancelScope | None = None,
+) -> int:
+    """Run the configured goal with its cancel scope already installed."""
+    stop = stop_control(lambda: cancel.cancelled) if cancel is not None else None
     try:
         goal = _resolve_goal(settings) or ""
     except ValueError as exc:
@@ -2426,6 +2580,8 @@ def _run_goal(
                         global_memory=global_memory,
                         skills=skills,
                         journal=journal.append if journal is not None else None,
+                        control=stop,
+                        cancel=cancel,
                     )
                     if revised_plan is None:
                         # Planning failed: the existing plan is still valid, so keep it.
@@ -2446,6 +2602,7 @@ def _run_goal(
                                 global_memory=global_memory,
                                 skills=skills,
                                 journal=journal.append if journal is not None else None,
+                                control=stop,
                             )
                             if refined_plan is not None:
                                 plan = refined_plan
@@ -2523,6 +2680,8 @@ def _run_goal(
                     runtime_root=layout.runtime,
                     goal=goal,
                     notifier=notifier,
+                    control=stop,
+                    cancel=cancel,
                 )
                 run = _turn(
                     session,
@@ -2560,6 +2719,7 @@ def _run_goal(
                         evidence_messages=evidence_messages,
                         goal=goal,
                         journal=journal.append if journal is not None else None,
+                        control=stop,
                     )
                     _journal_verdict(journal.append if journal is not None else None, plan_phases)
                     phases: list[tuple[str, RunResult]] = [("goal", run), *plan_phases]
@@ -2585,6 +2745,8 @@ def _run_goal(
                     global_memory=global_memory,
                     skills=skills,
                     journal=journal.append if journal is not None else None,
+                    control=stop,
+                    cancel=cancel,
                 )
                 draft_plan = plan
                 refined_plan = None
@@ -2598,6 +2760,7 @@ def _run_goal(
                         global_memory=global_memory,
                         skills=skills,
                         journal=journal.append if journal is not None else None,
+                        control=stop,
                     )
                     if refined_plan is not None:
                         plan = refined_plan
@@ -2673,6 +2836,8 @@ def _run_goal(
             runtime_root=layout.runtime,
             goal=goal,
             notifier=notifier,
+            control=stop,
+            cancel=cancel,
         )
         run = _turn(
             session,
@@ -2713,6 +2878,7 @@ def _run_goal(
                     evidence_messages=evidence_messages,
                     goal=goal,
                     journal=journal.append if journal is not None else None,
+                    control=stop,
                 )
         _journal_verdict(journal.append if journal is not None else None, plan_phases)
 
@@ -2753,7 +2919,11 @@ def _run_goal(
 
 
 def _review_only(
-    settings: Settings, fields: dict[str, Any], *, notifier: notify.Notifier | None = None
+    settings: Settings,
+    fields: dict[str, Any],
+    *,
+    notifier: notify.Notifier | None = None,
+    cancel: CancelScope | None = None,
 ) -> int:
     """Verify an already-executed task with the task reviewer alone.
 
@@ -2764,6 +2934,20 @@ def _review_only(
     and re-verified. The exit code follows the review turn itself; an incomplete
     verdict is reported in the prose and the plan status, not raised.
     """
+    scope = cancel if cancel is not None else CancelScope()
+    with _interrupt_as_stop(scope):
+        return _review_only_body(settings, fields, notifier=notifier, cancel=scope)
+
+
+def _review_only_body(
+    settings: Settings,
+    fields: dict[str, Any],
+    *,
+    notifier: notify.Notifier | None = None,
+    cancel: CancelScope | None = None,
+) -> int:
+    """Run the review with its cancel scope already installed."""
+    stop = stop_control(lambda: cancel.cancelled) if cancel is not None else None
     try:
         layout = resolve_task(
             settings, "", resume=True, task_id=settings.llm_agent_task_id, goal_source="review_only"
@@ -2865,6 +3049,8 @@ def _review_only(
                 runtime_root=layout.runtime,
                 goal=goal,
                 notifier=notifier,
+                control=stop,
+                cancel=cancel,
             )
 
         phases = _task_review(
@@ -2879,6 +3065,7 @@ def _review_only(
             evidence_messages=evidence_messages,
             goal=goal,
             journal=journal_append,
+            control=stop,
         )
         _journal_verdict(journal_append, phases)
         _record_run_totals(record_fields, [result for _, result in phases])

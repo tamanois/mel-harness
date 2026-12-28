@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -728,6 +729,58 @@ class TaskManagementTests(_AppTestCase):
         follow_up = client.post("/api/runs", json={"goal": "again", "task_id": "task-live"})
         self.assertEqual(follow_up.status_code, 201)
         self.assertEqual(len(self.worker.requests), 2)
+
+
+class StopTaskScopeTests(_AppTestCase):
+    """A stop ends the task: sibling runs stop too and stale jobs are killed."""
+
+    def _client_with_workers(
+        self, settings: Settings, workers: list[_FakeWorker]
+    ) -> TestClient:
+        patcher = mock.patch.object(web_app.AgentWorker, "spawn", side_effect=workers)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        client = TestClient(web_app.create_app(settings))
+        self.addCleanup(client.close)
+        for worker in workers:
+            self.addCleanup(lambda w=worker: setattr(w, "_alive", False))
+        return client
+
+    def test_stop_stops_sibling_runs_and_kills_stale_jobs(self) -> None:
+        task_id = "2026-01-01-000000-stop-me"
+        first_worker = _LiveWorker()
+        second_worker = _LiveWorker()
+        client = self._client_with_workers(
+            _settings(self.agent_dir), [first_worker, second_worker]
+        )
+        first = client.post("/api/runs", json={"goal": "g", "task_id": task_id})
+        second = client.post("/api/runs", json={"goal": "g", "task_id": task_id})
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        workers = client.app.state.workers
+        for record in workers.values():
+            record.task_id = task_id
+
+        # A job left behind by an earlier run of this task: recorded pid + command.
+        job_dir = self.agent_dir / "tasks" / task_id / "runtime" / "jobs" / "old-job"
+        job_dir.mkdir(parents=True)
+        # A real job runs in its own session (its pid is its process group), which is
+        # what cleanup_stale's killpg relies on.
+        process = subprocess.Popen(["/bin/bash", "-c", "sleep 30"], start_new_session=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        (job_dir / "pid").write_text(str(process.pid), encoding="utf-8")
+        (job_dir / "command").write_text("sleep 30", encoding="utf-8")
+
+        response = client.post(f"/api/runs/{first.json()['worker_id']}/stop")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(("stop", {}), first_worker.posted)
+        # The sibling run of the same task is stopped as well.
+        self.assertIn(("stop", {}), second_worker.posted)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.02)
+        self.assertIsNotNone(process.poll(), "the stale background job was not killed")
 
 
 class TaskArtifactTests(_AppTestCase):

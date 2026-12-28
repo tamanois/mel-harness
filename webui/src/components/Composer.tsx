@@ -297,7 +297,7 @@ export function Composer({
       </div>
       {stopping && (
         <span className="composer-note" data-testid="composer-note">
-          stopping at the next turn boundary — your snapshot is being saved…
+          stopping the current work now — your snapshot is being saved…
         </span>
       )}
       {!stopping && (running || mode === "inject-resume") && attachments.length === 0 && (

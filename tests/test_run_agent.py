@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -24,6 +25,7 @@ from cli.run_agent import DEFAULT_INSTRUCTIONS, build_agent, build_session
 from tools.skill import SAVE_SKILL_DELEGATION_INSTRUCTIONS, SKILLS_INSTRUCTIONS
 from tools.global_memory import MEMORY_FALLBACK_QUERY, MEMORY_QUERY_MAX_CHARS
 from client.tool_loop import Compaction, LoopProgress
+from core.cancel import CancelScope
 from core.config import Settings
 from tests import support
 from tools import web as web_tools
@@ -1185,7 +1187,12 @@ class CommandReviewerWiringTests(unittest.TestCase):
         self.assertEqual(verdict, {"risk": "SAFE"})
         build.assert_called_once_with(settings, file_tools)
         review.assert_called_once_with(
-            sentinel, mock.ANY, "goal", request, on_compaction_event=run_agent._print_compaction_event
+            sentinel,
+            mock.ANY,
+            "goal",
+            request,
+            on_compaction_event=run_agent._print_compaction_event,
+            control=None,
         )
 
     def test_the_exec_tool_is_wired_with_that_reviewer(self) -> None:
@@ -1204,7 +1211,7 @@ class CommandReviewerWiringTests(unittest.TestCase):
                 ) as reviewer:
                     run_agent.build_toolset(settings, file_tools, evidence, goal="goal")
 
-                reviewer.assert_called_once_with(settings, "goal", file_tools)
+                reviewer.assert_called_once_with(settings, "goal", file_tools, control=None)
 
     def test_the_full_mode_default_wires_the_reviewer(self) -> None:
         settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_access_mode="full")
@@ -1216,7 +1223,7 @@ class CommandReviewerWiringTests(unittest.TestCase):
         ) as reviewer:
             run_agent.build_toolset(settings, file_tools, evidence, goal="goal")
 
-        reviewer.assert_called_once_with(settings, "goal", file_tools)
+        reviewer.assert_called_once_with(settings, "goal", file_tools, control=None)
 
 
 class WarnExecModeTests(unittest.TestCase):
@@ -3983,3 +3990,105 @@ class RunRecordTotalsTests(unittest.TestCase):
         # An empty answer is skipped; a reconcile keeps its own kind without reviewer scope.
         self.assertEqual(entries[2]["meta"], {"kind": "reconcile", "label": "reconcile"})
         self.assertEqual(len(entries), 3)
+
+
+class CancelWiringTests(unittest.TestCase):
+    """The run's cancel scope reaches exec, jobs and the nested sub-agents."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.agent_dir = Path(self._tmp.name) / "agent_dir"
+
+    def _evidence(self, settings: Settings) -> tuple[FileTools, EvidenceSink]:
+        files = FileTools(settings.llm_agent_dir, task_root=self.agent_dir / "task")
+        assert files.task_sandbox is not None
+        return files, EvidenceSink(files.task_sandbox, settings.llm_agent_evidence_dir)
+
+    def test_build_toolset_binds_the_scope_into_exec_and_jobs(self) -> None:
+        settings = _settings(
+            llm_agent_dir=self.agent_dir, llm_agent_exec_mode="dangerous"
+        )
+        files, evidence = self._evidence(settings)
+        scope = CancelScope()
+        runtime = self.agent_dir / "tasks" / "t" / "runtime"
+
+        with mock.patch.object(run_agent, "exec_tools", return_value=ToolSet()) as exec:
+            run_agent.build_toolset(
+                settings,
+                files,
+                evidence,
+                goal="goal",
+                runtime_root=runtime,
+                cancel=scope,
+            )
+
+        self.assertIs(exec.call_args.kwargs["cancel"], scope)
+        registry = exec.call_args.kwargs["jobs"]
+        self.assertIsNotNone(registry)
+        self.assertIs(registry._cancel, scope)  # noqa: SLF001
+
+    def test_the_investigator_runner_gets_a_stop_control_from_the_scope(self) -> None:
+        settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_tool_disabled="")
+        files, evidence = self._evidence(settings)
+        store = MemoryStore(PathSandbox(self.agent_dir), "memory")
+        scope = CancelScope()
+        seen: dict[str, Any] = {}
+
+        def fake_investigator(settings: Any, files: Any, evidence: Any, **kwargs: Any) -> Any:
+            seen.update(kwargs)
+            return lambda prompt: RunResult(status=RunStatus.COMPLETED, text="ok")
+
+        with mock.patch.object(run_agent, "_investigator", side_effect=fake_investigator):
+            run_agent.build_toolset(
+                settings, files, evidence, goal="goal", memory_store=store, cancel=scope
+            )
+
+        control = seen.get("control")
+        self.assertTrue(callable(control))
+        self.assertIsNone(control())
+        scope.cancel()
+        self.assertEqual(control().action, "stop")
+
+    def test_the_first_interrupt_cancels_the_scope_and_the_second_raises(self) -> None:
+        before = signal.getsignal(signal.SIGINT)
+        scope = CancelScope()
+
+        with run_agent._interrupt_as_stop(scope):
+            handler = signal.getsignal(signal.SIGINT)
+            self.assertIsNot(handler, before)
+            handler(signal.SIGINT, None)
+            self.assertTrue(scope.cancelled)
+            with self.assertRaises(KeyboardInterrupt):
+                handler(signal.SIGINT, None)
+
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_the_cli_goal_run_passes_the_scope_to_the_session_and_planner(self) -> None:
+        scope = CancelScope()
+        plan = planner.Plan(path=".task/plans/plan-x.md", text="## Steps\n- [ ] one\n")
+        plan_run = RunResult(status=RunStatus.COMPLETED, text="# plan", elapsed_ms=1.0)
+        with (
+            mock.patch.object(run_agent, "build_session") as build,
+            mock.patch.object(run_agent, "_turn", side_effect=lambda s, t, **k: plan_run),
+            mock.patch.object(run_agent, "_plan_phase", return_value=(plan_run, plan)) as phase,
+            mock.patch.object(run_agent, "_global_memory", return_value=None),
+            mock.patch.object(run_agent, "_skills", return_value=None),
+            mock.patch.object(run_agent, "_record_plan_summary"),
+            redirect_stdout(io.StringIO()),
+        ):
+            run_agent._run_goal(
+                _settings(
+                    llm_agent_dir=self.agent_dir,
+                    llm_agent_goal="build it",
+                    llm_agent_plan_mode="auto",
+                    llm_agent_task_reviewer_mode="off",
+                ),
+                {},
+                cancel=scope,
+            )
+
+        self.assertIs(phase.call_args.kwargs["cancel"], scope)
+        self.assertTrue(callable(phase.call_args.kwargs["control"]))
+        self.assertIs(build.call_args.kwargs["cancel"], scope)
+        self.assertTrue(callable(build.call_args.kwargs["control"]))

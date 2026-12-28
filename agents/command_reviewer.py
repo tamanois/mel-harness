@@ -30,7 +30,7 @@ from agents.agent import Agent
 from agents.session import ChatSession, RunStatus
 from client.llm_client import LLMClient
 from client.tool_loop import Compaction
-from client.tool_loop import FinalTurn
+from client.tool_loop import FinalTurn, RunControl
 from core import run_log
 from core.config import Settings
 from core.text import shorten
@@ -193,6 +193,7 @@ def review_command(
     request: dict[str, Any],
     *,
     on_compaction_event: Callable[[Compaction], None] | None = None,
+    control: RunControl | None = None,
 ) -> dict[str, str] | None:
     """Run one fresh review and return ``{risk, justification}`` or ``None``.
 
@@ -201,6 +202,8 @@ def review_command(
     stops on the first turn that parses as a verdict or, at the ceiling, on the
     forced JSON turn. Any transport failure or non-completed turn is logged and
     returns ``None``; the caller decides whether to ask the user or reject.
+    ``control`` is the run's stop hook: a cancelled review fails closed (``None``),
+    so the command is never approved by a review that was cut short.
     """
     LOGGER.info(
         "command review request command=%r purpose=%r cwd=%r",
@@ -211,7 +214,7 @@ def review_command(
     started = time.perf_counter()
     try:
         run = ChatSession(
-            client, agent, on_compaction_event=on_compaction_event
+            client, agent, on_compaction_event=on_compaction_event, control=control
         ).send(
             build_command_review_prompt(goal, request, read_files=agent.handlers is not None)
         )

@@ -84,6 +84,20 @@ class RunControl(Protocol):
     def __call__(self) -> TurnControl | None: ...
 
 
+def stop_control(cancelled: Callable[[], bool]) -> RunControl:
+    """A :class:`RunControl` that answers ``stop`` once ``cancelled()`` is true.
+
+    The side-effect-free control a sub-agent session gets from its run's cancel
+    scope: unlike the executor's control it never pauses or injects, it only ends
+    the nested loop at its next assistant-turn boundary.
+    """
+
+    def control() -> TurnControl | None:
+        return TurnControl(action="stop") if cancelled() else None
+
+    return control
+
+
 @dataclass(slots=True)
 class LoopState:
     """Carry-over accounting so a resumed loop keeps counting across a pause."""
@@ -359,22 +373,10 @@ def run_tool_loop(
         if decision is not None:
             for text, meta in _queued_turns(decision.messages):
                 append({"role": "user", "content": text}, meta=meta)
-            if decision.action == "pause":
-                raise _loop_error(
+            if decision.action in ("pause", "stop"):
+                raise _control_error(
                     logger,
-                    "run paused by the caller",
-                    "paused",
-                    conversation,
-                    iterations,
-                    tool_calls_made,
-                    elapsed_ms=_elapsed_ms(loop_started),
-                    usage=dict(cumulative_usage),
-                )
-            if decision.action == "stop":
-                raise _loop_error(
-                    logger,
-                    "run stopped by the caller",
-                    "cancelled",
+                    decision,
                     conversation,
                     iterations,
                     tool_calls_made,
@@ -646,7 +648,28 @@ def run_tool_loop(
         consecutive_errors = 0
         last_error: str | None = None
 
-        for call in result.tool_calls:
+        held_turns: list[tuple[str, dict[str, Any] | None]] = []
+        for call_index, call in enumerate(result.tool_calls):
+            # A stop or pause that lands mid-turn must not wait for the remaining
+            # calls: fill their results as cancelled so the transcript stays valid
+            # (the assistant message already lists every call), then abort.
+            decision = _poll_control(logger, control)
+            if decision is not None:
+                if decision.action in ("pause", "stop"):
+                    _skip_remaining_calls(append, result.tool_calls, call_index)
+                    raise _control_error(
+                        logger,
+                        decision,
+                        conversation,
+                        iterations,
+                        tool_calls_made,
+                        elapsed_ms=_elapsed_ms(loop_started),
+                        usage=dict(cumulative_usage),
+                    )
+                if decision.action == "continue":
+                    # A queued direction lands after this turn's tool results, the
+                    # same place the next boundary would have appended it.
+                    held_turns.extend(_queued_turns(decision.messages))
             function = call.get("function") or {}
             name = str(function.get("name") or "")
             raw_arguments = str(function.get("arguments") or "{}")
@@ -740,6 +763,9 @@ def run_tool_loop(
                 )
             )
 
+        for text, meta in held_turns:
+            append({"role": "user", "content": text}, meta=meta)
+
         if consecutive_errors >= limits.consecutive_errors:
             turn_notices.append(
                 f"{consecutive_errors} consecutive tool calls failed. Last error: "
@@ -820,6 +846,51 @@ def _queued_turns(
         else:
             out.append((str(item), None))
     return out
+
+
+def _control_error(
+    logger: logging.Logger,
+    decision: TurnControl,
+    messages: list[dict[str, Any]],
+    iterations: int,
+    tool_calls_made: int,
+    *,
+    elapsed_ms: float,
+    usage: dict[str, Any],
+) -> LLMToolLoopError:
+    """The loop abort for a pause/stop decision, with its real progress attached."""
+    paused = decision.action == "pause"
+    return _loop_error(
+        logger,
+        "run paused by the caller" if paused else "run stopped by the caller",
+        "paused" if paused else "cancelled",
+        messages,
+        iterations,
+        tool_calls_made,
+        elapsed_ms=elapsed_ms,
+        usage=usage,
+    )
+
+
+def _skip_remaining_calls(
+    append: Callable[..., None],
+    calls: Sequence[Mapping[str, Any]],
+    start: int,
+) -> None:
+    """Record a cancelled result for every tool call that did not run.
+
+    The assistant message already carries all the calls, so a transcript missing
+    their matching ``role="tool"`` messages would be invalid for a later resume;
+    skipped calls get an honest cancelled result instead.
+    """
+    content = json.dumps(
+        {
+            "status": "cancelled",
+            "note": "the run was interrupted before this tool call ran; it did not execute",
+        }
+    )
+    for call in calls[start:]:
+        append({"role": "tool", "tool_call_id": call.get("id", ""), "content": content})
 
 
 def _poll_control(

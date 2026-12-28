@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.cancel import CancelScope
 from tools.execution.authorization import CommandReviewer, Prompter, authorize
 from tools.execution.executor import SHELL
 from tools.execution.tool import rejected, validate_request
@@ -113,6 +114,8 @@ class _Job:
     window_start: int = 0
     #: Bytes currently stored in ``log_path``.
     stored: int = 0
+    #: Removes this job's cancel registration once it stops running.
+    unregister: Callable[[], None] | None = None
 
 
 class JobRegistry:
@@ -121,11 +124,20 @@ class JobRegistry:
     ``max_log_bytes`` caps the retained output per job: older bytes are dropped and
     reported in ``read`` results as ``dropped``, while offsets stay logical and
     monotonic so a model holding the previous ``next_offset`` can still continue.
+    ``cancel`` is the run's cancel scope: every started job registers a kill with it,
+    so a run stop kills the background work too instead of leaving it running.
     """
 
-    def __init__(self, runtime_root: str | Path, *, max_log_bytes: int = 0) -> None:
+    def __init__(
+        self,
+        runtime_root: str | Path,
+        *,
+        max_log_bytes: int = 0,
+        cancel: CancelScope | None = None,
+    ) -> None:
         self._root = Path(runtime_root) / JOBS_DIR
         self._max_log_bytes = max(0, max_log_bytes)
+        self._cancel = cancel
         self._jobs: dict[str, _Job] = {}
         self._root.mkdir(parents=True, exist_ok=True)
 
@@ -153,7 +165,7 @@ class JobRegistry:
 
         (directory / "pid").write_text(str(process.pid), encoding="utf-8")
         (directory / "command").write_text(command, encoding="utf-8")
-        self._jobs[job_id] = _Job(
+        job = _Job(
             job_id=job_id,
             command=command,
             purpose=purpose,
@@ -163,6 +175,9 @@ class JobRegistry:
             process=process,
             started_at=time.monotonic(),
         )
+        if self._cancel is not None:
+            job.unregister = self._cancel.register(lambda process=process: _kill_if_alive(process))
+        self._jobs[job_id] = job
         return {"action": "start", "job_id": job_id, "running": True, "elapsed_s": 0.0}
 
     # --- read ----------------------------------------------------------
@@ -229,6 +244,7 @@ class JobRegistry:
         job = self._job(job_id)
         if job.process.poll() is None:
             _terminate(job.process, force=force)
+        self._release(job)
         return {
             "action": "stop",
             "job_id": job_id,
@@ -245,6 +261,7 @@ class JobRegistry:
         for job in list(self._jobs.values()):
             if job.process.poll() is None:
                 _terminate(job.process, force=True)
+            self._release(job)
         self._jobs.clear()
 
     def cleanup_stale(self) -> None:
@@ -287,8 +304,17 @@ class JobRegistry:
             if job_id not in self._jobs:
                 return job_id
 
+    def _release(self, job: _Job) -> None:
+        """Drop a job's cancel registration once it is stopped or has exited."""
+        if job.unregister is not None:
+            unregister, job.unregister = job.unregister, None
+            unregister()
+
     def _refresh(self, job: _Job) -> None:
         """Track bytes the child wrote and keep the retained log under the cap."""
+        if job.unregister is not None and job.process.poll() is not None:
+            # The job exited on its own: nothing left for a later stop to kill.
+            self._release(job)
         try:
             size = job.log_path.stat().st_size
         except OSError:
@@ -363,6 +389,19 @@ def job_tool(
     raise ValueError("action must be one of: start, read, stop")
 
 
+def _kill_if_alive(process: subprocess.Popen[bytes]) -> None:
+    """SIGKILL the job's process group if it is still running; never waits."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
 def _terminate(process: subprocess.Popen[bytes], *, force: bool) -> None:
     """Signal the process group, escalating to SIGKILL after a short grace period."""
     try:
@@ -390,12 +429,20 @@ def _terminate(process: subprocess.Popen[bytes], *, force: bool) -> None:
 
 
 def _pid_matches(pid: int, command: str) -> bool:
-    """Whether ``pid`` is the shell this run started, guarding against pid reuse."""
+    """Whether ``pid`` is the shell this run started, guarding against pid reuse.
+
+    ``/proc/<pid>/cmdline`` separates argv with NULs, and ``bash -c`` may exec the
+    last simple command in place, so the recorded command string only matches once
+    the NULs are read as spaces (argv ``sleep`` + ``30`` -> ``sleep 30``).
+    """
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
-    return command.encode("utf-8") in raw
+    wanted = command.encode("utf-8")
+    if wanted in raw:
+        return True
+    return wanted in raw.replace(b"\x00", b" ").strip()
 
 
 def _remove_tree(directory: Path) -> None:

@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from tools.mcp import McpClient, McpError
+from core.cancel import CancelScope
 
 
 class _ScriptedPipe:
@@ -201,6 +202,34 @@ class McpClientTests(unittest.TestCase):
         killpg.assert_called_once_with(4242, signal.SIGTERM)
         # The group signal handled it; the direct terminate() fallback stays unused.
         self.assertFalse(proc.terminated)
+
+    def test_a_run_stop_kills_the_server_during_a_blocked_call(self) -> None:
+        scope = CancelScope()
+        proc = _FakeProcess([json.dumps(INIT_OK)])
+        with mock.patch("tools.mcp.subprocess.Popen", return_value=proc), mock.patch(
+            "tools.mcp.select.select", return_value=([proc.stdout], [], [])
+        ):
+            client = McpClient(["npx"], cancel=scope)
+
+        scope.cancel()
+
+        # No pid on the fake: the group signal cannot resolve, so the fallback kill runs.
+        self.assertTrue(proc.killed)
+        client.close()  # idempotent after the cancel kill
+
+    def test_close_unregisters_from_the_scope(self) -> None:
+        scope = CancelScope()
+        proc = _FakeProcess([json.dumps(INIT_OK)])
+        with mock.patch("tools.mcp.subprocess.Popen", return_value=proc), mock.patch(
+            "tools.mcp.select.select", return_value=([proc.stdout], [], [])
+        ):
+            client = McpClient(["npx"], cancel=scope)
+
+        client.close()
+        proc.killed = False
+        scope.cancel()
+
+        self.assertFalse(proc.killed)
 
 
 if __name__ == "__main__":

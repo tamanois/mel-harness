@@ -122,6 +122,26 @@ class PlanDispatchTests(_PhaseRunnerCase):
         self.assertEqual(finished[0]["usage"]["total_tokens"], 1240)
         self.assertEqual(finished[0]["iterations"], 3)
 
+    def test_the_plan_phase_receives_the_runs_cancel_scope(self):
+        seen: dict[str, Any] = {}
+
+        def fake_plan_phase(settings: Any, goal: str, **kwargs: Any) -> tuple[Any, Plan]:
+            seen.update(kwargs)
+            return RunResult(status=RunStatus.COMPLETED, text="planned"), Plan(
+                path=PLAN_PATH, text="## Steps\n- [ ] one\n"
+            )
+
+        runner = self._runner(llm_agent_plan_mode="only")
+        with mock.patch.object(runner_module, "_plan_phase", side_effect=fake_plan_phase), \
+                mock.patch.object(
+                    runner_module, "_generate_plan_questions", return_value=[]
+                ):
+            status = runner.run("plan the thing")
+
+        self.assertEqual(status, "completed")
+        self.assertIs(seen.get("cancel"), runner._cancel)
+        self.assertTrue(callable(seen.get("control")))
+
     def test_plan_mode_only_seeds_the_state_file_and_binds_it(self):
         body = "## Steps\n1. first step\n2. second step\n"
 
