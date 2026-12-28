@@ -625,6 +625,49 @@ class ToolLoopTests(unittest.TestCase):
         meta["user_text"] = "changed"
         self.assertEqual(injected[0]["meta"]["user_text"], "look at this")
 
+    def test_a_stop_between_tool_calls_cancels_the_remaining_calls(self) -> None:
+        called: list[str] = []
+        state = {"stop": False}
+        two_calls = _tool_response(
+            _ToolCall("call_1", "get_weather", {"city": "A"}),
+            _ToolCall("call_2", "get_weather", {"city": "B"}),
+        )
+
+        def get_weather(city: str) -> dict[str, Any]:
+            called.append(city)
+            # The user clicked Stop while this call was running.
+            state["stop"] = True
+            return {"city": city}
+
+        def control() -> Any:
+            return TurnControl(action="stop") if state["stop"] else None
+
+        with mock.patch.object(llm_client_module, "completion", return_value=two_calls):
+            with self.assertRaises(LLMToolLoopError) as ctx:
+                _client(max_stagnant_rounds=10).complete(
+                    [{"role": "user", "content": "goal"}],
+                    tools=[WEATHER_TOOL],
+                    handlers={"get_weather": get_weather},
+                    control=control,
+                )
+
+        self.assertEqual(ctx.exception.stop_reason, "cancelled")
+        self.assertEqual(called, ["A"])
+        messages = ctx.exception.messages or []
+        assistant = [message for message in messages if message.get("tool_calls")][-1]
+        self.assertEqual(
+            [call["id"] for call in assistant["tool_calls"]], ["call_1", "call_2"]
+        )
+        # Every requested call has its tool message, so a later resume is valid.
+        results = {
+            message["tool_call_id"]: json.loads(message["content"])
+            for message in messages
+            if message.get("role") == "tool"
+        }
+        self.assertEqual(set(results), {"call_1", "call_2"})
+        self.assertEqual(results["call_1"]["city"], "A")
+        self.assertEqual(results["call_2"]["status"], "cancelled")
+
     def test_max_agent_loop_guard_aborts(self) -> None:
         always_tool = _tool_response(_ToolCall("call_x", "get_weather", {"city": "X"}))
         with mock.patch.object(llm_client_module, "completion", return_value=always_tool):

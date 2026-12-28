@@ -5,6 +5,10 @@ Back to the [README](../README.md).
 **Mel-harness** pairs a FastAPI + SSE server (`web/`) with a React SPA (`webui/`). Start a run,
 watch its live status and transcript, pause/resume/stop it, inject messages, resume or delete past
 tasks, and read a task's merged conversation across runs in Markdown with collapsible tool cards.
+Stop cancels everything the task has in flight for every live run of that task: foreground
+commands, background jobs and MCP browser processes are killed, and background jobs an earlier run
+left behind are swept too, so the run ends as stopped within seconds instead of waiting for a slow
+command's timeout.
 The UI also provides light/dark themes, a task sidebar, a run-log modal with a run picker, a
 full-page Settings editor (`.web-settings.json` overlay), a Dependencies page (offline probe plus
 whitelisted installs) and a health page.

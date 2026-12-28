@@ -51,6 +51,7 @@ from agents import checkpoint
 from agents.tasks import RUNTIME_DIR, RUNS_DIR, STORAGE_DIR, TASKS_DIR
 from core import run_log
 from core.config import Settings
+from tools.execution.jobs import JOBS_DIR, JobRegistry
 from tools.files.checklist import checklist_progress
 from tools.files.service import FileTools
 from web import dependencies, events, log_stream, settings_store, transcript, uploads
@@ -58,10 +59,10 @@ from web.workers import AgentWorker, WorkerError, build_worker_env
 
 LOGGER = logging.getLogger("web.app")
 
-#: How long a graceful stop may take before SIGTERM escalates. A stop is honored
-#: at the next turn boundary, so it must outlast a synchronous model call
-#: (``llm_timeout`` defaults to 90 s).
-STOP_GRACE_SECONDS = 120.0
+#: How long a graceful stop may take before SIGTERM escalates. A stop now cancels
+#: the run's scope, which kills its commands, jobs and MCP servers at once; this
+#: grace only covers a worker finishing its own cleanup and exit.
+STOP_GRACE_SECONDS = 10.0
 #: Events one run keeps buffered for late or reconnecting subscribers.
 EVENT_BUFFER = 1000
 #: Seconds a quiet SSE stream waits before a keep-alive comment.
@@ -309,6 +310,25 @@ def _task_runtime(settings: Settings, task_id: str) -> Path:
     if not str(runtime).startswith(str(tasks_root.resolve())):
         raise HTTPException(status_code=404, detail="unknown task")
     return runtime
+
+
+def _sweep_stale_jobs(settings: Settings, task_id: str) -> None:
+    """Kill background jobs an earlier run of this task left behind.
+
+    The run that is stopping kills its own jobs through its cancel scope; this
+    sweep reaches jobs from previous runs, whose registry no longer exists. The
+    sweep checks ``/proc/<pid>/cmdline`` before killing, so a reused pid is safe.
+    """
+    if not task_id:
+        return
+    try:
+        runtime = _task_runtime(settings, task_id)
+        jobs_root = runtime / JOBS_DIR
+        if not jobs_root.is_dir():
+            return
+        JobRegistry(runtime).cleanup_stale()
+    except (HTTPException, OSError, ValueError) as exc:
+        LOGGER.warning("stale job sweep failed for task %s: %s", task_id, exc)
 
 
 def _task_dir(settings: Settings, task_id: str) -> tuple[Path, Path, dict[str, Any]]:
@@ -595,6 +615,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for _, record in doomed:
             record.stop()  # two-tier stop, then the directory goes regardless
             record.worker.terminate()
+        _sweep_stale_jobs(current, task_id)
         try:
             shutil.rmtree(task_dir)
         except OSError as exc:
@@ -1097,6 +1118,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         record = record_for(worker_id)
         await _command(worker_id, "stop")
         record.stop()  # two-tier: graceful command, SIGTERM if it lingers
+        # The task is the unit the user stopped: stop every live worker of this
+        # task too, and kill background jobs an earlier run left behind.
+        task_id = record.task_id
+        if task_id:
+            with app.state.lock:
+                siblings = [
+                    (other_id, other)
+                    for other_id, other in app.state.workers.items()
+                    if other_id != worker_id
+                    and other.task_id == task_id
+                    and other.worker.alive
+                ]
+            for other_id, other in siblings:
+                try:
+                    await _command(other_id, "stop")
+                except HTTPException:
+                    pass
+                other.stop()
+            _sweep_stale_jobs(app.state.settings, task_id)
         return {"ok": True}
 
     @app.delete("/api/runs/{worker_id}")

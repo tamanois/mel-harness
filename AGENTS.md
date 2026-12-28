@@ -65,6 +65,7 @@ run/resume/review commands lives in `commands.md`.
 | File | Responsibility |
 | --- | --- |
 | `core/config.py` | `Settings` (pydantic-settings): env vars, `.env`, CLI, frozen |
+| `core/cancel.py` | `CancelScope`: a run's cancel flag plus the callbacks that kill its live work (process groups, jobs, MCP servers); `register(kill)` runs at once when already cancelled |
 | `core/errors.py` | `LLMError` hierarchy, `LLMImageError`, `LLMToolLoopError` (partial transcript + accounting) |
 | `core/logging_setup.py` | Console + rotating dated file logging for CLI entry points |
 | `core/run_log.py` | Per-run header/footer banners (run_id, initial prompt, status, elapsed) plus the per-invocation JSON record under the task runtime |
@@ -247,6 +248,10 @@ WARNING) and rejects only an explicit denial. `permissive` also puts a command t
 not classify to the user instead of approving it blind. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
+The run's `CancelScope` reaches the handlers through `exec_tools(..., cancel=…)`: a stop SIGKILLs
+the command's process group while it is blocked in `communicate` and returns `status="cancelled"`;
+the same scope is passed to `JobRegistry(runtime, cancel=…)` (each background job registers a kill)
+and to `McpClient(cancel=…)` (a stop kills the server group without waiting).
 The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
 `LLMClient` request/response lines under the `agent.command_reviewer` logger. A review has exactly two
 outcomes: an assistant turn that parses as a verdict (checked after every turn, so a verdict stops
@@ -485,6 +490,12 @@ sub-agents never get it (they build with `with_exec=False`).
   sent when `max_agent_loop` is spent. `LLMToolLoopError` is raised only when no `final_turn` is
   configured or it was already used. Both hooks are policy like `on_loop`: they never enter the
   payload, and a raising validator is logged at `WARNING` and ignored.
+- **Run control** (`control=`): polled at every assistant-turn boundary **and before each tool
+  call in a turn**. A `stop` or `pause` decision records a `cancelled` tool result for the calls
+  that did not run (the assistant message already lists them, so the transcript stays valid for a
+  later resume) and raises `LLMToolLoopError` with `stop_reason` `cancelled`/`paused`; a `continue`
+  with messages lands after the turn's tool results. `stop_control(is_cancelled)` is the
+  side-effect-free control a sub-agent session gets.
 
 **Planning phase** (`LLM_AGENT_PLAN_MODE`, implemented in `agents/planner.py`, dispatched by
 `cli/run_agent.py` and `web/runner.py`) — `off | only | auto | existing` (the settings UI and the
@@ -701,14 +712,30 @@ run. A web run also stores its run-wide `usage`, `iterations` and `tool_calls_ma
 wins over the checkpoint), and `GET /api/tasks` tags each row with the live worker's
 `status`/`activity` (phase label) from the in-memory `_RunRecord`.
 
-**Web stop semantics** — `Runner.stop()` sets the stop flag, wakes a paused run and cancels pending
-cards; `WebApprover.cancel_all` and `PlanQuestioner.cancel_all` set a permanent cancelled flag, so a
-stop that lands before `ask` registers never opens a card. The runner passes a side-effect-free
-`_stop_only` control into the planner and the task reviewer so a stop takes effect at the next
-assistant-turn boundary inside a phase, and `_interactive_refine` re-checks the flag after generating
-questions and after `ask` returns (including timeout answers). A worker killed after
-`STOP_GRACE_SECONDS` emits no `run_finished`; the SPA settles on SSE close by re-reading
-`/api/tasks/{id}/status` instead of staying in "Stopping…".
+**Web stop semantics** — a run shares one `core/cancel.py::CancelScope`: `Runner.stop()` cancels it
+(an idempotent flag plus the kill callbacks registered by running work), wakes a paused run and
+cancels pending cards; `WebApprover.cancel_all` and `PlanQuestioner.cancel_all` set a permanent
+cancelled flag, so a stop that lands before `ask` registers never opens a card. The scope reaches
+every layer of the run: the tool loop polls the control at each assistant-turn boundary **and before
+each tool call in a turn** (skipped calls get a `cancelled` tool result so the transcript stays
+valid for a resume); sub-agent sessions (`investigate`, `browser_explore`, `computer_use`,
+`save_skill`, the command reviewer) get `stop_control(scope)` and end at their next boundary;
+`run_command` registers its process group (a stop kills it and reports `status="cancelled"`),
+`JobRegistry` registers each background job, and `McpClient` registers the server it spawned
+(`browser_explore`/`computer_use` pass the scope through), so a stop kills work that is blocked
+rather than polling. `_stop_only` is the scope's side-effect-free control for the planner and task
+reviewer, and `_interactive_refine` re-checks the scope after generating questions and after `ask`
+returns (including timeout answers). The app's upper bound is one `STOP_GRACE_SECONDS` (10 s): the
+stop command already cancels the scope in the worker; on SIGTERM the worker cancels it again and
+exits (a worker killed outright emits no `run_finished`, and the SPA settles on SSE close by
+re-reading `/api/tasks/{id}/status` instead of staying in "Stopping…"). A stop is task-scoped:
+`POST /api/runs/{id}/stop` also sends `stop` to sibling live workers of the same task and runs
+`JobRegistry.cleanup_stale()` over the task runtime, which kills background jobs an earlier run
+left behind (the recorded command must still match `/proc/<pid>/cmdline`, with NULs read as
+spaces because `bash -c` may exec the last simple command in place). The CLI shares the model:
+`_run_goal`/`_review_only` own a `CancelScope`, wire it through `build_session`/`build_toolset`
+(`cancel=…`) and `stop_control(...)`, and `_interrupt_as_stop` routes the first Ctrl+C to
+`scope.cancel()` while a second re-raises `KeyboardInterrupt`.
 
 **Late injections** — a direction queued through the run control lands at the next assistant-turn
 boundary (attachments are bound there too). A queued entry is a string or a `TurnMessage`

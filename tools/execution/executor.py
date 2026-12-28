@@ -17,6 +17,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from core.cancel import CancelScope
+
 #: Shell used to interpret the command string. ``-c`` lets pipes and redirects
 #: work, which is what the tool schema promises.
 SHELL = "/bin/bash"
@@ -26,16 +28,25 @@ SHELL = "/bin/bash"
 _DRAIN_TIMEOUT = 5
 
 
-def run_command(command: str, cwd: str | Path, timeout: int, max_output_chars: int) -> dict[str, Any]:
+def run_command(
+    command: str,
+    cwd: str | Path,
+    timeout: int,
+    max_output_chars: int,
+    *,
+    cancel: CancelScope | None = None,
+) -> dict[str, Any]:
     """Execute ``command`` in ``cwd`` and return a structured result.
 
     The process is started in a new session, so a timeout kills the whole process
     group instead of leaving pipeline children running. Output captured before the
-    kill is returned, so the model can diagnose a half-finished run. The result
-    always has a ``status`` of ``completed``, ``timeout`` or ``error``; only
-    programming errors (for example a missing shell binary) are reported as
-    ``error``. The handler turns the dict into the tool message, so this function
-    never raises for an expected subprocess failure.
+    kill is returned, so the model can diagnose a half-finished run. When ``cancel``
+    is given the command's process group is registered with it, so a run stop kills
+    the command while it is still blocked here; the result then reports
+    ``cancelled``. The result always has a ``status`` of ``completed``, ``timeout``,
+    ``cancelled`` or ``error``; only programming errors (for example a missing shell
+    binary) are reported as ``error``. The handler turns the dict into the tool
+    message, so this function never raises for an expected subprocess failure.
     """
     try:
         process = subprocess.Popen(
@@ -49,12 +60,32 @@ def run_command(command: str, cwd: str | Path, timeout: int, max_output_chars: i
     except OSError as exc:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
+    # A stop that lands while this command runs kills its group, which unblocks
+    # communicate() just like a timeout; registration after a cancel fires at once,
+    # so a stop racing the start cannot let the command escape.
+    unregister = (
+        cancel.register(lambda: _kill_if_alive(process)) if cancel is not None else _noop
+    )
+    timed_out = False
     try:
         stdout_bytes, stderr_bytes = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        timed_out = True
         _kill_process_group(process)
         # The group is dead; a second communicate drains what arrived before the kill.
         stdout_bytes, stderr_bytes = _drain(process)
+    finally:
+        unregister()
+
+    if cancel is not None and cancel.cancelled:
+        return _bounded(
+            "cancelled",
+            process.returncode,
+            _decode(stdout_bytes),
+            _decode(stderr_bytes),
+            max_output_chars,
+        )
+    if timed_out:
         return _bounded(
             "timeout",
             None,
@@ -71,6 +102,16 @@ def run_command(command: str, cwd: str | Path, timeout: int, max_output_chars: i
         _decode(stderr_bytes),
         max_output_chars,
     )
+
+
+def _kill_if_alive(process: subprocess.Popen[bytes]) -> None:
+    """Kill the process group unless the process already exited (a reaped pid may be reused)."""
+    if process.poll() is None:
+        _kill_process_group(process)
+
+
+def _noop() -> None:
+    return None
 
 
 def _kill_process_group(process: subprocess.Popen[bytes]) -> None:

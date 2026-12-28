@@ -48,7 +48,13 @@ from agents.tasks import (  # noqa: E402
     TASKS_DIR,
 )
 from client.llm_client import LLMClient  # noqa: E402
-from client.tool_loop import Compaction, LoopProgress, TurnControl, TurnMessage  # noqa: E402
+from client.tool_loop import (  # noqa: E402
+    Compaction,
+    LoopProgress,
+    TurnControl,
+    TurnMessage,
+    stop_control,
+)
 # The CLI owns the phase machinery and the executor builder; the Runner imports
 # them so there is exactly one way a plan or an executor gets assembled.
 from cli.run_agent import (  # noqa: E402
@@ -68,6 +74,7 @@ from cli.run_agent import (  # noqa: E402
     build_agent,
 )
 from core import notify, run_log  # noqa: E402
+from core.cancel import CancelScope  # noqa: E402
 from core.config import Settings  # noqa: E402
 from core.metrics import token_totals  # noqa: E402
 from tools.files.checklist import checklist_progress  # noqa: E402
@@ -163,7 +170,9 @@ class Runner:
         self._lock = threading.Lock()
         self._pending: list[tuple[str, tuple[str, ...]]] = []
         self._paused = False
-        self._stop = False
+        self._cancel = CancelScope()
+        # The side-effect-free control the planner, reviewer and sub-agents poll.
+        self._stop_control = stop_control(lambda: self._cancel.cancelled)
         self._resumed = threading.Event()
         self._approvals = WebApprover(emit)
         self._plan_questions = PlanQuestioner(emit)
@@ -208,9 +217,8 @@ class Runner:
         self._resumed.set()
 
     def stop(self) -> None:
-        """Cancel at the next boundary, or wake a paused run to cancel now."""
-        with self._lock:
-            self._stop = True
+        """Cancel the run now: flag, live work and cards; wake a paused run too."""
+        self._cancel.cancel()
         self._resumed.set()
         # A stop is an explicit no: never leave a card waiting on a stopping run.
         self._approvals.cancel_all()
@@ -218,8 +226,7 @@ class Runner:
 
     def _stop_only(self) -> TurnControl | None:
         """A side-effect-free control for phases that honor a stop but not pause/inject."""
-        with self._lock:
-            return TurnControl(action="stop") if self._stop else None
+        return self._stop_control()
 
     def _run_elapsed_ms(self) -> float:
         """Whole-run wall clock from the moment :meth:`run` started."""
@@ -281,7 +288,7 @@ class Runner:
         """One control poll, made at every assistant-turn boundary by the loop."""
         pending: list[tuple[str, tuple[str, ...]]] = []
         with self._lock:
-            if self._stop:
+            if self._cancel.cancelled:
                 return TurnControl(action="stop")
             if self._paused:
                 # Injected messages stay queued until the run resumes.
@@ -715,7 +722,7 @@ class Runner:
                         skills=skills,
                         append_entry=plan_sink,
                     )
-                    if self._stop:
+                    if self._cancel.cancelled:
                         if hold is not None:
                             hold.release(hold.take(["revise"]))
                         return self._stopped(layout, "plan")
@@ -734,7 +741,7 @@ class Runner:
                             skills=skills,
                             append_entry=plan_sink,
                         )
-                        if self._stop:
+                        if self._cancel.cancelled:
                             if hold is not None:
                                 hold.release(
                                     hold.take(
@@ -777,7 +784,7 @@ class Runner:
                 skills=skills,
                 append_entry=plan_sink,
             )
-            if self._stop:
+            if self._cancel.cancelled:
                 if hold is not None:
                     hold.release(hold.take(["draft"]))
                 return self._stopped(layout, "plan")
@@ -797,7 +804,7 @@ class Runner:
                     skills=skills,
                     append_entry=plan_sink,
                 )
-                if self._stop:
+                if self._cancel.cancelled:
                     if hold is not None:
                         hold.release(hold.take(["refine", "draft"] if refined else ["draft"]))
                     return self._stopped(layout, "plan")
@@ -817,7 +824,7 @@ class Runner:
 
         # A stop that landed during the summary call must still end the run here,
         # before the executor (or a plan-only completion) starts more work.
-        if self._stop:
+        if self._cancel.cancelled:
             return self._stopped(layout, "plan" if plan is None else None)
 
         # --- plan-only run: the plan is the whole job (parity with mode=only)
@@ -910,7 +917,7 @@ class Runner:
             )
             self._resumed.wait()
             self._resumed.clear()
-            if self._stop:
+            if self._cancel.cancelled:
                 # The stop woke the paused run: cancel now, never continue.
                 interrupted = True
                 break
@@ -931,7 +938,7 @@ class Runner:
                     "meta": {"kind": "run_error"},
                 }
             )
-        if interrupted or run.stop_reason == "cancelled" or self._stop:
+        if interrupted or run.stop_reason == "cancelled" or self._cancel.cancelled:
             self._emit_phase("goal", "stopped")
             status = "stopped"
             self._emit(
@@ -940,7 +947,7 @@ class Runner:
         elif run.status is RunStatus.COMPLETED:
             self._emit_phase("goal", "completed")
             status = "completed"
-            if not self._stop:
+            if not self._cancel.cancelled:
                 # --- closing audit: reconcile, or the task reviewer when configured
                 status = self._closing_audit(
                     session,
@@ -988,6 +995,7 @@ class Runner:
                 on_message=self._on_message,
                 journal=append_entry,
                 control=self._stop_only,
+                cancel=self._cancel,
             )
         except Exception as exc:  # noqa: BLE001 - a broken plan phase degrades, never fails
             LOGGER.exception("plan phase crashed")
@@ -1021,7 +1029,7 @@ class Runner:
         """
         if not settings.llm_agent_plan_interactive:
             return plan, False
-        if self._stop:
+        if self._cancel.cancelled:
             return plan, False
         try:
             questions = _generate_plan_questions(settings, goal, plan)
@@ -1033,7 +1041,7 @@ class Runner:
         if not questions:
             LOGGER.info("interactive plan: no questions; draft is final")
             return plan, False
-        if self._stop:
+        if self._cancel.cancelled:
             # The stop landed while the questions were generated: never open a card.
             LOGGER.info("interactive plan: stopped before asking; draft is final")
             return plan, False
@@ -1047,10 +1055,10 @@ class Runner:
         )
         if not answers:
             LOGGER.info("interactive plan: no answers collected; draft is final")
-            if not self._stop:
+            if not self._cancel.cancelled:
                 self._emit_phase("plan", "completed", text="keeping the draft plan")
             return plan, False
-        if self._stop:
+        if self._cancel.cancelled:
             # A stop can win the race against a timeout's recommended answers: never
             # start an LLM refinement for a run the user already stopped.
             LOGGER.info("interactive plan: stopped after answers; draft is final")
@@ -1076,6 +1084,7 @@ class Runner:
                 on_message=self._on_message,
                 journal=append_entry,
                 control=self._stop_only,
+                cancel=self._cancel,
             )
         except Exception as exc:  # noqa: BLE001 - refinement never fails the plan
             LOGGER.warning("interactive plan: plan refinement failed (%s); keeping the draft", exc)
@@ -1396,6 +1405,7 @@ class Runner:
                 runtime_root=layout.runtime,
                 goal=goal,
                 prompt=self._approvals.ask,
+                cancel=self._cancel,
             ),
             on_loop=self._on_loop,
             on_message=self._on_message,

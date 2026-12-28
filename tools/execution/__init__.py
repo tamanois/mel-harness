@@ -19,6 +19,7 @@ from tools.execution.jobs import JOB_TOOL, JobRegistry, job_tool
 from tools.execution.tool import EXEC_TOOL, exec_command, rejected, validate_request
 from tools.files.paths import FullSandbox, PathSandbox
 from tools.spec import ToolSet, ToolSpec
+from core.cancel import CancelScope
 
 __all__ = [
     "EXEC_TOOL",
@@ -60,6 +61,7 @@ def exec_tools(
     prompt: Prompter | None = None,
     narration: Callable[[], str] | None = None,
     jobs: JobRegistry | None = None,
+    cancel: CancelScope | None = None,
 ) -> ToolSet:
     """The exec tools for this policy: ``exec_command`` plus optional ``job``.
 
@@ -69,6 +71,8 @@ def exec_tools(
     approval prompt so the user sees the model's own words next to the command.
     ``jobs`` is the run's background-job registry; when it is absent (no task
     runtime) the ``job`` tool is not offered, leaving a plain foreground exec.
+    ``cancel`` is the run's cancel scope, bound into the handlers so a stop kills
+    a running command and every background job.
     """
     if mode == "disabled":
         return ToolSet()
@@ -84,6 +88,7 @@ def exec_tools(
         _command_reviewer=command_reviewer,
         _prompt=prompt,
         _narration=narration,
+        _cancel=cancel,
     )
     specs = [ToolSpec.from_schema(_mode_schema(EXEC_TOOL, full), handler)]
     if jobs is not None:

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from tools.execution.jobs import JobRegistry
+from tools.execution.jobs import JobRegistry, _pid_matches
 from tools.files.paths import PathSandbox
+from core.cancel import CancelScope
 
 
 class JobRegistryTests(unittest.TestCase):
@@ -146,6 +148,50 @@ class JobRegistryTests(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertIsNotNone(process.poll(), "stale cleanup did not kill the job")
+
+    def test_a_run_stop_cancels_the_registry_jobs(self) -> None:
+        scope = CancelScope()
+        registry = JobRegistry(self.root, cancel=scope)
+        self.addCleanup(registry.stop_all)
+        _, cwd = self.sandbox.resolve(".")
+        job_id = str(registry.start("sleep 30", "test", ".", cwd)["job_id"])
+        process = registry._jobs[job_id].process  # noqa: SLF001
+
+        scope.cancel()
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
+        self.assertIsNotNone(process.poll(), "cancel did not kill the background job")
+
+    def test_a_finished_job_unregisters_its_kill(self) -> None:
+        scope = CancelScope()
+        registry = JobRegistry(self.root, cancel=scope)
+        _, cwd = self.sandbox.resolve(".")
+        job_id = str(registry.start("exit 0", "test", ".", cwd)["job_id"])
+        process = registry._jobs[job_id].process  # noqa: SLF001
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
+
+        registry.read(job_id, 0, 0, default_timeout=5, max_output_chars=100)
+
+        self.assertIsNone(registry._jobs[job_id].unregister)  # noqa: SLF001
+
+    def test_pid_matches_survives_bash_exec_ing_the_command(self) -> None:
+        process = subprocess.Popen(["/bin/bash", "-c", "sleep 30"])
+
+        def stop() -> None:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+        self.addCleanup(stop)
+        # bash -c execs the last simple command, so the cmdline becomes sleep + 30.
+        time.sleep(0.1)
+
+        self.assertTrue(_pid_matches(process.pid, "sleep 30"))
+        self.assertFalse(_pid_matches(process.pid, "sleep 31"))
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import queue
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -106,6 +107,17 @@ def main() -> int:
     runner = Runner(settings, emit)
     running = threading.Event()
     finished = threading.Event()
+    #: The server's escalation (SIGTERM after the stop grace) asks the worker to
+    #: cancel the run's work and exit even if the run thread is stuck in a call.
+    shutdown = threading.Event()
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        shutdown.set()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):  # pragma: no cover - not the main thread
+        pass
 
     def execute(
         goal: str,
@@ -146,6 +158,13 @@ def main() -> int:
     threading.Thread(target=read_stdin, daemon=True, name="web-stdin").start()
 
     while True:
+        if shutdown.is_set():
+            # SIGTERM from the server: cancel everything this run started and give
+            # the run thread a moment to record its stop before the process exits.
+            LOGGER.info("worker shutting down on SIGTERM")
+            runner.stop()
+            finished.wait(timeout=2.0)
+            return 0
         try:
             raw = lines.get(timeout=0.2)
         except queue.Empty:

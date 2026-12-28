@@ -201,6 +201,34 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(statuses, ["stopped"])
         completion.assert_not_called()
 
+    def test_stop_cancels_the_runs_shared_cancel_scope(self) -> None:
+        runner = self._runner()
+        self.assertFalse(runner._cancel.cancelled)
+        self.assertIsNone(runner._stop_only())
+
+        runner.stop()
+
+        self.assertTrue(runner._cancel.cancelled)
+        self.assertEqual(runner._stop_only().action, "stop")
+        self.assertEqual(runner._control().action, "stop")
+
+    def test_the_executor_agent_receives_the_runs_cancel_scope(self) -> None:
+        seen: dict[str, Any] = {}
+
+        def build_agent(settings: Any, **kwargs: Any) -> Agent:
+            seen.update(kwargs)
+            return _agent()
+
+        runner = self._runner()
+        with mock.patch.object(runner_module, "build_agent", side_effect=build_agent), \
+                mock.patch.object(llm_client_module, "completion", return_value=_final()):
+            thread, statuses = self._start(runner, "do the thing")
+            self.emitter.wait_for(events.KIND_RUN_FINISHED)
+        thread.join(timeout=15)
+
+        self.assertEqual(statuses, ["completed"])
+        self.assertIs(seen.get("cancel"), runner._cancel)
+
     def test_a_stop_during_the_final_model_call_reports_stopped(self):
         runner = self._runner()
 
