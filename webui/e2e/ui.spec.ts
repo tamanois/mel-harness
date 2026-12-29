@@ -10,6 +10,7 @@ import { expect, test } from "@playwright/test";
 const DEMO = "2026-12-22-1200-demo";
 const OLD = "2026-12-21-0930-old";
 const FILLER = "2026-12-10-filler-filler-task-0";
+const PAGED = "2026-12-20-0900-paged";
 
 /** Open a task row in the sidebar. */
 async function openTask(page: import("@playwright/test").Page, taskId: string) {
@@ -97,6 +98,28 @@ test("downloads workspace files byte-for-byte from the Files drawer", async ({ p
   } finally {
     rmSync(target, { force: true });
   }
+});
+
+test("pages a long transcript backwards on scroll and hides dotfiles by default", async ({ page }) => {
+  await page.goto(`/#/tasks/${PAGED}`);
+  // The newest 30 messages (10..39) load first; scrolling to the top fetches the rest.
+  await expect(page.getByText("paged message 39")).toBeVisible();
+  await expect(page.getByText("paged message 9")).toHaveCount(0);
+  await page.getByTestId("chat-scroll").evaluate((node) => {
+    node.scrollTo({ top: 0, behavior: "instant" });
+    node.dispatchEvent(new Event("scroll"));
+  });
+  await expect(page.getByText("paged message 0")).toBeVisible();
+
+  await page.goto("/");
+  await openTask(page, DEMO);
+  await page.getByTestId("drawer-toggle").click();
+  await page.getByTestId("drawer-tab-files").click();
+  await page.locator(".workspace-panel summary").click();
+  await expect(page.getByTestId("workspace-entry-notes.txt")).toBeVisible();
+  await expect(page.getByTestId("workspace-entry-.env")).toHaveCount(0);
+  await page.getByTestId("workspace-show-hidden").check();
+  await expect(page.getByTestId("workspace-entry-.env")).toBeVisible();
 });
 
 test("runs a live run end to end: approval, completion, speed", async ({ page, request }) => {

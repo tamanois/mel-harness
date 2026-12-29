@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from core.cancel import CancelScope
 from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize
 from tools.execution.executor import run_command
 from tools.files.paths import PathSandbox
@@ -63,6 +64,7 @@ def exec_command(
     _command_reviewer: CommandReviewer | None = None,
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
+    _cancel: CancelScope | None = None,
 ) -> dict[str, Any]:
     """Authorize and (when allowed) execute one command.
 
@@ -70,6 +72,8 @@ def exec_command(
     with ``partial``; the model only supplies the declared schema properties.
     ``_narration`` is the assistant's message for this turn: it is attached to the
     request so the approval prompt shows the model's own words next to the command.
+    ``_cancel`` is the run's cancel scope: a stop kills the running command group
+    while it is blocked and reports ``cancelled``.
     """
     request = validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
     narration = (_narration() if _narration is not None else "").strip()
@@ -90,6 +94,7 @@ def exec_command(
         request["cwd_path"],
         request["timeout"],
         _max_output_chars,
+        cancel=_cancel,
     )
     return {
         **result,

@@ -44,6 +44,8 @@ export interface ApprovalCard {
   justification: string;
   onTimeout: string;
   timeoutSeconds: number;
+  /** Unix seconds when the card auto-resolves; 0 when it waits indefinitely. */
+  expiresAt: number;
 }
 
 /** The context measurement the provider (or the estimator) reports per loop. */
@@ -86,6 +88,8 @@ export interface PlanQuestionsCard {
   nonce: string;
   questions: PlanQuestion[];
   timeoutSeconds: number;
+  /** Unix seconds when the card auto-accepts the recommendations; 0 = no deadline. */
+  expiresAt: number;
 }
 
 export interface RunPhase {
@@ -101,6 +105,7 @@ export function phaseLabel(phase: RunPhase | null): string {
   const label = phase.label.toLowerCase();
   const text = (phase.text ?? "").toLowerCase();
   if (label === "plan") {
+    if (text.includes("summar")) return "summarizing the plan";
     if (text.includes("refin")) return "refining plan";
     if (text.includes("waiting")) return "waiting for answers";
     return "planning";
@@ -279,6 +284,7 @@ function approvalCard(ev: RunEvent): ApprovalCard | null {
     justification: str(ev.justification),
     onTimeout: str(ev.on_timeout) || "deny",
     timeoutSeconds: num(ev.timeout_seconds) ?? 0,
+    expiresAt: num(ev.expires_at) ?? 0,
   };
 }
 
@@ -396,6 +402,7 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
           nonce,
           questions,
           timeoutSeconds: num(ev.timeout_seconds) ?? 0,
+          expiresAt: num(ev.expires_at) ?? 0,
         },
       };
     }
@@ -451,6 +458,24 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
     default:
       return next;
   }
+}
+
+/** Close an open plan-questions card locally (the answer POST succeeded, or the
+ *  card already timed out): a later SSE resolved event stays idempotent. */
+export function dismissPlanQuestions(state: RunState, nonce: string): RunState {
+  if (!state.planQuestions || state.planQuestions.nonce !== nonce) return state;
+  return { ...state, planQuestions: null };
+}
+
+/** Close an open approval card locally for the same reasons. */
+export function dismissApproval(state: RunState, nonce: string): RunState {
+  if (!state.approval || state.approval.nonce !== nonce) return state;
+  return { ...state, approval: null };
+}
+
+/** Apply a batch of streamed events in order (the shell coalesces per frame). */
+export function applyEvents(state: RunState, events: RunEvent[]): RunState {
+  return events.reduce(applyEvent, state);
 }
 
 /** Mark the SSE connection state without an event round-trip. */

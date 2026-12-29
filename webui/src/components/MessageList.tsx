@@ -3,10 +3,11 @@
  *  Resume orientation entries stay in the journal/model but are not rendered.
  *  One source: merged-journal fetch + live transcript events. */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CopyButton } from "./CopyButton";
 import { Markdown } from "./Markdown";
 import { PlanCard, type PlanCardPayload } from "./PlanCard";
+import { SkeletonBubbles } from "./Skeleton";
 import { ToolActivityCard, type ToolCallLike } from "./ToolActivityCard";
 import { formatBytes } from "../format";
 import { useToolVisibility } from "../toolVisibility";
@@ -353,11 +354,45 @@ function index0(message: ChatMessage): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function MessageList({ messages }: { messages: Omit<ChatMessage, "key">[] }) {
+/** A content-based identity for a rendered entry: array positions shift when an
+ *  older page is prepended, so keys alone cannot tell a prepend from an append. */
+function messageSignature(message: ChatMessage | undefined): string {
+  if (!message) return "";
+  return `${message.role}|${metaKind(message)}|${message.content.slice(0, 80)}`;
+}
+
+const OLDER_SCROLL_THRESHOLD = 120;
+
+export function MessageList({
+  messages,
+  loading = false,
+  hasOlder = false,
+  loadingOlder = false,
+  onLoadOlder,
+}: {
+  messages: Omit<ChatMessage, "key">[];
+  /** The newest page is still loading: show bubble skeletons, not an empty state. */
+  loading?: boolean;
+  /** Older messages exist before the loaded window. */
+  hasOlder?: boolean;
+  /** An older page is in flight. */
+  loadingOlder?: boolean;
+  onLoadOlder?: () => void;
+}) {
   const [pinned, setPinned] = useState(true);
   const { showCalls } = useToolVisibility();
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<{
+    firstSig: string;
+    count: number;
+    height: number;
+    top: number;
+  } | null>(null);
+  const lastKeyRef = useRef("");
+  const firstSigRef = useRef("");
+  const countRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
 
   const chat = buildChatMessages(messages).filter(
     (message) => showCalls || message.role !== "tool",
@@ -368,44 +403,168 @@ export function MessageList({ messages }: { messages: Omit<ChatMessage, "key">[]
       results.set(message.tool_call_id, message.content);
     }
   }
+  const firstSig = messageSignature(chat[0]);
+  const lastKey = chat[chat.length - 1]?.key ?? "";
+  const chatLength = chat.length;
 
-  const scrollToBottom = useCallback(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
+  // Following the bottom is instant: the stylesheet's smooth scrolling is for
+  // the explicit "jump to latest" click, and an animated jump from the top on
+  // first open used to fire near-top scroll events and pull in older pages.
+  const scrollToBottom = useCallback((smooth = false) => {
+    const bottom = bottomRef.current;
+    if (!bottom) return;
+    if (smooth) {
+      bottom.scrollIntoView({ block: "end", behavior: "smooth" });
+      return;
+    }
+    const node = scrollRef.current;
+    if (!node) {
+      bottom.scrollIntoView({ block: "end" });
+      return;
+    }
+    const previous = node.style.scrollBehavior;
+    node.style.scrollBehavior = "auto";
+    bottom.scrollIntoView({ block: "end" });
+    node.style.scrollBehavior = previous;
   }, []);
 
+  // A newly appended message follows the bottom only while the person is pinned
+  // there; prepending an older page never yanks the view down. Keys are array
+  // positions, which shift on a prepend, so the change is classified by content.
   useEffect(() => {
-    if (pinned) scrollToBottom();
-  }, [messages.length, pinned, scrollToBottom]);
+    if (loading) {
+      lastKeyRef.current = lastKey;
+      firstSigRef.current = firstSig;
+      countRef.current = chatLength;
+      lastScrollTopRef.current = 0;
+      return;
+    }
+    const prepended =
+      countRef.current > 0 &&
+      chatLength > countRef.current &&
+      firstSig !== firstSigRef.current;
+    const appended = !prepended && chatLength > 0 && lastKey !== lastKeyRef.current;
+    lastKeyRef.current = lastKey;
+    firstSigRef.current = firstSig;
+    countRef.current = chatLength;
+    if (appended && pinned) {
+      scrollToBottom();
+      lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
+    }
+  }, [lastKey, firstSig, chatLength, pinned, loading, scrollToBottom]);
+
+  // The ref keeps the effect dependencies stable while the callback still sees
+  // the current list (chat is rebuilt every render).
+  const requestOlderRef = useRef<() => void>(() => undefined);
+  requestOlderRef.current = () => {
+    const node = scrollRef.current;
+    if (!node || loadingOlder || !hasOlder || !onLoadOlder) return;
+    anchorRef.current = {
+      firstSig,
+      count: chatLength,
+      height: node.scrollHeight,
+      top: node.scrollTop,
+    };
+    onLoadOlder();
+  };
+
+  // Prepending older messages keeps what the person was reading in place: shift
+  // scrollTop by exactly the height the page added.
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const node = scrollRef.current;
+    if (!anchor || !node) return;
+    const prepended = chatLength > anchor.count && firstSig !== anchor.firstSig;
+    if (!prepended) {
+      if (!loadingOlder) anchorRef.current = null;
+      return;
+    }
+    anchorRef.current = null;
+    const delta = node.scrollHeight - anchor.height;
+    if (delta <= 0) return;
+    const previous = node.style.scrollBehavior;
+    node.style.scrollBehavior = "auto"; // the stylesheet smooth-scrolls jump-to-latest
+    node.scrollTop = anchor.top + delta;
+    node.style.scrollBehavior = previous;
+  }, [firstSig, chatLength, loadingOlder]);
+
+  // A conversation shorter than the viewport has nothing to scroll: keep pulling
+  // pages until it fills the view or history runs out.
+  useEffect(() => {
+    if (loading || loadingOlder || !hasOlder) return;
+    const node = scrollRef.current;
+    if (!node) return;
+    if (node.scrollHeight <= node.clientHeight + 4) requestOlderRef.current();
+  }, [loading, loadingOlder, hasOlder, chatLength]);
 
   function onScroll() {
     const node = scrollRef.current;
     if (!node) return;
     const nearBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
     setPinned(nearBottom);
+    // Only a person moving upward asks for older history: programmatic jumps,
+    // appends and scroll-anchoring moves never trigger a backward page.
+    const scrollingUp = node.scrollTop < lastScrollTopRef.current;
+    lastScrollTopRef.current = node.scrollTop;
+    if (scrollingUp && node.scrollTop < OLDER_SCROLL_THRESHOLD) requestOlderRef.current();
   }
 
+  const showSkeleton = loading && chat.length === 0;
   return (
     <div className="chat-scroll" ref={scrollRef} onScroll={onScroll} data-testid="chat-scroll">
       <div className="chat-column">
-        <div className="message-list" data-testid="message-list">
-          {chat.length === 0 && (
-            <p className="chat-empty" data-testid="chat-empty">
-              No conversation yet — start one below.
-            </p>
-          )}
-          {chat.map((message) =>
-            message.role === "__divider__" ? (
-              <div className="run-divider" data-testid="run-divider" key={message.key}>
-                <span>run {message.runId.slice(0, 8)}</span>
-              </div>
-            ) : (
-              <Bubble
-                key={message.key}
-                message={message}
-                results={resultsFor(message, results)}
-                showCalls={showCalls}
-              />
-            ),
+        <div
+          className="message-list"
+          data-testid="message-list"
+          aria-busy={loading || loadingOlder}
+        >
+          {showSkeleton ? (
+            <>
+              <SkeletonBubbles bubbles={3} />
+              <span className="sr-only" role="status">
+                loading conversation…
+              </span>
+            </>
+          ) : (
+            <>
+              {loadingOlder && (
+                <div className="chat-load-older" data-testid="loading-older">
+                  <SkeletonBubbles bubbles={1} />
+                  <span className="sr-only" role="status">
+                    loading earlier messages…
+                  </span>
+                </div>
+              )}
+              {!loadingOlder && hasOlder && (
+                <button
+                  type="button"
+                  className="link chat-load-older-btn"
+                  data-testid="load-earlier"
+                  onClick={() => requestOlderRef.current()}
+                >
+                  load earlier messages
+                </button>
+              )}
+              {chat.length === 0 && !loading && (
+                <p className="chat-empty" data-testid="chat-empty">
+                  No conversation yet — start one below.
+                </p>
+              )}
+              {chat.map((message) =>
+                message.role === "__divider__" ? (
+                  <div className="run-divider" data-testid="run-divider" key={message.key}>
+                    <span>run {message.runId.slice(0, 8)}</span>
+                  </div>
+                ) : (
+                  <Bubble
+                    key={message.key}
+                    message={message}
+                    results={resultsFor(message, results)}
+                    showCalls={showCalls}
+                  />
+                ),
+              )}
+            </>
           )}
           <div ref={bottomRef} />
         </div>
@@ -417,7 +576,7 @@ export function MessageList({ messages }: { messages: Omit<ChatMessage, "key">[]
           data-testid="jump-latest"
           onClick={() => {
             setPinned(true);
-            scrollToBottom();
+            scrollToBottom(true);
           }}
         >
           jump to latest ↓

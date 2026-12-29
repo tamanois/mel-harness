@@ -3,6 +3,90 @@
 Notable changes to Mel-harness, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-12-29
+
+Full comparison: [`0.2.0...0.3.0`](https://github.com/tamanois/mel-harness/compare/0.2.0...0.3.0).
+
+### Highlights
+
+- **Hard stop for runs** — one run-scoped cancellation scope shared by the CLI and the web
+  runner: stopping a run kills its foreground commands, background jobs and MCP servers,
+  skips tool calls that have not started, and ends the loop at the next assistant-turn
+  boundary instead of waiting for a slow command's timeout.
+- **Web UI polish** — paged transcripts, plan cards held back until the plan is final,
+  countdown cards that close on timeout, dotfiles hidden in the workspace browser by
+  default, skeleton placeholders and busy buttons, and a direct theme picker.
+- **Smoother web transport** — gzipped JSON responses and idempotent run/message
+  submissions so a retried request cannot duplicate work.
+- **MIT license** — the project is now explicitly licensed under MIT (`LICENSE`).
+
+### Added
+
+- `core/cancel.py::CancelScope`: a thread-safe cancel flag plus kill callbacks registered by
+  live resources (foreground command process groups, background jobs, MCP browser/computer
+  servers). Sub-agent sessions observe the same scope and stop at their next boundary.
+- `web/transcript.py`: merged-transcript keyset pagination for
+  `GET /api/tasks/{id}/transcript?limit=&before=`. The cursor is `<run_id>:<index>`;
+  pages never split a display group (a leading tool result pulls in its assistant turn, a
+  leading plan summary pulls in its plan document).
+- `Idempotency-Key` support on `POST /api/runs` and `POST /api/runs/{id}/messages`
+  (bounded TTL memo) and `GZipMiddleware` for JSON/static responses (SSE stays
+  uncompressed).
+- `webui/src/useCountdown.ts`: cards tick against the server's absolute `expires_at` so a
+  replayed event after reconnect still shows the real time left.
+- `webui/src/components/Skeleton.tsx`: loading placeholders for the transcript, sidebar and
+  workspace panels.
+- `LICENSE` (MIT).
+
+### Changed
+
+- **Stop and pause semantics** — the tool loop polls the run control before each tool call
+  in a turn as well as at turn boundaries. Calls that did not run get a `cancelled` tool
+  result, keeping the transcript valid for a later resume. Stopping a run cancels its
+  `CancelScope`: foreground command process groups and background jobs are killed, and
+  MCP servers are SIGKILLed without waiting.
+- **Web stop is task-scoped** — `POST /api/runs/{id}/stop` also stops sibling live workers
+  of the same task and sweeps background jobs left behind by earlier runs
+  (`JobRegistry.cleanup_stale`, verified against `/proc/<pid>/cmdline`). Task deletion runs
+  the same sweep. `STOP_GRACE_SECONDS` dropped from 120 s to 10 s; a worker that receives
+  SIGTERM cancels its scope and exits after recording the stop.
+- **CLI Ctrl+C** — the first press cancels the run's scope and ends at the next boundary;
+  a second press exits immediately.
+- **Plan defaults** — `LLM_AGENT_PLAN_SUMMARY` is now `true` by default (one extra planner
+  call), and `LLM_AGENT_PLAN_ANSWER_TIMEOUT` defaults to 600 s (was 120 s; `0` still waits
+  indefinitely).
+- **Cards** — approval and interactive-plan question events carry `expires_at`; a timed-out
+  card emits a resolved (`timed_out`) event so it closes immediately. The UI shows a live
+  countdown, hides the card at zero, stays busy after a successful submit, and never
+  double-submits.
+- **Transcript and plan display** — the chat opens on the newest 30 messages and loads 30
+  more when scrolling to the top (stable scroll position, automatic fill for short
+  viewports); export fetches up to the 10,000-message ceiling. The final plan document is
+  held back until interactive refinement and the summary call finish (working indicator:
+  “summarizing the plan”), so drafts never flash by.
+- **Workspace and chrome** — dotfiles (`.env`, `.git`, …) are hidden by default with a
+  persisted *show hidden* toggle; the side menu picks System/Light/Dark directly;
+  actions waiting on the server show skeletons or busy buttons.
+- **Composer** — send is disabled while a send is in flight, the button shows
+  `Sending…` / `Stopping…`, and the draft persists until the send resolves.
+
+### Fixed
+
+- Stopping or pausing mid-turn no longer waits for the remaining tool calls of that turn.
+- Timed-out approval and plan-question cards no longer linger on screen.
+- Background jobs from previous runs no longer survive a task stop or deletion.
+- Plan questions with an explicit `0` timeout now wait indefinitely instead of falling back
+  to the default timeout.
+- Duplicate submissions over a flaky connection no longer spawn a second run or inject the
+  same message twice.
+
+### Upgrade notes
+
+- No configuration keys were removed or renamed. Two defaults changed: plan summaries now
+  cost one extra planner call unless `LLM_AGENT_PLAN_SUMMARY=false`, and interactive plan
+  questions wait 10 minutes before accepting the recommended answers unless
+  `LLM_AGENT_PLAN_ANSWER_TIMEOUT` is lowered.
+
 ## [0.2.0] - 2026-12-26
 
 Full comparison: [`0.1.0-alpha...0.2.0`](https://github.com/tamanois/mel-harness/compare/0.1.0-alpha...0.2.0).
@@ -132,4 +216,5 @@ Full comparison: [`0.1.0-alpha...0.2.0`](https://github.com/tamanois/mel-harness
   when exposing it, or bind `WEB_HOST=127.0.0.1`.
 - Building the web UI and using the browser tools needs Node 20+.
 
+[0.3.0]: https://github.com/tamanois/mel-harness/compare/0.2.0...0.3.0
 [0.2.0]: https://github.com/tamanois/mel-harness/compare/0.1.0-alpha...0.2.0

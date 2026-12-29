@@ -7,6 +7,8 @@ export interface MenuItem {
   onSelect: () => void;
   danger?: boolean;
   disabled?: boolean;
+  /** Radio-style selection marker; renders as a menuitemradio. */
+  checked?: boolean;
 }
 
 export function Menu({
@@ -49,22 +51,31 @@ export function Menu({
       data-testid={testId}
     >
       {children}
-      {items.map((item) => (
-        <button
-          key={item.label}
-          type="button"
-          role="menuitem"
-          className={item.danger ? "menu-item menu-item-danger" : "menu-item"}
-          data-testid={`menu-item-${item.label}`}
-          disabled={item.disabled}
-          onClick={() => {
-            onClose();
-            item.onSelect();
-          }}
-        >
-          {item.label}
-        </button>
-      ))}
+      {items.map((item) => {
+        const radio = item.checked !== undefined;
+        return (
+          <button
+            key={item.label}
+            type="button"
+            role={radio ? "menuitemradio" : "menuitem"}
+            aria-checked={radio ? Boolean(item.checked) : undefined}
+            className={item.danger ? "menu-item menu-item-danger" : "menu-item"}
+            data-testid={`menu-item-${item.label}`}
+            disabled={item.disabled}
+            onClick={() => {
+              onClose();
+              item.onSelect();
+            }}
+          >
+            {radio && (
+              <span className="menu-check" aria-hidden>
+                {item.checked ? "✓" : ""}
+              </span>
+            )}
+            {item.label}
+          </button>
+        );
+      })}
     </div>
   );
 }

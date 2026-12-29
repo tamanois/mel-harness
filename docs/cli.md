@@ -19,6 +19,9 @@ fields, so anything you can set in `.env` also works as a flag (`--goal`, `--pla
 - **Review.** `--review-only` audits a finished task without running the goal. With
   `LLM_AGENT_TASK_REVIEWER_MODE=review|fix`, a read-only reviewer checks the ticks and, in `fix`
   mode, hands unfinished work back to the executor.
+- **Stop.** Ctrl+C cancels the run's whole scope: foreground commands, background jobs and MCP
+  servers it started are killed and the loop ends at its next assistant-turn boundary; a second
+  Ctrl+C exits immediately.
 - **Memory.** `web_fetch` saves payloads as evidence, `task_working_notes` records findings for
   this task, `global_memory_remember` / `global_memory_recall` keep durable cross-run facts, and
   `investigate` delegates a narrow question to a read-only sub-agent.

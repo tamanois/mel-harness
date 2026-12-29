@@ -7,6 +7,7 @@ import { getTaskContext, type TaskContext } from "../api";
 import type { ContextInfo, RunState } from "../state";
 import { ContextPanel } from "./ContextPanel";
 import { PlanPanel } from "./PlanPanel";
+import { SkeletonRows } from "./Skeleton";
 import { WorkspacePanel } from "./WorkspacePanel";
 
 const TABS = [
@@ -31,15 +32,20 @@ export function TaskDrawer({
 }) {
   const [tab, setTab] = useState<TabId>("plan");
   const [taskContext, setTaskContext] = useState<TaskContext | null>(null);
+  const [contextLoading, setContextLoading] = useState(true);
 
   useEffect(() => {
     let live = true;
+    setContextLoading(true);
     getTaskContext(taskId)
       .then((loaded) => {
         if (live) setTaskContext(loaded);
       })
       .catch(() => {
         if (live) setTaskContext(null);
+      })
+      .finally(() => {
+        if (live) setContextLoading(false);
       });
     return () => {
       live = false;
@@ -71,7 +77,12 @@ export function TaskDrawer({
       <div className="drawer-body">
         {tab === "plan" && <PlanPanel taskId={taskId} refreshKey={refreshKey} />}
         {tab === "context" && (
-          <ContextTab state={state} contextLabel={formatContext(state?.context ?? null)} taskContext={taskContext} />
+          <ContextTab
+            state={state}
+            contextLabel={formatContext(state?.context ?? null)}
+            taskContext={taskContext}
+            loading={contextLoading}
+          />
         )}
         {tab === "files" && <WorkspacePanel taskId={taskId} />}
       </div>
@@ -90,10 +101,12 @@ function ContextTab({
   state,
   contextLabel,
   taskContext,
+  loading = false,
 }: {
   state: RunState | null;
   contextLabel: string;
   taskContext: TaskContext | null;
+  loading?: boolean;
 }) {
   const pointer = taskContext?.pointer ?? null;
   const snapshot = taskContext?.snapshot ?? null;
@@ -155,7 +168,14 @@ function ContextTab({
       </section>
       <section className="context-section" data-testid="context-snapshot">
         <h4>snapshot the model resumes from</h4>
-        {pointer ? (
+        {loading && pointer === null ? (
+          <>
+            <SkeletonRows rows={2} />
+            <span className="sr-only" role="status">
+              loading context…
+            </span>
+          </>
+        ) : pointer ? (
           <dl className="context-facts">
             <div>
               <dt>run</dt>

@@ -13,9 +13,11 @@ import select
 import signal
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+from core.cancel import CancelScope
 
 PROTOCOL_VERSION = "2024-11-05"
 _READ_CHUNK = 65536
@@ -34,10 +36,12 @@ class McpClient:
         *,
         timeout: float = 120.0,
         cwd: str | Path | None = None,
+        cancel: CancelScope | None = None,
     ) -> None:
         self._timeout = timeout
         self._next_id = 1
         self._buffer = b""
+        self._unregister: Callable[[], None] | None = None
         self._proc = subprocess.Popen(
             list(command),
             stdin=subprocess.PIPE,
@@ -58,6 +62,10 @@ class McpClient:
             # running with no owner.
             self.close()
             raise
+        if cancel is not None:
+            # A run stop kills the server (and its browser) even while a tool
+            # call is blocked reading its pipe.
+            self._unregister = cancel.register(self._kill_now)
 
     def _send(self, payload: dict[str, Any]) -> None:
         assert self._proc.stdin is not None
@@ -155,8 +163,22 @@ class McpClient:
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
 
+    def _kill_now(self) -> None:
+        """Kill the server's process group without waiting (the cancel callback)."""
+        if self._proc.poll() is not None:
+            return
+        if not self._signal_group(signal.SIGKILL):
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
+        self._close_streams()
+
     def close(self) -> None:
         """Terminate the server subprocess and every browser process it spawned."""
+        if self._unregister is not None:
+            unregister, self._unregister = self._unregister, None
+            unregister()
         if self._proc.poll() is None:
             if not self._signal_group(signal.SIGTERM):
                 self._proc.terminate()

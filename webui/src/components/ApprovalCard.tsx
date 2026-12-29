@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { ApprovalCard as Card } from "../state";
+import { formatCountdown, useCountdown } from "../useCountdown";
 
 const RISK_TONE: Record<string, string> = {
   SAFE: "ok",
@@ -18,16 +19,18 @@ export function ApprovalCard({
 }) {
   const [busy, setBusy] = useState(false);
   const tone = RISK_TONE[card.risk.toUpperCase()] ?? "warn";
+  const remaining = useCountdown(card.expiresAt ?? 0, card.timeoutSeconds);
+  if (remaining !== null && remaining <= 0) return null;
 
   async function decide(decision: string) {
     setBusy(true);
     try {
       await onResolve(card.nonce, decision);
+      // Stay busy until the shell dismisses the card on success.
     } catch {
+      setBusy(false);
       /* A raced or late click (e.g. the decision already timed out) is muted:
          the resolved event, not this response, closes the card. */
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -38,9 +41,12 @@ export function ApprovalCard({
           {card.risk ? card.risk.toUpperCase() : "REVIEW"}
         </span>
         <span className="approval-title">command approval requested</span>
-        <span className="approval-timeout" data-testid="approval-timeout">
-          {card.onTimeout === "approve" ? "auto-approves" : "auto-denies"} in {card.timeoutSeconds}s
-        </span>
+        {remaining !== null && (
+          <span className="approval-timeout" data-testid="approval-timeout" role="timer">
+            {card.onTimeout === "approve" ? "auto-approves" : "auto-denies"} in{" "}
+            {formatCountdown(remaining)}
+          </span>
+        )}
       </header>
       {card.narration && (
         <p className="approval-narration" data-testid="approval-narration">

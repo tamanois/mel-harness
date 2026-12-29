@@ -116,10 +116,20 @@ class WebApproverTests(unittest.TestCase):
         cards = [
             payload
             for payload in collector.events
-            if payload["type"] == events.KIND_APPROVAL_REQUIRED
+            if payload["type"] == events.KIND_APPROVAL_REQUIRED and not payload.get("resolved")
         ]
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0]["timeout_seconds"], 1)
+        self.assertGreater(cards[0]["expires_at"], 0)
+        # The timeout resolves the card so the UI can close it right away.
+        resolved = [
+            payload
+            for payload in collector.events
+            if payload["type"] == events.KIND_APPROVAL_REQUIRED and payload.get("resolved")
+        ]
+        self.assertEqual(len(resolved), 1)
+        self.assertTrue(resolved[0]["timed_out"])
+        self.assertEqual(resolved[0]["decision"], TIMEOUT)
         # The default the card documents for requests that carry no timeout.
         self.assertEqual(DEFAULT_TIMEOUT_SECONDS, 300)
 

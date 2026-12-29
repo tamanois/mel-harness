@@ -7,6 +7,7 @@
 import { useState } from "react";
 import type { PlanAnswerPayload } from "../api";
 import type { PlanQuestionsCard as Card, PlanQuestion } from "../state";
+import { formatCountdown, useCountdown } from "../useCountdown";
 
 function recommendedText(question: PlanQuestion): string {
   const recommended = question.options.find((option) => option.recommended);
@@ -27,10 +28,14 @@ export function PlanQuestionsCard({
   const [custom, setCustom] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const remaining = useCountdown(card.expiresAt ?? 0, card.timeoutSeconds);
 
   const total = card.questions.length;
   const question = card.questions[index];
   if (!question) return null;
+  // The countdown hit 0: the server is accepting the recommendations and emits
+  // the resolved event; hide now instead of showing a dead card on a slow link.
+  if (remaining !== null && remaining <= 0) return null;
 
   async function submit(useRecommendations: boolean) {
     if (busy) return;
@@ -46,12 +51,13 @@ export function PlanQuestionsCard({
     });
     try {
       await onResolve(card.nonce, answers);
+      // Stay busy: the shell dismisses the card on success, and a second click
+      // before then must not race the resolved event with a second POST.
     } catch (err) {
+      setBusy(false);
       /* A raced or late answer (the card timed out) is muted: the resolved event,
          not this response, closes the card. */
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -64,9 +70,9 @@ export function PlanQuestionsCard({
         <span className="plan-question-counter" data-testid="plan-question-counter">
           Question {index + 1}/{total}
         </span>
-        {card.timeoutSeconds > 0 && (
-          <span className="approval-timeout" data-testid="plan-questions-timeout">
-            auto-accepts recommendations in {card.timeoutSeconds}s
+        {card.timeoutSeconds > 0 && remaining !== null && (
+          <span className="approval-timeout" data-testid="plan-questions-timeout" role="timer">
+            auto-accepts recommendations in {formatCountdown(remaining)}
           </span>
         )}
       </header>

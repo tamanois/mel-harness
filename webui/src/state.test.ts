@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { RunEvent } from "./events";
 import {
   applyEvent,
+  applyEvents,
+  dismissApproval,
+  dismissPlanQuestions,
   hydrateRunState,
   initialRunState,
   phaseLabel,
@@ -120,6 +123,7 @@ describe("applyEvent", () => {
       justification: "deletes a directory",
       onTimeout: "deny",
       timeoutSeconds: 300,
+      expiresAt: 0,
     });
     state = applyEvent(state, ev("approval_required", { nonce: "abc123", decision: "approved", resolved: true }));
     expect(state.approval).toBeNull();
@@ -238,6 +242,7 @@ describe("applyEvent", () => {
       ev("plan_questions", {
         nonce: "q1",
         timeout_seconds: 120,
+        expires_at: 1_900_000_000,
         questions: [
           {
             question: "Which format?",
@@ -252,6 +257,7 @@ describe("applyEvent", () => {
     expect(state.planQuestions).toEqual({
       nonce: "q1",
       timeoutSeconds: 120,
+      expiresAt: 1_900_000_000,
       questions: [
         {
           question: "Which format?",
@@ -262,8 +268,24 @@ describe("applyEvent", () => {
         },
       ],
     });
+    // A local dismiss (answer POST succeeded / card timed out) closes it too.
+    expect(dismissPlanQuestions(state, "other")).toBe(state);
+    expect(dismissPlanQuestions(state, "q1").planQuestions).toBeNull();
     state = applyEvent(state, ev("plan_questions", { nonce: "q1", resolved: true, answers: [] }));
     expect(state.planQuestions).toBeNull();
+  });
+
+  it("dismisses an approval card locally and applies event batches in order", () => {
+    let state = initialRunState();
+    state = applyEvent(state, ev("run_started", { task_id: "t-1" }));
+    state = applyEvents(state, [
+      ev("approval_required", { nonce: "a1", command: "ls", timeout_seconds: 10, expires_at: 99 }),
+      ev("transcript", { role: "assistant", content: "hello" }),
+    ]);
+    expect(state.approval?.expiresAt).toBe(99);
+    expect(state.messages).toHaveLength(1);
+    expect(dismissApproval(state, "nope")).toBe(state);
+    expect(dismissApproval(state, "a1").approval).toBeNull();
   });
 });
 

@@ -13,6 +13,7 @@ privilege-escalation block and the permissive on-timeout policy all stay in
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from typing import Any, Callable
 
@@ -79,6 +80,8 @@ class WebApprover:
                 justification=request.get("justification") or "",
                 on_timeout=str(request.get("on_timeout", "deny")),
                 timeout_seconds=seconds,
+                # Absolute unix seconds for the card's countdown (0 = none).
+                expires_at=time.time() + seconds if seconds > 0 else 0.0,
             )
         )
         answered = waited.wait(max(0, seconds))
@@ -88,6 +91,21 @@ class WebApprover:
         if cancelled:
             return DENIED
         if not answered:
+            if answer:
+                # A decision raced in as the wait returned; ``resolve`` already
+                # emitted its resolved event.
+                return answer[0]
+            # A timed-out card is resolved too, so the UI closes it immediately.
+            self._emit(
+                events.event(
+                    events.KIND_APPROVAL_REQUIRED,
+                    self.run_id,
+                    nonce=nonce,
+                    decision=TIMEOUT,
+                    resolved=True,
+                    timed_out=True,
+                )
+            )
             return TIMEOUT
         return answer[0] if answer else TIMEOUT
 

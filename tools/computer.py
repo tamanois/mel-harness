@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
+from core.cancel import CancelScope
 from tools.mcp import McpClient
 from tools.spec import ToolSet, ToolSpec
 
@@ -58,6 +59,7 @@ def computer_tools(
     timeout: float = 120.0,
     sink: Callable[[bytes], str] | None = None,
     cwd: str | None = None,
+    cancel: CancelScope | None = None,
     _client_factory: Callable[..., Any] | None = None,
 ) -> ToolSet:
     """The computer tools, discovered from the Cua Driver MCP server; empty when it cannot run."""
@@ -77,6 +79,9 @@ def computer_tools(
         kwargs: dict[str, Any] = {"timeout": timeout}
         if cwd is not None:
             kwargs["cwd"] = cwd
+        if cancel is not None:
+            # A run stop kills this server rather than waiting for a blocked call.
+            kwargs["cancel"] = cancel
         factory = _client_factory or McpClient
         try:
             client = factory(argv, **kwargs)

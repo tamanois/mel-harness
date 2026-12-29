@@ -56,6 +56,11 @@ export interface TaskTranscript {
   runs: TranscriptRunMeta[];
   /** A pre-checkpoint task: only its newest run is present. */
   legacy: boolean;
+  /** Older messages exist before the oldest message in this page. */
+  has_more: boolean;
+  /** Cursor for the next older page (`before=`), "" when there is none. */
+  next_before: string;
+  /** Single-page compatibility name for `has_more`. */
   truncated: boolean;
 }
 
@@ -214,8 +219,18 @@ export const deleteTask = (taskId: string) =>
     `/api/tasks/${encodeURIComponent(taskId)}`,
     { method: "DELETE" },
   );
-export const getTaskTranscript = (taskId: string) =>
-  apiFetch<TaskTranscript>(`/api/tasks/${encodeURIComponent(taskId)}/transcript`);
+export const getTaskTranscript = (
+  taskId: string,
+  options: { limit?: number; before?: string } = {},
+) => {
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) query.set("limit", String(options.limit));
+  if (options.before) query.set("before", options.before);
+  const suffix = query.size ? `?${query}` : "";
+  return apiFetch<TaskTranscript>(
+    `/api/tasks/${encodeURIComponent(taskId)}/transcript${suffix}`,
+  );
+};
 /** One structured line of a persisted run log (`GET /api/tasks/{id}/runs/{run}/log`). */
 export interface RunLogEntry {
   clock: string;
@@ -444,9 +459,12 @@ export const createRun = (
   resume = false,
   options: RunOptions = {},
   attachments: string[] = [],
+  /** Client request id: a server retry with the same key returns the same run. */
+  requestId = "",
 ) =>
   apiFetch<{ worker_id: string }>("/api/runs", {
     method: "POST",
+    headers: requestId ? { "Idempotency-Key": requestId } : undefined,
     body: JSON.stringify({ goal, task_id: taskId, resume, ...options, attachments }),
   });
 export const resolveApproval = (workerId: string, nonce: string, decision: string) =>
@@ -469,9 +487,16 @@ export const resolvePlanAnswers = (
     method: "POST",
     body: JSON.stringify({ nonce, answers }),
   });
-export const injectMessage = (workerId: string, text: string, attachments: string[] = []) =>
+export const injectMessage = (
+  workerId: string,
+  text: string,
+  attachments: string[] = [],
+  /** Client request id: a retried send is not injected twice. */
+  requestId = "",
+) =>
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}/messages`, {
     method: "POST",
+    headers: requestId ? { "Idempotency-Key": requestId } : undefined,
     body: JSON.stringify({ text, attachments }),
   });
 export const pauseRun = (workerId: string) =>

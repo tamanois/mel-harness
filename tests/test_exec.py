@@ -1,4 +1,4 @@
-"""Tests for the authorized exec tool. No network, no real subprocesses."""
+"""Tests for the authorized exec tool. No network; real processes are only short sleeps."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -17,6 +19,7 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core import prompt as prompt_io
+from core.cancel import CancelScope
 from tests import support
 from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
@@ -748,6 +751,50 @@ class ExecToolLoopTests(unittest.TestCase):
         self.assertEqual(payload["status"], "rejected")
         self.assertEqual(payload["reason"], "user_denied")
         self.assertFalse(payload["executed"])
+
+
+class RunCommandCancelTests(unittest.TestCase):
+    """A run stop kills a command that is still blocked in communicate()."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_a_cancelled_command_is_killed_and_reports_cancelled(self) -> None:
+        scope = CancelScope()
+        result: dict[str, Any] = {}
+
+        def run() -> None:
+            result.update(
+                executor.run_command("sleep 30", self.root, 30, 1000, cancel=scope)
+            )
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        time.sleep(0.05)
+        scope.cancel()
+        thread.join(5)
+
+        self.assertFalse(thread.is_alive(), "the cancelled command was not killed")
+        self.assertEqual(result.get("status"), "cancelled")
+        self.assertNotEqual(result.get("exit_code"), 0)
+
+    def test_a_cancel_before_the_start_kills_the_command_at_once(self) -> None:
+        scope = CancelScope()
+        scope.cancel()
+
+        start = time.monotonic()
+        result = executor.run_command("sleep 30", self.root, 30, 1000, cancel=scope)
+
+        self.assertEqual(result["status"], "cancelled")
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_no_scope_keeps_the_completed_status(self) -> None:
+        result = executor.run_command("printf ok", self.root, 10, 1000)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["stdout"], "ok")
 
 
 class ExecSchemaTests(unittest.TestCase):
