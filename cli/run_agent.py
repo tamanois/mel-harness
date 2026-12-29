@@ -33,6 +33,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import bootstrap  # noqa: E402,F401  (must precede every litellm import)
+
 from agents import Agent, ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import planner  # noqa: E402
 from agents import summary as summary_agent  # noqa: E402
@@ -74,6 +76,7 @@ from core.config import (  # noqa: E402
 )
 from core.errors import LLMError  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
+from core.stdio import use_utf8_streams  # noqa: E402
 from core.metrics import format_duration, format_usage, token_totals  # noqa: E402
 from core.telegram import build_telegram_bot, telegram_chat_for  # noqa: E402
 from core.text import shorten  # noqa: E402
@@ -430,6 +433,7 @@ def build_toolset(
                 runtime_root,
                 max_log_bytes=settings.llm_agent_exec_job_max_bytes,
                 cancel=cancel,
+                shell=settings.llm_agent_exec_shell,
             )
             if runtime_root is not None
             else None
@@ -453,6 +457,7 @@ def build_toolset(
                 narration=narration,
                 jobs=registry,
                 cancel=cancel,
+                shell=settings.llm_agent_exec_shell,
                 prompt=(
                     prompt
                     if prompt is not None
@@ -588,6 +593,7 @@ def _skill_author_agent(
                     else None
                 ),
                 cancel=cancel,
+                shell=settings.llm_agent_exec_shell,
             )
         )
     return skill_author_agent.build_skill_author(settings, candidates=candidates)
@@ -2303,7 +2309,8 @@ def _resolve_goal(settings: Settings) -> str | None:
     if len(data) > limit:
         raise ValueError(f"goal file is too large ({len(data)} bytes; limit {limit})")
     try:
-        text = data.decode("utf-8").strip()
+        # A brief saved on Windows has CRLF line endings; the prompt uses plain newlines.
+        text = data.decode("utf-8").replace("\r\n", "\n").strip()
     except UnicodeDecodeError as exc:
         raise ValueError(f"goal file {goal_file!r} is not valid UTF-8 text") from exc
     if not text:
@@ -3172,6 +3179,7 @@ def _normalize_cli_flags(argv: list[str]) -> list[str]:
 
 
 def main() -> int:
+    use_utf8_streams()
     sys.argv = _normalize_cli_flags(sys.argv)
     settings = Settings()
     configure_logging(settings)

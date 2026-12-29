@@ -31,6 +31,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import bootstrap  # noqa: E402,F401  (must precede every litellm import)
+
 from core.config import Settings  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
 from web import events, log_stream  # noqa: E402

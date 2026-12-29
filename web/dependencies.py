@@ -4,7 +4,7 @@
 packages and optional integration endpoints this server can see, without ever
 contacting the network. The install :data:`ACTIONS` are a fixed server-side
 whitelist (no user-supplied input ever reaches a shell); one job runs at a time,
-its output is bounded, and a timeout kills the whole process group.
+its output is bounded, and a timeout kills the whole process tree.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from core import processes
 from core.config import Settings
 
 LOGGER = logging.getLogger(__name__)
@@ -60,7 +60,7 @@ def command_binary(command: str) -> str:
     An empty command has no binary.
     """
     try:
-        argv = shlex.split(command)
+        argv = processes.split_command(command)[0]
     except ValueError:
         argv = command.split()
     for word in argv:
@@ -80,7 +80,27 @@ def _package_version(name: str) -> str | None:
 
 
 def _playwright_cache() -> Path:
-    return Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or Path.home() / ".cache" / "ms-playwright")
+    override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if override:
+        return Path(override)
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "ms-playwright"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    return Path.home() / ".cache" / "ms-playwright"
+
+
+def _venv_python() -> str:
+    """How this checkout's virtualenv interpreter is spelled in an install hint."""
+    return ".venv\\Scripts\\python.exe" if sys.platform == "win32" else ".venv/bin/python"
+
+
+def _cua_install_hint() -> str:
+    """The Cua Driver install command for this platform."""
+    if sys.platform == "win32":
+        return "irm https://cua.ai/driver/install.ps1 | iex"
+    return "make cua"
 
 
 def _cache_has(pattern: str) -> bool:
@@ -158,7 +178,7 @@ def probe(
                 f"version {installed}" if installed else "not installed in this environment",
                 version=installed or "",
                 actions=() if installed else ("install-python-deps",),
-                install_hint=".venv/bin/python -m pip install -r requirements.txt"
+                install_hint=f"{_venv_python()} -m pip install -r requirements.txt"
                 if not installed else "",
             )
         )
@@ -205,7 +225,7 @@ def probe(
         fetch_actions = ()
     else:
         fetch_status, fetch_detail = "missing", (
-            f"no chromium in {_playwright_cache()} — run: .venv/bin/python -m playwright install chromium"
+            f"no chromium in {_playwright_cache()} — run: {_venv_python()} -m playwright install chromium"
         )
         fetch_actions = ("install-playwright-chromium",)
     items.append(
@@ -214,7 +234,7 @@ def probe(
             fetch_status, fetch_detail,
             version=_version("playwright") or "",
             actions=fetch_actions,
-            install_hint=".venv/bin/python -m playwright install chromium"
+            install_hint=f"{_venv_python()} -m playwright install chromium"
             if fetch_status == "missing" else "",
         )
     )
@@ -228,7 +248,7 @@ def probe(
         ), ()
     elif binary and _which(binary) is None:
         cua_status, cua_detail, cua_actions = "missing", (
-            f"{binary} not on PATH — install with: make cua"
+            f"{binary} not on PATH — install with: {_cua_install_hint()}"
         ), ()
     else:
         cua_status, cua_detail, cua_actions = "ok", f"{binary} found on PATH", ()
@@ -238,7 +258,7 @@ def probe(
             cua_status, cua_detail,
             path=binary, setting="computer_mcp_command",
             actions=cua_actions,
-            install_hint="make cua" if cua_status == "missing" else "",
+            install_hint=_cua_install_hint() if cua_status == "missing" else "",
         )
     )
 
@@ -401,7 +421,7 @@ class InstallJob:
     exit_code: int | None = None
     finished_at: float | None = None
     output: list[str] = field(default_factory=list)
-    _process: subprocess.Popen[str] | None = field(default=None, repr=False)
+    _process: processes.OwnedProcess | None = field(default=None, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
     _timer: threading.Timer | None = field(default=None, repr=False)
 
@@ -471,21 +491,27 @@ class DependencyManager:
             self._job = job
             return job, ""
 
-    def _spawn(self, action: ActionSpec) -> subprocess.Popen[str] | None:
+    def _spawn(self, action: ActionSpec) -> processes.OwnedProcess | None:
         env = {
             key: value
             for key, value in os.environ.items()
             if not any(hint in key.upper() for hint in _SECRET_ENV_HINTS)
         }
+        argv = list(action.argv)
+        if processes.IS_WINDOWS:
+            # npx is npx.cmd, which CreateProcess only finds by its full name.
+            argv[0] = shutil.which(argv[0]) or argv[0]
+            env["PYTHONUTF8"] = "1"
         try:
-            return subprocess.Popen(
-                list(action.argv),
+            return processes.spawn(
+                argv,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=str(self._cwd),
                 env=env,
-                start_new_session=True,
             )
         except OSError as exc:
             LOGGER.warning("dependency install spawn failed: %s", exc)
@@ -500,10 +526,7 @@ class DependencyManager:
                 if job.status == "running":
                     job.status = "timeout"
                     job.finished_at = time.time()
-            try:
-                os.killpg(process.pid, 9)
-            except (ProcessLookupError, OSError):
-                pass
+            processes.kill_tree(process)
 
         timer = threading.Timer(timeout, kill_after)
         timer.daemon = True
@@ -518,6 +541,7 @@ class DependencyManager:
         process.stdout.close()
         timer.cancel()
         job.exit_code = process.wait()
+        processes.release(process)
         with self._lock:
             if job.status == "running":
                 job.status = "ok" if job.exit_code == 0 else "failed"

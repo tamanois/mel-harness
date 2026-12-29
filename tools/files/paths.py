@@ -8,6 +8,7 @@ delete/move the link itself is the target, never the file it points at.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,47 @@ MAX_SEARCH_ENTRIES = 2000
 MAX_SEARCH_FILES = 500
 MAX_SEARCH_BYTES = 8 * 1024 * 1024
 MAX_SEARCH_SNIPPET = 200
+
+_WINDOWS = os.name == "nt"
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+#: Device names Windows resolves in every directory, with or without an extension.
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{number}" for number in range(1, 10)}
+    | {f"LPT{number}" for number in range(1, 10)}
+)
+_WINDOWS_FORBIDDEN_CHARS = frozenset('<>:"|?*')
+
+
+def is_link(path: Path) -> bool:
+    """Whether ``path`` is a symlink or, on Windows, a directory junction.
+
+    ``Path.is_symlink`` misses junctions, which are followed like symlinks and so
+    need the same "never traverse" treatment.
+    """
+    if path.is_symlink():
+        return True
+    if not _WINDOWS:
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == _IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, AttributeError):
+        return False
+
+
+def check_windows_component(part: str) -> None:
+    """Reject a path component Windows would reinterpret (stream, device, trimmed name).
+
+    Windows strips trailing dots and spaces, treats ``name:stream`` as an alternate
+    data stream and maps ``NUL``/``COM1``... to devices, so such a name could
+    reach something other than the file the lexical path suggests.
+    """
+    if any(char in _WINDOWS_FORBIDDEN_CHARS or ord(char) < 32 for char in part):
+        raise ValueError(f"path component contains a character Windows does not allow: {part!r}")
+    if part != part.rstrip(" ."):
+        raise ValueError(f"path component must not end with a dot or space: {part!r}")
+    if part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"path component is a reserved Windows device name: {part!r}")
 
 
 class PathSandbox:
@@ -53,10 +95,13 @@ class PathSandbox:
             raise ValueError("path must not contain NUL bytes")
 
         supplied = Path(raw_path)
-        if supplied.is_absolute():
+        if supplied.is_absolute() or supplied.drive or supplied.root:
             raise ValueError("path must be relative to the agent workspace")
         if any(part == ".." for part in supplied.parts):
             raise ValueError("path must not contain '..'")
+        if _WINDOWS:
+            for part in supplied.parts:
+                check_windows_component(part)
 
         lexical = self.root.joinpath(*supplied.parts)
         try:
@@ -83,7 +128,7 @@ class PathSandbox:
     def entry(self, path: Path) -> dict[str, Any]:
         """Describe one directory entry without following symlinks."""
         relative = self.relative(path)
-        if path.is_symlink():
+        if is_link(path):
             entry_type = "symlink"
         elif path.is_dir():
             entry_type = "directory"

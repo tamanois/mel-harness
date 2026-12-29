@@ -12,6 +12,10 @@ fields, so anything you can set in `.env` also works as a flag (`--goal`, `--pla
 .venv/bin/python cli/run_agent.py --goal "Create a product CRUD API" --plan-mode auto
 ```
 
+On Windows run the same commands with `.\.venv\Scripts\python.exe` in PowerShell (see
+[commands.md](../commands.md)). Press Ctrl+C once to stop the run gracefully (running commands,
+jobs and MCP servers are killed); press it again to exit at once.
+
 - **Plan.** `--plan-mode only` writes a plan and stops; `auto` plans, then executes;
   `existing` runs the plan already on disk. Progress lives in a write-protected state file.
 - **Resume.** `--resume` continues the latest task with its plan and progress. `--task-id <id>`

@@ -24,6 +24,7 @@ from typing import Any
 
 from pydantic import SecretStr, ValidationError
 
+from core import fsutil
 from core.config import Settings
 
 LOGGER = logging.getLogger(__name__)
@@ -1122,7 +1123,7 @@ def write_overlay(values: dict[str, Any], path: Path | None = None) -> Path:
     )
     # Owner-only before the replace, so no window has the file world-readable.
     os.chmod(temporary, 0o600)
-    os.replace(temporary, target)
+    fsutil.replace(temporary, target)
     return target
 
 

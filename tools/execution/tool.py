@@ -8,6 +8,7 @@ from typing import Any
 from core.cancel import CancelScope
 from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize
 from tools.execution.executor import run_command
+from tools.execution.shell import ShellSpec
 from tools.files.paths import PathSandbox
 
 EXEC_TOOL: dict[str, Any] = {
@@ -27,7 +28,7 @@ EXEC_TOOL: dict[str, Any] = {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute (interpreted by bash -c).",
+                    "description": "Shell command to execute (interpreted by the platform shell).",
                 },
                 "purpose": {
                     "type": "string",
@@ -65,6 +66,7 @@ def exec_command(
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
     _cancel: CancelScope | None = None,
+    _shell: ShellSpec | None = None,
 ) -> dict[str, Any]:
     """Authorize and (when allowed) execute one command.
 
@@ -72,10 +74,14 @@ def exec_command(
     with ``partial``; the model only supplies the declared schema properties.
     ``_narration`` is the assistant's message for this turn: it is attached to the
     request so the approval prompt shows the model's own words next to the command.
-    ``_cancel`` is the run's cancel scope: a stop kills the running command group
-    while it is blocked and reports ``cancelled``.
+    ``_cancel`` is the run's cancel scope: a stop kills the running command tree
+    while it is blocked and reports ``cancelled``. ``_shell`` is the resolved shell
+    (the platform default when unset); the command reviewer is told which dialect it
+    is judging.
     """
     request = validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
+    if _shell is not None:
+        request.update(shell_request_fields(_shell))
     narration = (_narration() if _narration is not None else "").strip()
     if narration:
         request["narration"] = narration
@@ -95,6 +101,7 @@ def exec_command(
         request["timeout"],
         _max_output_chars,
         cancel=_cancel,
+        shell=_shell if _shell is not None else "auto",
     )
     return {
         **result,
@@ -102,6 +109,11 @@ def exec_command(
         "cwd": request["cwd"],
         "purpose": request["purpose"],
     }
+
+
+def shell_request_fields(shell: ShellSpec) -> dict[str, str]:
+    """The request keys that name the shell, for the reviewer prompt."""
+    return {"shell": shell.name or shell.executable, "shell_dialect": shell.dialect}
 
 
 def validate_request(

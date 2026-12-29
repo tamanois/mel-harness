@@ -1,42 +1,50 @@
 # mel-harness setup: Python deps, browser deps, and computer-use (Cua Driver) deps.
-PY    := .venv/bin/python
-PIP   := .venv/bin/pip
-VENV  := .venv
+#
+# Works on Linux, macOS and native Windows (GNU make, e.g. `winget install ezwinports.make`
+# or Chocolatey's make). Every action that needs a shell lives in cli/setup.py, so the recipes
+# below are single commands without shell syntax. Without make, call it directly:
+#   py -3 cli/setup.py [--browsers] [--cua] [--webui] [--step NAME]
+ifeq ($(OS),Windows_NT)
+# cmd.exe, so the backslash interpreter path below is never mangled by an sh found on PATH.
+SHELL    := cmd.exe
+.SHELLFLAGS := /c
+PY       := .venv\Scripts\python.exe
+SYSPY    := py -3
+else
+PY       := .venv/bin/python
+SYSPY    := python3
+endif
+SETUP    := $(SYSPY) cli/setup.py
 
 .PHONY: venv install browser cua doctor setup test test-serial env webui web
 
 venv:            ## Create the virtualenv (Python 3.10+)
-	python3 -m venv $(VENV)
-	$(PIP) install --upgrade pip
+	$(SETUP) --step venv
 
-install: venv    ## Install Python dependencies
-	$(PIP) install -r requirements.txt
+install:         ## Install Python dependencies (creates the virtualenv first)
+	$(SETUP) --step venv --step install
 
 browser:         ## Install the browser engines (web_fetch + browser_explore)
-	$(PY) -m playwright install chromium
-	npx --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing
+	$(SETUP) --step browsers
 
 cua:             ## Install the Cua Driver for computer_use
-	/bin/bash -c "$$(curl -fsSL https://cua.ai/driver/install.sh)"
-	cua-driver permissions grant
+	$(SETUP) --step cua
 
 doctor:          ## Verify the desktop the computer agent will drive
-	cua-driver doctor
-	cua-driver call list_apps
+	$(SETUP) --step doctor
 
 env:             ## Create .env from the example when missing
-	@test -f .env || cp .env.example .env
-	@echo "env ready (.env)"
+	$(SETUP) --step env
 
 webui:           ## Install and build the React SPA into webui/dist
-	npm --prefix webui install
-	npm --prefix webui run build
+	$(SETUP) --step webui
 
 web: env         ## Run the web UI + API (builds the SPA if missing)
-	@test -d webui/dist || $(MAKE) webui
+	$(SETUP) --step webui-if-missing
 	$(PY) -m web.app
 
-setup: install browser cua webui env   ## Install everything in one go
+setup:           ## Install everything in one go
+	$(SETUP) --browsers --cua --webui
 
 test:            ## Run the full unit suite in parallel batches (no network)
 	$(PY) scripts/run_tests.py

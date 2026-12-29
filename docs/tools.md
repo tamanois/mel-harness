@@ -75,6 +75,9 @@ package is in `requirements.txt`; the browser binary is not:
 .venv/bin/python -m playwright install chromium
 ```
 
+On Windows use `.\.venv\Scripts\python.exe -m playwright install chromium`, or let
+`py -3 cli/setup.py --browsers` install both browsers below.
+
 **`browser_explore`** drives the `@playwright/mcp` server and is on by default. It needs Node 20+,
 `npx` and its own Chromium:
 
@@ -85,7 +88,10 @@ npx --yes @playwright/mcp@0.0.86 install-browser chrome-for-testing
 The default command is `npx --yes @playwright/mcp@0.0.86 --browser chromium`. Override
 `BROWSER_MCP_COMMAND` to pin another server, or set it empty to drop the tool. The `--browser
 chromium` flag is required: the server otherwise uses the system Chrome channel. A missing `npx`
-logs one warning and omits the tool instead of failing the run.
+logs one warning and omits the tool instead of failing the run. On Windows the launcher is
+resolved through `PATH`/`PATHEXT` (so `npx` finds `npx.cmd`) and the default command needs no
+change; the server, Node and every browser process it starts are stopped together when the tool
+closes or the run stops.
 
 The executor sees one `browser_explore(objective, url, context)` tool. The MCP tools and screenshot
 review stay in a sub-agent, so their output never enters the executor's context. With
@@ -114,6 +120,21 @@ AT-SPI 2). Install and verify:
 make cua            # or: /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)" && cua-driver permissions grant
 make doctor         # confirm the driver sees your apps (cua-driver doctor)
 ```
+
+On Windows install it from PowerShell (the same step `make cua` runs there, or without make):
+
+```powershell
+py -3 cli/setup.py --step cua      # or: irm https://cua.ai/driver/install.ps1 | iex
+py -3 cli/setup.py --step doctor   # or: cua-driver doctor
+```
+
+Open a new terminal after installing so `cua-driver` is on `PATH`. `make cua` and `make doctor` work
+on Windows too (GNU make, e.g. `winget install ezwinports.make`); the Makefile only calls
+`cli/setup.py`.
+
+`COMPUTER_MCP_COMMAND` may keep its default `env CUA_DRIVER_RS_ENABLE_WAYLAND=1 cua-driver mcp`
+on every platform: where there is no `env` program (Windows) the leading `NAME=value` words are
+passed to the server as environment variables.
 
 The executor sees one `computer_use(objective, context)` tool. The raw Cua tools stay in a
 sub-agent behind a deny-by-default allow-list, and its screenshots use the same vision model

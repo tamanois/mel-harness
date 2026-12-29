@@ -762,14 +762,17 @@ class StopTaskScopeTests(_AppTestCase):
             record.task_id = task_id
 
         # A job left behind by an earlier run of this task: recorded pid + command.
-        job_dir = self.agent_dir / "tasks" / task_id / "runtime" / "jobs" / "old-job"
-        job_dir.mkdir(parents=True)
-        # A real job runs in its own session (its pid is its process group), which is
-        # what cleanup_stale's killpg relies on.
-        process = subprocess.Popen(["/bin/bash", "-c", "sleep 30"], start_new_session=True)
-        self.addCleanup(lambda: process.poll() is None and process.kill())
-        (job_dir / "pid").write_text(str(process.pid), encoding="utf-8")
-        (job_dir / "command").write_text("sleep 30", encoding="utf-8")
+        # Only POSIX needs a sweep: a Windows job's process tree dies with its owner.
+        process = None
+        if not support.IS_WINDOWS:
+            job_dir = self.agent_dir / "tasks" / task_id / "runtime" / "jobs" / "old-job"
+            job_dir.mkdir(parents=True)
+            # A real job runs in its own session (its pid is its process group), which is
+            # what cleanup_stale's killpg relies on.
+            process = subprocess.Popen(["/bin/bash", "-c", "sleep 30"], start_new_session=True)
+            self.addCleanup(lambda: process.poll() is None and process.kill())
+            (job_dir / "pid").write_text(str(process.pid), encoding="utf-8")
+            (job_dir / "command").write_text("sleep 30", encoding="utf-8")
 
         response = client.post(f"/api/runs/{first.json()['worker_id']}/stop")
 
@@ -777,10 +780,11 @@ class StopTaskScopeTests(_AppTestCase):
         self.assertIn(("stop", {}), first_worker.posted)
         # The sibling run of the same task is stopped as well.
         self.assertIn(("stop", {}), second_worker.posted)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and process.poll() is None:
-            time.sleep(0.02)
-        self.assertIsNotNone(process.poll(), "the stale background job was not killed")
+        if process is not None:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and process.poll() is None:
+                time.sleep(0.02)
+            self.assertIsNotNone(process.poll(), "the stale background job was not killed")
 
 
 class TaskArtifactTests(_AppTestCase):
@@ -792,7 +796,7 @@ class TaskArtifactTests(_AppTestCase):
         runtime.mkdir(parents=True)
         workspace = Path(self._tmp.name) / "workspace"
         workspace.mkdir()
-        (workspace / "notes.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        (workspace / "notes.txt").write_bytes(b"alpha\nbeta\ngamma\n")
         (workspace / "plot.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\xff\xfe binary")
         (workspace / "nested").mkdir()
         storage = task_dir / "storage" / "plans"
@@ -802,7 +806,7 @@ class TaskArtifactTests(_AppTestCase):
         (task_dir / "storage" / "plans" / "plan-x.state.md").write_text(body, encoding="utf-8")
         evidence = task_dir / "storage" / "evidence"
         evidence.mkdir()
-        (evidence / "page.txt").write_text("the fetched page\n", encoding="utf-8")
+        (evidence / "page.txt").write_bytes(b"the fetched page\n")
         (task_dir / "runtime" / "task.json").write_text(
             json.dumps(
                 {
@@ -891,6 +895,7 @@ class TaskArtifactTests(_AppTestCase):
         self.assertEqual(evidence.status_code, 200)
         self.assertEqual(evidence.content, b"the fetched page\n")
 
+    @unittest.skipIf(support.IS_WINDOWS, "a double quote is not a legal Windows file name")
     def test_download_sanitizes_quotes_and_control_characters_in_the_filename(self):
         task_id = self._seed()
         workspace = Path(self._tmp.name) / "workspace"

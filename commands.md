@@ -10,6 +10,22 @@ Two names appear below:
   created, and `--resume --task-id <id>` selects it later.
 - `<goal>` — the request, in quotes.
 
+On **Windows** (PowerShell) replace `.venv/bin/python` with `.\.venv\Scripts\python.exe`, and set
+an environment variable for one command with `$env:NAME = 'value'` (undo with
+`Remove-Item Env:NAME`) instead of the `NAME=value command` prefix:
+
+```powershell
+$env:LLM_AGENT_EXEC_MODE = 'review'
+.\.venv\Scripts\python.exe cli/run_agent.py --goal "<goal>"
+Remove-Item Env:LLM_AGENT_EXEC_MODE
+.\.venv\Scripts\python.exe cli/run_agent.py --goal-file brief.md
+.\.venv\Scripts\python.exe -m web.app
+```
+
+Flags work the same everywhere (`--llm-agent-exec-shell bash` picks Git Bash for one run).
+Install everything with `py -3 cli/setup.py --browsers --cua --webui`; `make` is optional (the
+Makefile works on Windows with GNU make and only calls that script).
+
 ## I want to…
 
 | I want to… | Command |

@@ -18,6 +18,7 @@ from pathlib import Path
 from stat import S_IMODE
 from typing import TYPE_CHECKING, Any
 
+from core import fsutil
 from tools.files.paths import MAX_READ_BYTES, MAX_WRITE_BYTES, PathSandbox
 from tools.spec import ToolSet, ToolSpec
 
@@ -262,7 +263,7 @@ def _atomic_write(target: Path, data: bytes, mode: int) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         os.chmod(temp_path, S_IMODE(mode))
-        os.replace(temp_path, target)
+        fsutil.replace(temp_path, target)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise

@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core import fsutil
+
 LOGGER = logging.getLogger("web.uploads")
 
 #: Staging directory under ``llm_agent_dir``: one sub-directory per upload id.
@@ -244,7 +246,7 @@ def bind_uploads(
         uploads_dir.mkdir(parents=True, exist_ok=True)
         target = _claim_name(uploads_dir, staged["name"])
         try:
-            os.replace(source, target)
+            fsutil.replace(source, target)
         except OSError:
             # A custom staging location can sit on another filesystem.
             shutil.copyfile(source, target)

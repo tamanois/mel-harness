@@ -37,6 +37,55 @@ rather than reimplementing it. `main.py` is a launcher only; the demo entry poin
     `.task/…` in `tasks/<id>/storage`. Delete/move act on the link itself, and `move_path` refuses
     to cross the two namespaces. Confinement lives in `tools/files/paths.py::PathSandbox` and the
     routing in `tools/files/router.py::RoutedSandbox` — add new file tools through them.
+11. **One platform layer.** Native Windows 10/11 (no WSL), Linux and macOS are all supported; see
+    the *Platform contract* below. Never call `os.killpg`/`os.getpgid`/`signal.SIGKILL`,
+    `select.select` on a pipe, `start_new_session`, `/proc` or a hard-coded `/bin/bash` outside the
+    platform modules — spawn through `core/processes.py`, wait on pipes through `core/pipes.py`,
+    resolve the shell through `tools/execution/shell.py`.
+
+## Platform contract
+
+- **Targets.** CPython 3.10+ on Linux, macOS and native Windows 10/11 x64. CI runs the whole
+  suite on `ubuntu-latest` and `windows-latest` (Python 3.10). Linux/macOS behavior is the reference:
+  a Windows change must not alter a POSIX code path, and POSIX branches stay byte-for-byte what they
+  were (the POSIX tests mock the same seams).
+- **Process ownership** (`core/processes.py`, `core/winproc.py`). `spawn()` starts the root of an
+  owned tree: a new session on POSIX, a suspended child assigned to a kill-on-close **Job Object**
+  (ctypes, no dependency) and then resumed on Windows, so nothing it starts can escape and the tree
+  dies with the harness. `kill_tree`/`terminate`/`release` are the only ways to stop one; Windows
+  stops are immediate (no graceful signal), POSIX `terminate` is SIGTERM → grace → SIGKILL. Every
+  owner of a child — `exec_command`, `job`, `McpClient`, `AgentWorker`, install jobs — uses them.
+- **Pipes and prompts.** `core/pipes.py::wait_readable` is `select` on POSIX and `PeekNamedPipe`
+  polling on Windows (EOF counts as readable). `core/prompt.py` reads a timed line with `msvcrt` on a
+  Windows console; non-console stdin cannot be asked, exactly like a non-TTY on POSIX.
+  `Popen.communicate` waits in 0.5 s slices on Windows so Ctrl+C is handled promptly.
+- **Shell** (`tools/execution/shell.py`, `LLM_AGENT_EXEC_SHELL`). `auto` is `/bin/bash` on
+  POSIX and `pwsh` → `powershell` on Windows; `bash` on Windows is Git Bash, never the WSL launcher in
+  System32. An explicit shell that is missing never falls back: `exec_tools` withholds the tools and
+  warns. A PowerShell command runs at the top level of `-Command` between a prelude and an epilogue
+  (`-Command`, not `-EncodedCommand`, which makes 5.1 emit CLIXML on stderr); its exit code is the
+  status of the last statement. The tool schema, the command reviewer prompt and the escalation
+  check (`runas`, `gsudo`, `psexec`, `-Verb RunAs`) all know the dialect.
+- **Launchers.** `processes.split_command` parses MCP/computer commands per platform: POSIX is
+  `shlex`; Windows follows `CommandLineToArgvW`, resolves the launcher through `PATH`/`PATHEXT`
+  (`npx` → `npx.cmd`) and turns a leading `env NAME=value` into environment variables.
+- **Paths.** Confined paths additionally reject, on Windows, drive-relative/rooted/UNC/device paths,
+  `name:stream`, reserved device names and trailing dots/spaces (`check_windows_component`); `.task`
+  routing accepts either separator in any case; `is_link` also recognises directory junctions, which
+  recursive listing/search never traverse. Atomic writes go through `core/fsutil.py::replace`
+  (bounded retry on `PermissionError`) and recursive deletes through `fsutil.rmtree` (clears
+  read-only). POSIX modes are not modelled on Windows: `chmod` there only toggles the read-only flag.
+- **Encoding.** CLI entry points call `core/stdio.py::use_utf8_streams()`; web workers get
+  `PYTHONUTF8=1`; the library never reconfigures a host's streams. Always pass `encoding=` to text
+  I/O and write tests' fixtures with `write_bytes` when exact bytes matter (`write_text` rewrites `\n`
+  as `\r\n` on Windows).
+- **Stale jobs.** A POSIX job is matched by pid + `/proc/<pid>/cmdline`; on Windows a job's tree dies
+  with its owner, so `cleanup_stale` only removes records.
+- **Logging.** Windows uses `_TolerantRotatingFileHandler` (a refused rollover keeps appending and
+  backs off); the dated default file name is shared by every platform.
+- **Limits.** Authorization is not isolation. Windows ACLs/ownership are not modelled. Skills with
+  `.sh` scripts need Git Bash. Symlink creation needs privilege, so symlink tests skip there while
+  junction tests run.
 
 ## Commands
 
@@ -54,10 +103,21 @@ LLM_DEMO_IMAGE=./photo.jpg .venv/bin/python main.py  # vision demo
 .venv/bin/python cli/smoke_agent.py              # agent smoke test (real endpoint)
 ```
 
+Windows (PowerShell, repository root) — call the venv interpreter directly, no activation:
+
+```powershell
+$env:LITELLM_LOCAL_MODEL_COST_MAP = 'True'   # optional: skip litellm's price-map download behind a proxy
+.\.venv\Scripts\python.exe scripts\run_tests.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe cli\run_agent.py --goal "goal"
+py -3 cli\setup.py --browsers --cua --webui   # install everything (make is optional)
+```
+
 VS Code tasks: `Run unit tests`, `Run agent (goal)`, `Run agent smoke test`, `Run demo (chat)`,
 `Run demo (stream)`, `Run demo (thinking visible)`, `Run demo (image)`.
 
-Always use the venv interpreter; never `python3` from PATH. A categorized copy-paste cheatsheet of the
+Always use the venv interpreter (`.venv/bin/python`, or `.venv\Scripts\python.exe` on Windows); never
+`python3` from PATH. A categorized copy-paste cheatsheet of the
 run/resume/review commands lives in `commands.md`.
 
 ## Architecture map
@@ -65,7 +125,13 @@ run/resume/review commands lives in `commands.md`.
 | File | Responsibility |
 | --- | --- |
 | `core/config.py` | `Settings` (pydantic-settings): env vars, `.env`, CLI, frozen |
-| `core/cancel.py` | `CancelScope`: a run's cancel flag plus the callbacks that kill its live work (process groups, jobs, MCP servers); `register(kill)` runs at once when already cancelled |
+| `core/cancel.py` | `CancelScope`: a run's cancel flag plus the callbacks that kill its live work (process trees, jobs, MCP servers); `register(kill)` runs at once when already cancelled |
+| `core/processes.py` | The one process API: `spawn` (new session on POSIX, kill-on-close Job Object on Windows) → `OwnedProcess`, `kill_tree`, `terminate` (grace then kill), `release`, `kill_group`, and `split_command` (per-platform launcher parsing, `env NAME=value` prefixes, `PATHEXT` resolution) |
+| `core/winproc.py` | Windows-only ctypes `Job` (kill-on-close job object; assign-and-resume a suspended child); imported only on Windows |
+| `core/pipes.py` | `wait_readable(stream, timeout)`: `select` on POSIX, `PeekNamedPipe` polling on Windows |
+| `core/fsutil.py` | `replace` (bounded retry on Windows `PermissionError`) and `rmtree` (read-only tolerant); plain `os.replace`/`shutil.rmtree` on POSIX |
+| `core/stdio.py` | `use_utf8_streams()` for the CLI entry points (Windows only; never called by the library) |
+| `core/bootstrap.py` | Entry-point-only process defaults: `LITELLM_LOCAL_MODEL_COST_MAP=True` via `setdefault`, imported before any litellm-loading module (a test checks the order); a third-party variable, not a `Settings` field |
 | `core/errors.py` | `LLMError` hierarchy, `LLMImageError`, `LLMToolLoopError` (partial transcript + accounting) |
 | `core/logging_setup.py` | Console + rotating dated file logging for CLI entry points |
 | `core/run_log.py` | Per-run header/footer banners (run_id, initial prompt, status, elapsed) plus the per-invocation JSON record under the task runtime |
@@ -97,7 +163,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
 | `tools/web.py` | `clock_tool`, `get_time`, `web_search`, `web_fetch`; `web_tools` drops a tool whose endpoint is unset |
-| `tools/mcp.py` | Minimal synchronous stdio MCP client: `initialize`, `tools/list`, `tools/call`, process-group `close` |
+| `tools/mcp.py` | Minimal synchronous stdio MCP client: `initialize`, `tools/list`, `tools/call`, owned-process-tree `close`; waits through `wait_readable`; takes an `env` layered over the inherited one |
 | `tools/browser.py` | Playwright MCP browser toolset (dynamic `browser_*`), the `wrap_screenshot` auto-describe wrapper, and the `browser_explore` delegation tool |
 | `tools/computer.py` | Cua Driver MCP computer toolset (dynamic driver tools), the `wrap_state_screenshot` auto-describe wrapper, and the `computer_use` delegation tool |
 | `tools/vision.py` | `describe_image`: one tools-free turn on a dedicated vision client (`vision_settings` overlay), returning text only |
@@ -108,7 +174,8 @@ run/resume/review commands lives in `commands.md`.
 | `tools/telegram.py` | `send_file_to_user` delivery tool (`telegram_send_tool(send_fn, resolver=…, max_sends=…)`): sandbox-resolved file upload to the configured Telegram chat with a caption; per-run send cap; offered to the executor only when exec tools are on and Telegram is configured |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`, `FullSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
-| `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
+| `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `shell.py` (`ShellSpec`/`resolve_shell`: bash or PowerShell argv, schema text), `executor.py` (owned process tree, timeout, bounded output), `jobs.py` (background jobs), `authorization.py` (mode dispatch + timed approval prompt) |
+| `cli/setup.py` | Cross-platform install (venv, dependencies, `.env`, `--browsers`, `--cua`, `--webui`, single `--step NAME` incl. `doctor`); standard library only; the Makefile's recipes only call it, so `make` works on Windows too |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
@@ -128,7 +195,7 @@ octet-stream attachment via `FileTools.read_bytes`/`operations.read_file_bytes`,
 | `web/plan_questions.py` | `PlanQuestioner`: the interactive-plan card channel — emits `plan_questions` with `expires_at` (0 = waits forever; a missing timeout uses `DEFAULT_TIMEOUT_SECONDS = 600`), blocks on `resolve`, accepts the recommended answers on timeout and emits a resolved (`timed_out`) event for it, `cancel_all` on stop (permanent: a stop that lands before `ask` never opens a card) |
 | `web/events.py` | The versioned event schema (`SCHEMA_VERSION=3`) incl. the `log` and `plan_questions` kinds; kind-for-kind parity with `webui/src/events.ts` is enforced by `tests/test_web_events_parity.py` |
 | `web/settings_store.py` | Editable settings overlay: `FieldSpec` descriptors (label/group/section/kind/options/option_help/help/common/nullable/min/max/step/restart/secret), `SETTINGS_SECTIONS` sub-headings per group, curated ~141-field `EDITABLE_FIELDS` (parity with `Settings` is enforced by `tests/test_web_app.py`), `.web-settings.json` overlay (mode 0600) in the agent dir, `overlay_active` detection; secrets never leave the server as values |
-| `web/dependencies.py` | The read-only offline dependency probe (`probe`) and the whitelisted install actions: fixed server-side argv only, one `InstallJob` at a time with a bounded output tail, timeout kills the process group, secret env vars stripped; `command_binary` reads the real launcher past `env K=V` prefixes |
+| `web/dependencies.py` | The read-only offline dependency probe (`probe`) and the whitelisted install actions: fixed server-side argv only, one `InstallJob` at a time with a bounded output tail, timeout kills the process tree, secret env vars stripped; `command_binary` reads the real launcher past `env K=V` prefixes; Playwright cache and install hints follow the platform |
 | `web/log_stream.py` | `format_record` (`clock LEVEL logger text`, 4000-char cap), `parse_record_line` (the inverse, for the run-picker log view) + `RunLogBridge` logging.Handler: emits `log` events for the run's worker and tees the same lines to `runtime/runs/<run>.log`; `install()` attaches it to the root logger |
 | `webui/` | React SPA (the UI brand lives in `src/brand.ts`, `APP_NAME`): `src/api.ts` (REST + SSE client, idempotency key on run/inject), `src/state.ts` (pure event reducer, `applyEvents` batch, card expiry + local dismiss helpers), `src/useCountdown.ts` (card countdown against `expires_at`), `src/routes.ts` / `src/theme.ts` / `src/toolVisibility.ts` (routing, persisted light/dark theme, persisted show-tool-calls/args/results toggles) / `src/runOptions.ts` (persisted mode-chip overrides + Settings defaults and option help) / `src/browserNotify.ts` (opt-in in-browser notifications); `src/components/` (incl. the settings page with section headings, the logs modal with its run picker, the dependencies page, the health page, the plan-questions card, the skeleton placeholders, the copy button with inline feedback), the composer keeps its draft until a send resolves, the side menu picks the theme directly (`menuitemradio` entries), the workspace panel hides dotfiles by default (`show hidden` toggle, persisted), the chat loads the newest 30 transcript messages and pages backwards on scroll with scroll anchoring, and SSE events are coalesced per microtask; Vitest unit tests, Playwright e2e against `e2e/mock-server.mjs`, which speaks the v3 contract end to end |
 | `demo/` | Demo runners (`chat`, `tools`, `stream`, `image`) plus rendering and prompt helpers |
@@ -241,17 +308,19 @@ still keeps host permissions, so this is authorization, not isolation. The comma
 command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
 box also carries the assistant's message for that turn (`narration`), so the user sees the model's
 own words next to the command. Approval is synchronous on
-stdin through `select` for `llm_agent_exec_approval_timeout` (default 300 s); a non-TTY stdin fails
+stdin through the shared timed prompt (`select` on POSIX, the Windows console API on Windows) for `llm_agent_exec_approval_timeout` (default 300 s); a non-TTY stdin fails
 closed as `approval_unavailable` in `manual`/`review`, while `permissive` treats a timeout or a
 missing TTY as consent (`approval_timeout_approved` / `approval_unavailable_approved`, logged at
 WARNING) and rejects only an explicit denial. `permissive` also puts a command the reviewer could
-not classify to the user instead of approving it blind. Execution is one `subprocess.run(["/bin/bash", "-c", ...])`
+not classify to the user instead of approving it blind. Execution is one owned process
+(`processes.spawn(resolve_shell(llm_agent_exec_shell).argv(command), ...)` — `/bin/bash -c` on POSIX,
+PowerShell on Windows)
 with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_exec_max_output_chars`.
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
-The run's `CancelScope` reaches the handlers through `exec_tools(..., cancel=…)`: a stop SIGKILLs
-the command's process group while it is blocked in `communicate` and returns `status="cancelled"`;
+The run's `CancelScope` reaches the handlers through `exec_tools(..., cancel=…)`: a stop kills
+the command's process tree while it is blocked in `communicate` and returns `status="cancelled"`;
 the same scope is passed to `JobRegistry(runtime, cancel=…)` (each background job registers a kill)
-and to `McpClient(cancel=…)` (a stop kills the server group without waiting).
+and to `McpClient(cancel=…)` (a stop kills the server tree without waiting).
 The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
 `LLMClient` request/response lines under the `agent.command_reviewer` logger. A review has exactly two
 outcomes: an assistant turn that parses as a verdict (checked after every turn, so a verdict stops
@@ -720,19 +789,21 @@ every layer of the run: the tool loop polls the control at each assistant-turn b
 each tool call in a turn** (skipped calls get a `cancelled` tool result so the transcript stays
 valid for a resume); sub-agent sessions (`investigate`, `browser_explore`, `computer_use`,
 `save_skill`, the command reviewer) get `stop_control(scope)` and end at their next boundary;
-`run_command` registers its process group (a stop kills it and reports `status="cancelled"`),
+`run_command` registers its process tree (a stop kills it and reports `status="cancelled"`),
 `JobRegistry` registers each background job, and `McpClient` registers the server it spawned
 (`browser_explore`/`computer_use` pass the scope through), so a stop kills work that is blocked
 rather than polling. `_stop_only` is the scope's side-effect-free control for the planner and task
 reviewer, and `_interactive_refine` re-checks the scope after generating questions and after `ask`
 returns (including timeout answers). The app's upper bound is one `STOP_GRACE_SECONDS` (10 s): the
-stop command already cancels the scope in the worker; on SIGTERM the worker cancels it again and
+stop command already cancels the scope in the worker; on SIGTERM (a Job Object terminate on
+Windows, which kills the worker's whole tree at once) the worker cancels it again and
 exits (a worker killed outright emits no `run_finished`, and the SPA settles on SSE close by
 re-reading `/api/tasks/{id}/status` instead of staying in "Stopping…"). A stop is task-scoped:
 `POST /api/runs/{id}/stop` also sends `stop` to sibling live workers of the same task and runs
 `JobRegistry.cleanup_stale()` over the task runtime, which kills background jobs an earlier run
-left behind (the recorded command must still match `/proc/<pid>/cmdline`, with NULs read as
-spaces because `bash -c` may exec the last simple command in place). The CLI shares the model:
+left behind on POSIX (the recorded command must still match `/proc/<pid>/cmdline`, with NULs read as
+spaces because `bash -c` may exec the last simple command in place; on Windows a job's tree dies
+with the process that owned it, so only the records are removed). The CLI shares the model:
 `_run_goal`/`_review_only` own a `CancelScope`, wire it through `build_session`/`build_toolset`
 (`cancel=…`) and `stop_control(...)`, and `_interrupt_as_stop` routes the first Ctrl+C to
 `scope.cancel()` while a second re-raises `KeyboardInterrupt`.
@@ -824,9 +895,18 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
   parsing; `tests/test_config.py` keeps the plain `Settings(...)` path.
 - **No real integration calls in unit tests.** No network, no model, no desktop notification, no
   real `web.worker` spawn (the worker command surface is driven in-process through
-  `web.worker.main()`); subprocess tests run only trivial `/bin/sh` commands (`printf`, `exit`,
-  `sleep`) and keep real-time waits ≤ 0.2 s. Failure paths set `num_retries: 0` in the settings
+  `web.worker.main()`); subprocess tests run only trivial portable commands — `sys.executable -c`
+  through `tests/support.py::python_command` / `python_script_command` (valid in both bash and
+  PowerShell), `exit`, `sleep` — and keep real-time waits ≤ 0.2 s where they can. Tests that mock
+  `Popen` on Windows call `support.fake_job_objects(self)` first; skip only for a demonstrated missing
+  capability (`support.make_symlink` skips without symlink privilege; POSIX-only seams use
+  `skipIf(support.IS_WINDOWS)` with a Windows twin), never a whole process, shell or MCP suite.
+  Failure paths set `num_retries: 0` in the settings
   helper (a default of 2 costs 3 s of real retry backoff per failing call).
+- Patch the module-level `_WINDOWS` constants (`prompt`, `router`, `shell`, `logging_setup`, `stdio`,
+  `fsutil`, `processes.IS_WINDOWS`) to exercise the other platform's branch; never patch `os.name`
+  (it breaks `pathlib` on the host). Chroma-backed tests use `support.temp_dir()` (cleanup tolerates
+  the handles Windows keeps open).
 - Fakes of `AgentWorker` must honour `poll(timeout)` — sleep/block when idle like the real worker —
   and their test must end `alive` on cleanup; an instantly-returning `poll()` spins the server's
   pump thread at 100 % CPU for the rest of the process.
@@ -842,6 +922,12 @@ layer, and the CLI prints them in its end-of-run line **and** in the log footer 
 
 ## Known pitfalls
 
+- Windows: `.venv\Scripts\python.exe` is invoked directly (no activation); PowerShell 5.1 has no `&&`
+  (the tool description says which shell is in use); `Path.is_symlink()` misses junctions (use
+  `tools/files/paths.py::is_link`); `write_text` turns `\n` into `\r\n` (use bytes for exact content);
+  `os.replace` onto an open file raises `PermissionError` (use `fsutil.replace`); `os.name` is
+  `nt`, `os.killpg`/`getpgid`/`SIGKILL` do not exist; npm's lockfile must list every platform's
+  optional binaries (`npm install`, not `npm ci`, regenerates it).
 - `MODEL_NAME` needs a provider prefix (`openai/gemma4-e4b`); otherwise litellm raises
   `BadRequestError: LLM Provider NOT provided`.
 - `tenacity` is required whenever `NUM_RETRIES > 0` — litellm's `completion_with_retries()` imports it

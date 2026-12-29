@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core import fsutil
 from core.metrics import format_duration
 
 RUN_LOGGER = "agent.run"
@@ -249,6 +250,6 @@ def _persist(record: RunRecord) -> None:
         temporary.write_text(
             json.dumps(_payload(record), indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        os.replace(temporary, record.path)
+        fsutil.replace(temporary, record.path)
     except OSError as exc:  # noqa: BLE001 - bookkeeping must not kill the run
         LOGGER.warning("run record write failed (%s): %s", record.path, exc)

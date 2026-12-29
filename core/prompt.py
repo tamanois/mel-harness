@@ -9,16 +9,25 @@ at all" probe stay in one place.
 
 from __future__ import annotations
 
+import os
 import select
 import sys
+import time
+
+_WINDOWS = os.name == "nt"
 
 
 def can_time_out() -> bool:
     """Whether stdin can be polled for readiness, i.e. whether a timeout works.
 
-    Windows cannot ``select`` a console stdin, so callers degrade to a blocking
-    read rather than crashing on the probe.
+    ``select`` cannot poll a Windows console, so there the console input API
+    (``msvcrt``) is used instead, which needs stdin to be a console.
     """
+    if _WINDOWS:
+        try:
+            return sys.stdin.isatty()
+        except (AttributeError, ValueError):
+            return False
     try:
         select.select([sys.stdin], [], [], 0)
     except (AttributeError, OSError, ValueError):
@@ -49,7 +58,43 @@ def read_line(timeout: int) -> str | None:
     read, so a caller can report its own "unavailable" outcome.
     """
     if timeout > 0:
+        if _WINDOWS:
+            return _read_console_line(timeout)
         ready, _, _ = select.select([sys.stdin], [], [], timeout)
         if not ready:
             return None
     return sys.stdin.readline()
+
+
+def _read_console_line(timeout: int) -> str | None:
+    """Windows console line read with a deadline; echoes and edits like a terminal."""
+    import msvcrt
+
+    deadline = time.monotonic() + timeout
+    typed: list[str] = []
+    while True:
+        if not msvcrt.kbhit():
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+            continue
+        char = msvcrt.getwch()
+        if char in ("\x00", "\xe0"):  # arrow/function key: consume its second code
+            msvcrt.getwch()
+        elif char in ("\r", "\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return "".join(typed) + "\n"
+        elif char == "\x03":
+            raise KeyboardInterrupt
+        elif char == "\x1a" and not typed:  # Ctrl+Z on an empty line is end of input
+            return ""
+        elif char == "\b":
+            if typed:
+                typed.pop()
+                sys.stdout.write("\b \b")
+                sys.stdout.flush()
+        else:
+            typed.append(char)
+            sys.stdout.write(char)
+            sys.stdout.flush()

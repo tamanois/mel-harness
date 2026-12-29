@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -12,12 +11,13 @@ from unittest import mock
 
 from agents.global_memory import GlobalMemory
 from scripts import memory_cli
+from tests import support
 from tests.test_global_memory import FakeEmbeddingFunction
 
 
 class MemoryCliTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.store = GlobalMemory(
             Path(self._tmp.name) / "global-memory",

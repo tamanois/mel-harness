@@ -232,6 +232,13 @@ class BuildWorkerEnvTests(unittest.TestCase):
             env = build_worker_env(self._settings())
         self.assertNotIn("API_BASE", env)
 
+    def test_windows_workers_run_in_utf8_mode(self):
+        with mock.patch("web.workers.processes.IS_WINDOWS", True), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PYTHONUTF8", None)
+            env = build_worker_env(self._settings())
+        self.assertEqual(env["PYTHONUTF8"], "1")
+
     def test_the_spawned_environment_carries_the_resolved_values(self):
         settings = self._settings()
         env = build_worker_env(settings)

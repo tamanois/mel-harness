@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core import fsutil
 from core.config import Settings
 from core.text import slug
 
@@ -312,7 +313,7 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> Path | None:
         temporary.write_text(
             json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        os.replace(temporary, path)
+        fsutil.replace(temporary, path)
     except OSError as exc:  # noqa: BLE001 - identity bookkeeping must not kill a run
         LOGGER.warning("task record write failed (%s): %s", path, exc)
         return None

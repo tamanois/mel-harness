@@ -2,16 +2,14 @@
 
 The model sees one ``job`` tool with three actions: ``start`` launches a command
 detached from the tool turn, ``read`` waits for new output at a byte offset, and
-``stop`` kills the job's process group. Output is written to a file rather than a
+``stop`` kills the job's process tree. Output is written to a file rather than a
 pipe, so the child never blocks when the parent stops reading. Jobs live under the
 task runtime directory, outside the file tools' reach.
 """
 
 from __future__ import annotations
 
-import os
 import secrets
-import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -19,10 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core import processes
 from core.cancel import CancelScope
 from tools.execution.authorization import CommandReviewer, Prompter, authorize
-from tools.execution.executor import SHELL
-from tools.execution.tool import rejected, validate_request
+from tools.execution.shell import ShellSpec, command_environment, resolve_shell
+from tools.execution.tool import rejected, shell_request_fields, validate_request
 from tools.files.paths import PathSandbox
 
 #: One tool, one action enum: the model picks start/read/stop instead of choosing
@@ -79,7 +78,7 @@ JOB_TOOL: dict[str, Any] = {
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Only for stop: true SIGKILLs immediately instead of a graceful stop.",
+                    "description": "Only for stop: true kills immediately instead of a graceful stop.",
                     "default": False,
                 },
             },
@@ -134,32 +133,34 @@ class JobRegistry:
         *,
         max_log_bytes: int = 0,
         cancel: CancelScope | None = None,
+        shell: str | ShellSpec = "auto",
     ) -> None:
         self._root = Path(runtime_root) / JOBS_DIR
         self._max_log_bytes = max(0, max_log_bytes)
         self._cancel = cancel
+        self._shell = shell
         self._jobs: dict[str, _Job] = {}
         self._root.mkdir(parents=True, exist_ok=True)
 
     # --- start ---------------------------------------------------------
 
     def start(self, command: str, purpose: str, cwd: str, cwd_path: Path) -> dict[str, Any]:
-        """Launch ``command`` in its own session and return its job id."""
+        """Launch ``command`` in its own process tree and return its job id."""
         job_id = self._new_id()
         directory = self._root / job_id
         directory.mkdir(parents=True, exist_ok=True)
         log_path = directory / "stdout.log"
         try:
             with open(log_path, "wb") as output:
-                process = subprocess.Popen(
-                    [SHELL, "-c", command],
+                process = processes.spawn(
+                    resolve_shell(self._shell).argv(command),
                     cwd=str(cwd_path),
+                    env=command_environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
-                    start_new_session=True,
                 )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             _remove_tree(directory)
             raise ValueError(f"could not start command: {exc}") from exc
 
@@ -240,10 +241,15 @@ class JobRegistry:
     # --- stop ----------------------------------------------------------
 
     def stop(self, job_id: str, *, force: bool = False) -> dict[str, Any]:
-        """Terminate the job's process group; ``force`` skips the grace period."""
+        """Terminate the job's process tree; ``force`` skips the grace period.
+
+        Windows has no graceful signal for an owned tree, so the job object always
+        ends it immediately.
+        """
         job = self._job(job_id)
         if job.process.poll() is None:
             _terminate(job.process, force=force)
+        processes.release(job.process)
         self._release(job)
         return {
             "action": "stop",
@@ -261,6 +267,7 @@ class JobRegistry:
         for job in list(self._jobs.values()):
             if job.process.poll() is None:
                 _terminate(job.process, force=True)
+            processes.release(job.process)
             self._release(job)
         self._jobs.clear()
 
@@ -269,6 +276,8 @@ class JobRegistry:
 
         A pid file alone is not enough (pids are reused), so the recorded command
         must still appear in ``/proc/<pid>/cmdline`` before anything is killed.
+        Windows needs no sweep: a job's process tree dies with the process that
+        owned it, so only the stale records are removed.
         """
         if not self._root.is_dir():
             return
@@ -282,10 +291,7 @@ class JobRegistry:
                 _remove_tree(directory)
                 continue
             if _pid_matches(pid, command):
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
+                processes.kill_group(pid)
             _remove_tree(directory)
 
     # --- helpers -------------------------------------------------------
@@ -352,6 +358,7 @@ def job_tool(
     _command_reviewer: CommandReviewer | None = None,
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
+    _shell: ShellSpec | None = None,
 ) -> dict[str, Any]:
     """Dispatch one ``job`` action: start, read or stop.
 
@@ -361,6 +368,8 @@ def job_tool(
     """
     if action == "start":
         request = validate_request(command, purpose, cwd, None, _sandbox, _default_timeout)
+        if _shell is not None:
+            request.update(shell_request_fields(_shell))
         narration = (_narration() if _narration is not None else "").strip()
         if narration:
             request["narration"] = narration
@@ -390,42 +399,21 @@ def job_tool(
 
 
 def _kill_if_alive(process: subprocess.Popen[bytes]) -> None:
-    """SIGKILL the job's process group if it is still running; never waits."""
-    if process.poll() is not None:
+    """Kill the job's process tree if it is still running; never waits.
+
+    On Windows the job object is killed even after the launcher exited, because a
+    descendant can outlive it.
+    """
+    if process.poll() is not None and not processes.IS_WINDOWS:
         return
-    try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            process.kill()
-        except OSError:
-            pass
+    processes.kill_tree(process)
 
 
 def _terminate(process: subprocess.Popen[bytes], *, force: bool) -> None:
-    """Signal the process group, escalating to SIGKILL after a short grace period."""
-    try:
-        pgid = os.getpgid(process.pid)
-    except (ProcessLookupError, OSError):
-        return
-    try:
-        os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-
-    if not force:
-        deadline = time.monotonic() + _STOP_GRACE_SECONDS
-        while process.poll() is None and time.monotonic() < deadline:
-            time.sleep(_POLL_SECONDS)
-        if process.poll() is None:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                return
-    try:
-        process.wait(timeout=_STOP_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
+    """Signal the process tree, escalating to a kill after a short grace period."""
+    processes.terminate(
+        process, force=force, grace=_STOP_GRACE_SECONDS, reap=_STOP_GRACE_SECONDS
+    )
 
 
 def _pid_matches(pid: int, command: str) -> bool:
@@ -433,7 +421,8 @@ def _pid_matches(pid: int, command: str) -> bool:
 
     ``/proc/<pid>/cmdline`` separates argv with NULs, and ``bash -c`` may exec the
     last simple command in place, so the recorded command string only matches once
-    the NULs are read as spaces (argv ``sleep`` + ``30`` -> ``sleep 30``).
+    the NULs are read as spaces (argv ``sleep`` + ``30`` -> ``sleep 30``). Without
+    ``/proc`` (Windows) nothing matches, so nothing is killed on a stale record.
     """
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()

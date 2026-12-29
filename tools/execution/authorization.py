@@ -36,7 +36,9 @@ LOGGER = logging.getLogger(__name__)
 #: Privilege-escalation commands the agent may never run, in any mode.
 #: Best-effort word matching, not a security boundary: a shell can always try
 #: something else, and the command still runs with this process's permissions.
-_ESCALATION = re.compile(r"\b(?:sudo|doas|pkexec|su)\b", re.IGNORECASE)
+_ESCALATION = re.compile(
+    r"\b(?:sudo|doas|pkexec|su|runas|gsudo|psexec)\b|-Verb\s+RunAs\b", re.IGNORECASE
+)
 
 
 def block_privilege_escalation(command: str) -> bool:

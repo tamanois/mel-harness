@@ -68,6 +68,16 @@ COMMAND_REVIEWER_TOOL_INSTRUCTIONS: dict[str, str] = {
     ),
 }
 
+#: Dialect-specific risk patterns, added to the review turn only for PowerShell commands.
+POWERSHELL_REVIEW_NOTES = (
+    "PowerShell notes: treat as MEDIUM or RISKY recursive deletion outside the workspace "
+    "(Remove-Item -Recurse -Force), Invoke-Expression/iex and download-and-run pipelines "
+    "(Invoke-WebRequest | iex), -EncodedCommand payloads, Set-ExecutionPolicy, registry "
+    "writes (reg add, Set-ItemProperty HKLM:), scheduled tasks and services, "
+    "Start-Process -Verb RunAs, Format-Volume, net user/localgroup, and "
+    "Stop-Computer/Restart-Computer.\n\n"
+)
+
 #: Provider-side grammar constraint for the verdict turn: JSON only. The risk
 #: enum stays in the prompt and ``parse_command_review`` still validates it, so
 #: a loose object is rejected rather than trusted.
@@ -175,12 +185,21 @@ def build_command_review_prompt(
     the required per-call ``purpose`` and, when allowed, the files it executes.
     """
     files = COMMAND_REVIEWER_FILES_HINT if read_files else ""
+    shell_line = ""
+    if request.get("shell"):
+        shell_line = (
+            f"Execution shell:\n{request['shell']} "
+            f"(dialect: {request.get('shell_dialect', 'unknown')})\n\n"
+        )
+    dialect_notes = POWERSHELL_REVIEW_NOTES if request.get("shell_dialect") == "powershell" else ""
     return (
         f"User goal:\n{goal.strip() or '(not provided)'}\n\n"
         f"Proposed command:\n{request.get('command', '')}\n\n"
         f"Stated purpose:\n{request.get('purpose', '')}\n\n"
         f"Working directory:\n{request.get('cwd', '.')}\n\n"
         f"Operating system:\n{platform.system()}\n\n"
+        f"{shell_line}"
+        f"{dialect_notes}"
         f"{files}"
         f"{COMMAND_REVIEWER_OUTPUT_CONTRACT}"
     )

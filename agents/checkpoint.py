@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from client.context import PromptUsage, compact_history, estimate_request
+from core import fsutil
 
 LOGGER = logging.getLogger(__name__)
 
@@ -146,7 +147,7 @@ def write_task_context(
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, default=str) + "\n", encoding="utf-8"
         )
-        os.replace(temporary, path)
+        fsutil.replace(temporary, path)
         return path
     except OSError as exc:  # noqa: BLE001 - a pointer write must never kill the run
         LOGGER.warning("task context pointer write failed (%s): %s", path, exc)
@@ -163,7 +164,7 @@ def save_checkpoint(runtime: Path, checkpoint: Checkpoint) -> Path | None:
             json.dumps(checkpoint.to_dict(), ensure_ascii=False, default=str) + "\n",
             encoding="utf-8",
         )
-        os.replace(temporary, path)
+        fsutil.replace(temporary, path)
         return path
     except OSError as exc:  # noqa: BLE001 - a checkpoint must never kill the run
         LOGGER.warning("checkpoint write failed (%s): %s", path, exc)

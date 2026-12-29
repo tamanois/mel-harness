@@ -5,18 +5,19 @@ from __future__ import annotations
 import errno
 import os
 import re
-import shutil
 import tempfile
 from pathlib import Path
 from stat import S_IMODE
 from typing import TYPE_CHECKING, Any
 
+from core import fsutil
 from tools.files.paths import (
     MAX_DOWNLOAD_BYTES,
     MAX_LIST_ENTRIES,
     MAX_READ_BYTES,
     MAX_WRITE_BYTES,
     PathSandbox,
+    is_link,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -35,7 +36,7 @@ def atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> No
             handle.write(data)
         if mode is not None:
             os.chmod(temp_path, S_IMODE(mode))
-        os.replace(temp_path, target)
+        fsutil.replace(temp_path, target)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
@@ -72,7 +73,7 @@ def list_files(sandbox: PathSandbox, path: str = ".", recursive: bool = False) -
                 truncated = True
                 return
             entries.append(sandbox.entry(child))
-            if recursive and child.is_dir() and not child.is_symlink():
+            if recursive and child.is_dir() and not is_link(child):
                 walk(child)
 
     walk(lexical, top=True)
@@ -309,7 +310,7 @@ def _write_edited_text(resolved: Path, text: str, new_text: str) -> tuple[bool, 
             with os.fdopen(fd, "wb") as handle:
                 handle.write(new_data)
             os.chmod(temp_path, S_IMODE(mode))
-            os.replace(temp_path, resolved)
+            fsutil.replace(temp_path, resolved)
         except BaseException:
             try:
                 os.close(fd)
@@ -503,9 +504,13 @@ def delete_path(sandbox: PathSandbox, path: str, recursive: bool = False) -> dic
     if lexical.is_symlink():
         lexical.unlink()
         return {"path": relative, "deleted": True, "type": "symlink"}
+    if is_link(lexical):
+        # A Windows junction: removing the directory entry leaves its target alone.
+        lexical.rmdir()
+        return {"path": relative, "deleted": True, "type": "symlink"}
     if lexical.is_dir():
         if recursive:
-            shutil.rmtree(lexical)
+            fsutil.rmtree(lexical)
         else:
             try:
                 lexical.rmdir()

@@ -10,9 +10,11 @@ Selected by the ``LLM_DEMO_*`` settings, see ``.env.example``:
 
 from __future__ import annotations
 
+from core import bootstrap  # noqa: F401  (must precede every litellm import)
 from client.llm_client import LLMClient
 from core.config import Settings
 from core.logging_setup import configure_logging
+from core.stdio import use_utf8_streams
 from demo.chat import run_chat
 from demo.image import run_image
 from demo.stream import run_stream
@@ -20,6 +22,7 @@ from demo.tools import run_tools
 
 
 def main() -> None:
+    use_utf8_streams()
     settings = Settings()
     configure_logging(settings)
 

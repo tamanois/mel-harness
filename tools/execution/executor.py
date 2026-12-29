@@ -11,21 +11,20 @@ that tries to read from the terminal fails instead of blocking the run.
 
 from __future__ import annotations
 
-import os
-import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from core import processes
 from core.cancel import CancelScope
-
-#: Shell used to interpret the command string. ``-c`` lets pipes and redirects
-#: work, which is what the tool schema promises.
-SHELL = "/bin/bash"
+from tools.execution.shell import ShellSpec, command_environment, resolve_shell
 
 #: Grace period for draining output after a timeout kill. Bounded so a grandchild
 #: that escaped the process group cannot hang the tool call forever.
 _DRAIN_TIMEOUT = 5
+#: Longest single wait on Windows, so a pending Ctrl+C is handled promptly.
+_SIGNAL_SLICE_SECONDS = 0.5
 
 
 def run_command(
@@ -35,13 +34,15 @@ def run_command(
     max_output_chars: int,
     *,
     cancel: CancelScope | None = None,
+    shell: str | ShellSpec = "auto",
 ) -> dict[str, Any]:
     """Execute ``command`` in ``cwd`` and return a structured result.
 
-    The process is started in a new session, so a timeout kills the whole process
-    group instead of leaving pipeline children running. Output captured before the
+    The process is the root of an owned tree (its own session on POSIX, a kill-on-close
+    Job Object on Windows), so a timeout kills the whole pipeline instead of leaving
+    children running. Output captured before the
     kill is returned, so the model can diagnose a half-finished run. When ``cancel``
-    is given the command's process group is registered with it, so a run stop kills
+    is given the command's process tree is registered with it, so a run stop kills
     the command while it is still blocked here; the result then reports
     ``cancelled``. The result always has a ``status`` of ``completed``, ``timeout``,
     ``cancelled`` or ``error``; only programming errors (for example a missing shell
@@ -49,18 +50,18 @@ def run_command(
     message, so this function never raises for an expected subprocess failure.
     """
     try:
-        process = subprocess.Popen(
-            [SHELL, "-c", command],
+        process = processes.spawn(
+            resolve_shell(shell).argv(command),
             cwd=str(cwd),
+            env=command_environment(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
-    # A stop that lands while this command runs kills its group, which unblocks
+    # A stop that lands while this command runs kills its tree, which unblocks
     # communicate() just like a timeout; registration after a cancel fires at once,
     # so a stop racing the start cannot let the command escape.
     unregister = (
@@ -68,14 +69,17 @@ def run_command(
     )
     timed_out = False
     try:
-        stdout_bytes, stderr_bytes = process.communicate(timeout=timeout)
+        stdout_bytes, stderr_bytes = _communicate(process, timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_process_group(process)
-        # The group is dead; a second communicate drains what arrived before the kill.
+        # The tree is dead; a second communicate drains what arrived before the kill.
         stdout_bytes, stderr_bytes = _drain(process)
     finally:
         unregister()
+        # Anything the command left running (a Windows descendant outliving the shell)
+        # is cleaned up here; a command meant to outlive the call belongs in ``job``.
+        processes.release(process)
 
     if cancel is not None and cancel.cancelled:
         return _bounded(
@@ -104,8 +108,27 @@ def run_command(
     )
 
 
+def _communicate(process: subprocess.Popen[bytes], timeout: float) -> tuple[bytes, bytes]:
+    """``communicate(timeout)``, in short slices on Windows.
+
+    A Windows ``communicate`` waits on reader threads with a lock wait that ignores
+    Ctrl+C, so one long wait would delay the CLI's graceful-stop handler until the
+    command's timeout. Retrying after ``TimeoutExpired`` loses no output.
+    """
+    if not processes.IS_WINDOWS:
+        return process.communicate(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        try:
+            return process.communicate(timeout=max(0.0, min(_SIGNAL_SLICE_SECONDS, remaining)))
+        except subprocess.TimeoutExpired:
+            if remaining <= _SIGNAL_SLICE_SECONDS:
+                raise
+
+
 def _kill_if_alive(process: subprocess.Popen[bytes]) -> None:
-    """Kill the process group unless the process already exited (a reaped pid may be reused)."""
+    """Kill the process tree unless the process already exited (a reaped pid may be reused)."""
     if process.poll() is None:
         _kill_process_group(process)
 
@@ -115,14 +138,8 @@ def _noop() -> None:
 
 
 def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
-    """SIGKILL the command's process group, falling back to the shell itself."""
-    try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            process.kill()
-        except OSError:
-            pass
+    """Kill the command's whole tree, falling back to the shell itself."""
+    processes.kill_tree(process)
 
 
 def _drain(process: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:

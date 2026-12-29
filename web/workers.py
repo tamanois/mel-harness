@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import select
-import signal
 import subprocess
 import sys
 import threading
@@ -23,7 +21,9 @@ from typing import Any
 
 from pydantic import SecretStr
 
+from core import processes
 from core.config import Settings
+from core.pipes import wait_readable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _READ_CHUNK = 65536
@@ -43,6 +43,10 @@ def build_worker_env(settings: Settings) -> dict[str, str]:
     Secrets are unwrapped here and travel only through the subprocess environment.
     """
     env = dict(os.environ)
+    if processes.IS_WINDOWS:
+        # The console code page is cp1252/OEM by default; the worker's files and
+        # pipes are UTF-8 on every platform.
+        env.setdefault("PYTHONUTF8", "1")
     for name, value in settings.model_dump().items():
         key = name.upper()
         if value is None:
@@ -61,7 +65,7 @@ def build_worker_env(settings: Settings) -> dict[str, str]:
 class AgentWorker:
     """One ``python -m web.worker`` subprocess, with buffered event fan-out."""
 
-    def __init__(self, proc: subprocess.Popen) -> None:
+    def __init__(self, proc: "processes.OwnedProcess | subprocess.Popen") -> None:
         self._proc = proc
         self._next_id = 1
         self._buffer = b""
@@ -80,7 +84,7 @@ class AgentWorker:
         inherited, missing ``.env``/overlay-resolved configuration.
         """
         argv = list(command) if command else [sys.executable, "-m", "web.worker"]
-        proc = subprocess.Popen(
+        proc = processes.spawn(
             argv,
             cwd=str(_REPO_ROOT),
             env=env,
@@ -89,10 +93,8 @@ class AgentWorker:
             # The worker logs to its file handler; stderr is crash noise.
             stderr=subprocess.DEVNULL,
             # Binary + unbuffered: this handle keeps its own buffer, so bytes
-            # already read are never hidden from select() by Python buffering.
+            # already read are never hidden from the readiness wait by Python buffering.
             bufsize=0,
-            # Signals reach the whole tree; teardown never orphans grandchildren.
-            start_new_session=True,
         )
         return cls(proc)
 
@@ -167,8 +169,7 @@ class AgentWorker:
             remaining = deadline - time.monotonic()
             # A dead process still has its kernel pipe buffer to give: only EOF
             # (an empty read) ends the stream, never poll() on the exit status.
-            ready, _, _ = select.select([stdout], [], [], max(0.0, remaining))
-            if not ready:
+            if not wait_readable(stdout, max(0.0, remaining)):
                 return
             chunk = stdout.read(_READ_CHUNK)
             if not chunk:
@@ -207,31 +208,18 @@ class AgentWorker:
     # ---------------------------------------------------------------- teardown
 
     def terminate(self, grace: float = 5.0) -> None:
-        """SIGTERM the process group, SIGKILL after ``grace``, always close streams."""
+        """Stop the worker's tree (SIGTERM, then SIGKILL after ``grace``), closing streams.
+
+        Windows ends the worker's job object at once, which also takes down every
+        command and MCP server the run started.
+        """
         proc = self._proc
         if proc.poll() is None:
-            if not self._signal_group(signal.SIGTERM):
-                proc.terminate()
-            try:
-                proc.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
-                if not self._signal_group(signal.SIGKILL):
-                    proc.kill()
-                try:
-                    proc.wait(timeout=grace)
-                except subprocess.TimeoutExpired:  # pragma: no cover - kernel-level
-                    pass
+            processes.terminate(proc, grace=grace, reap=grace)
+        processes.release(proc)
         for stream in (proc.stdin, proc.stdout):
             try:
                 if stream is not None:
                     stream.close()
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
-
-    def _signal_group(self, sig: int) -> bool:
-        """Signal the child's whole process group; False when it cannot be resolved."""
-        try:
-            os.killpg(os.getpgid(self._proc.pid), sig)
-            return True
-        except (AttributeError, OSError):
-            return False

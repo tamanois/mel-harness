@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import io
+import sys
 import unittest
 from unittest import mock
 
 from core import prompt
 
 
-class CanTimeOutTests(unittest.TestCase):
+class _PosixPromptCase(unittest.TestCase):
+    """The ``select``-based path, forced on so it is exercised on Windows too."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.object(prompt, "_WINDOWS", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class CanTimeOutTests(_PosixPromptCase):
     def test_a_pollable_stdin_reports_true(self) -> None:
         with mock.patch.object(prompt.select, "select", return_value=([], [], [])):
             self.assertTrue(prompt.can_time_out())
@@ -21,7 +31,7 @@ class CanTimeOutTests(unittest.TestCase):
                 self.assertFalse(prompt.can_time_out())
 
 
-class ReadLineTests(unittest.TestCase):
+class ReadLineTests(_PosixPromptCase):
     def _read(self, timeout: int, ready: bool, stdin: io.StringIO) -> str | None:
         handles = [prompt.sys.stdin] if ready else []
         with mock.patch.object(prompt.sys, "stdin", stdin), \
@@ -51,6 +61,62 @@ class ReadLineTests(unittest.TestCase):
                 mock.patch.object(prompt.select, "select", side_effect=OSError("gone")):
             with self.assertRaises(OSError):
                 prompt.read_line(30)
+
+
+class _FakeConsole:
+    """Stands in for ``msvcrt``: a queue of keystrokes."""
+
+    def __init__(self, keys: str) -> None:
+        self.keys = list(keys)
+
+    def kbhit(self) -> bool:
+        return bool(self.keys)
+
+    def getwch(self) -> str:
+        return self.keys.pop(0)
+
+
+class WindowsConsoleTests(unittest.TestCase):
+    """The console path, driven through a fake ``msvcrt`` so it runs on any platform."""
+
+    def _read(self, keys: str, timeout: int = 30) -> str | None:
+        console = _FakeConsole(keys)
+        with mock.patch.dict(sys.modules, {"msvcrt": console}), \
+                mock.patch.object(prompt, "_WINDOWS", True), \
+                mock.patch.object(prompt.sys, "stdout", io.StringIO()):
+            return prompt.read_line(timeout)
+
+    def test_a_typed_line_is_returned_with_its_newline(self) -> None:
+        self.assertEqual(self._read("yes\r"), "yes\n")
+
+    def test_backspace_edits_the_line(self) -> None:
+        self.assertEqual(self._read("ab\bc\r"), "ac\n")
+
+    def test_arrow_keys_are_ignored(self) -> None:
+        self.assertEqual(self._read("y\xe0Hn\r"), "yn\n")
+
+    def test_ctrl_c_interrupts(self) -> None:
+        with self.assertRaises(KeyboardInterrupt):
+            self._read("a\x03")
+
+    def test_ctrl_z_on_an_empty_line_is_end_of_input(self) -> None:
+        self.assertEqual(self._read("\x1a"), "")
+
+    def test_silence_expires_to_none(self) -> None:
+        console = _FakeConsole("")
+        with mock.patch.dict(sys.modules, {"msvcrt": console}), \
+                mock.patch.object(prompt, "_WINDOWS", True), \
+                mock.patch.object(prompt.time, "monotonic", side_effect=[0.0, 99.0]):
+            self.assertIsNone(prompt.read_line(30))
+
+    def test_only_a_console_stdin_can_time_out(self) -> None:
+        stdin = mock.Mock()
+        with mock.patch.object(prompt, "_WINDOWS", True), \
+                mock.patch.object(prompt.sys, "stdin", stdin):
+            stdin.isatty.return_value = True
+            self.assertTrue(prompt.can_time_out())
+            stdin.isatty.return_value = False
+            self.assertFalse(prompt.can_time_out())
 
 
 if __name__ == "__main__":

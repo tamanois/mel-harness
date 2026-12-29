@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import json
 import os
-import select
-import signal
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core import processes
 from core.cancel import CancelScope
+from core.pipes import wait_readable
 
 PROTOCOL_VERSION = "2024-11-05"
 _READ_CHUNK = 65536
@@ -37,12 +37,13 @@ class McpClient:
         timeout: float = 120.0,
         cwd: str | Path | None = None,
         cancel: CancelScope | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._timeout = timeout
         self._next_id = 1
         self._buffer = b""
         self._unregister: Callable[[], None] | None = None
-        self._proc = subprocess.Popen(
+        self._proc = processes.spawn(
             list(command),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -50,10 +51,10 @@ class McpClient:
             # ~64 KiB and blocks the server.
             stderr=subprocess.DEVNULL,
             cwd=str(cwd) if cwd is not None else None,
+            env={**os.environ, **env} if env else None,
             # Binary + unbuffered: this client keeps its own buffer, so bytes
-            # already read are never hidden from select() by Python buffering.
+            # already read are never hidden from the readiness wait by Python buffering.
             bufsize=0,
-            start_new_session=True,
         )
         try:
             self._initialize()
@@ -79,8 +80,7 @@ class McpClient:
             if remaining <= 0:
                 raise McpError(f"MCP server did not answer within {self._timeout}s")
             assert self._proc.stdout is not None
-            ready, _, _ = select.select([self._proc.stdout], [], [], remaining)
-            if not ready:
+            if not wait_readable(self._proc.stdout, remaining):
                 raise McpError(f"MCP server did not answer within {self._timeout}s")
             chunk = self._proc.stdout.read(_READ_CHUNK)
             if not chunk:
@@ -142,19 +142,6 @@ class McpClient:
             raise McpError(f"tools/call {name} failed: {result['error']}")
         return result.get("result", {})
 
-    def _signal_group(self, sig: int) -> bool:
-        """Signal the child's whole process group; False when it cannot be resolved.
-
-        The browser is a grandchild of ``npx`` -> node -> Chromium, so terminating
-        only the direct child can leave browsers behind. Signalling the group (the
-        child is a session leader via ``start_new_session=True``) reaps them too.
-        """
-        try:
-            os.killpg(os.getpgid(self._proc.pid), sig)
-            return True
-        except (AttributeError, OSError):
-            return False
-
     def _close_streams(self) -> None:
         for stream in (self._proc.stdin, self._proc.stdout):
             try:
@@ -164,14 +151,15 @@ class McpClient:
                 pass
 
     def _kill_now(self) -> None:
-        """Kill the server's process group without waiting (the cancel callback)."""
+        """Kill the server's whole tree without waiting (the cancel callback).
+
+        The browser is a grandchild of ``npx`` -> node -> Chromium, so killing only
+        the direct child can leave browsers behind; the tree (process group or job
+        object) reaps them too.
+        """
         if self._proc.poll() is not None:
             return
-        if not self._signal_group(signal.SIGKILL):
-            try:
-                self._proc.kill()
-            except OSError:
-                pass
+        processes.kill_tree(self._proc)
         self._close_streams()
 
     def close(self) -> None:
@@ -180,12 +168,6 @@ class McpClient:
             unregister, self._unregister = self._unregister, None
             unregister()
         if self._proc.poll() is None:
-            if not self._signal_group(signal.SIGTERM):
-                self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if not self._signal_group(signal.SIGKILL):
-                    self._proc.kill()
-                self._proc.wait(timeout=5)
+            processes.terminate(self._proc, grace=5, reap=5)
+        processes.release(self._proc)
         self._close_streams()

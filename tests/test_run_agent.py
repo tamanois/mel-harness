@@ -873,7 +873,7 @@ class SkillsWiringTests(unittest.TestCase):
     """The skills library wiring: executor tools, the author guard and the gate."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.agent_dir = Path(self._tmp.name) / "agent_dir"
 
@@ -1625,7 +1625,7 @@ class PlanPhaseTests(unittest.TestCase):
             if status is RunStatus.COMPLETED and file_text is not None:
                 path = self.agent_dir / session.plan_target
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(file_text, encoding="utf-8")
+                path.write_bytes(file_text.encode("utf-8"))
             return RunResult(status=status, text=answer, elapsed_ms=1200.0)
 
         session.send.side_effect = send
@@ -3593,9 +3593,18 @@ class GoalResolutionTests(unittest.TestCase):
     def test_inline_goal_is_returned(self) -> None:
         self.assertEqual(run_agent._resolve_goal(_settings(llm_agent_goal="do it")), "do it")
 
+    def test_a_windows_goal_file_loses_its_carriage_returns(self) -> None:
+        path = self.root / "brief.md"
+        path.write_bytes(b"# Brief\r\n\r\nDo the thing.\r\n")
+
+        self.assertEqual(
+            run_agent._resolve_goal(_settings(llm_agent_goal_file=str(path))),
+            "# Brief\n\nDo the thing.",
+        )
+
     def test_goal_file_is_read_and_stripped(self) -> None:
         path = self.root / "brief.md"
-        path.write_text("# Brief\n\nDo the thing.\n", encoding="utf-8")
+        path.write_bytes(b"# Brief\n\nDo the thing.\n")
 
         self.assertEqual(
             run_agent._resolve_goal(_settings(llm_agent_goal_file=str(path))),

@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import secrets
-import shutil
+
 import sys
 import threading
 import time
@@ -41,6 +41,8 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import bootstrap  # noqa: E402,F401  (must precede every litellm import)
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -49,8 +51,9 @@ from pydantic import BaseModel
 
 from agents import checkpoint
 from agents.tasks import RUNTIME_DIR, RUNS_DIR, STORAGE_DIR, TASKS_DIR
-from core import run_log
+from core import fsutil, run_log
 from core.config import Settings
+from core.stdio import use_utf8_streams
 from tools.execution.jobs import JOBS_DIR, JobRegistry
 from tools.files.checklist import checklist_progress
 from tools.files.service import FileTools
@@ -617,7 +620,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             record.worker.terminate()
         _sweep_stale_jobs(current, task_id)
         try:
-            shutil.rmtree(task_dir)
+            fsutil.rmtree(task_dir)
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"could not delete task: {exc}") from exc
         return {"ok": True, "task_id": task_id, "stopped_runs": len(doomed)}
@@ -1192,6 +1195,7 @@ def serve(host: str = "", port: int = 0) -> None:
     """Run the server on the configured ``web_host``/``web_port`` (CLI override allowed)."""
     import uvicorn
 
+    use_utf8_streams()
     settings = settings_store.apply_overlay(Settings())
     bind_host = host or settings.web_host
     bind_port = port or settings.web_port

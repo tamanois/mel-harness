@@ -72,8 +72,8 @@ class _PhaseRunnerCase(unittest.TestCase):
         plans = Path(layout.storage) / "plans"
         plans.mkdir(parents=True, exist_ok=True)
         body = "## Steps\n- [ ] first step\n- [ ] second step\n"
-        (plans / "plan-2026-01-01-0000-fixture.md").write_text(body, encoding="utf-8")
-        (plans / "plan-2026-01-01-0000-fixture.state.md").write_text(body, encoding="utf-8")
+        (plans / "plan-2026-01-01-0000-fixture.md").write_bytes(body.encode("utf-8"))
+        (plans / "plan-2026-01-01-0000-fixture.state.md").write_bytes(body.encode("utf-8"))
         return bind_plan_to_manifest(layout, PLAN_PATH, STATE_PATH)
 
     def _wait_for_card(self) -> dict[str, Any]:

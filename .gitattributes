@@ -1,0 +1,15 @@
+# Keep one line-ending convention in the repository so a Windows checkout and a
+# Linux checkout produce identical bytes (tests compare exact file contents).
+* text=auto eol=lf
+
+# Windows scripts must keep CRLF to run under cmd.exe and Windows PowerShell.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary

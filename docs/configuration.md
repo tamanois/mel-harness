@@ -16,6 +16,7 @@ The settings you will actually touch:
 | `LLM_AGENT_ACCESS_MODE` | `full` | `full` reaches the whole filesystem; `limited` sandboxes file tools |
 | `LLM_AGENT_WORKSPACE` | mode default | `~/mel-workspace`, or `.agent-dir/shared-workspace` in `limited` mode |
 | `LLM_AGENT_EXEC_MODE` | `review` | `disabled`, `manual`, `review`, `permissive`, `dangerous` |
+| `LLM_AGENT_EXEC_SHELL` | `auto` | the shell commands run in: `auto` (PowerShell 7, then Windows PowerShell 5.1 on Windows; `/bin/bash` elsewhere), `bash`, `pwsh`, `powershell`, or a path |
 | `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto` (+ `existing` via env/CLI); `only`/`auto` also revise an existing task's plan from the conversation and new goal |
 | `LLM_AGENT_PLAN_INTERACTIVE` | `true` | ask clarifying questions after the planner drafts or revises a plan, then replan once |
 | `LLM_AGENT_PLAN_HISTORY_CHARS` | `24000` | prior conversation characters shown to the planner when revising a plan |
@@ -58,6 +59,21 @@ autonomous:
 
 `review` is the default in both access modes. `permissive` and `dangerous` warn at startup. The
 subprocess keeps your permissions either way — this is authorization, not isolation.
+
+Commands run in the shell chosen by `llm_agent_exec_shell`: `/bin/bash -c` on Linux and macOS, and
+on Windows PowerShell 7 (`pwsh`) when it is installed, otherwise Windows PowerShell 5.1. The
+model is told which shell it has, and the command reviewer judges each command in that dialect.
+`bash` on Windows means Git Bash (never the WSL launcher). A shell you name explicitly is never
+replaced by another: if it is missing, the exec tools are withheld and a warning says why. The
+exit code of a PowerShell command is the status of its last statement, as with bash.
+Privilege escalation (`sudo`, `doas`, `pkexec`, `su`, `runas`, `gsudo`, `psexec`,
+`Start-Process -Verb RunAs`) is refused in every mode.
+
+A foreground command, a background job, an MCP server and a web worker each run as the root of an
+owned process tree — its own session on POSIX, a kill-on-close Job Object on Windows — so a
+timeout, a stop or the harness exiting ends everything they started. On Windows a command that
+spawns a detached process is therefore cleaned up when the call returns; use `job` for anything
+meant to keep running.
 
 ## Logging
 

@@ -3,6 +3,47 @@
 Notable changes to Mel-harness, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Native Windows support** (10/11, no WSL) for the CLI, web UI, browser tools and
+  `computer_use`; Linux and macOS behavior is unchanged and both run in CI.
+- `LLM_AGENT_EXEC_SHELL` (`auto` | `bash` | `pwsh` | `powershell` | path): commands run in
+  PowerShell 7, then Windows PowerShell 5.1 on Windows (Git Bash opt-in) and `/bin/bash`
+  elsewhere. The tool descriptions and the command reviewer name the shell and its dialect; a
+  PowerShell command's exit code is the status of its last statement (`tools/execution/shell.py`).
+- `core/processes.py` + `core/winproc.py`: one process API for POSIX sessions and Windows
+  kill-on-close Job Objects (ctypes, no new dependency). Commands, jobs, MCP servers and web workers
+  stop with their whole tree, including the browser an MCP server starts.
+- `core/pipes.py::wait_readable` (`PeekNamedPipe` on Windows), a Windows console timed prompt in
+  `core/prompt.py`, `core/fsutil.py` (bounded retry for `os.replace`, read-only-tolerant
+  `rmtree`) and `core/stdio.py` (UTF-8 console streams for the CLI entry points).
+- `cli/setup.py`: cross-platform setup (venv, dependencies, `.env`, `--browsers`, `--cua`,
+  `--webui`, or one `--step`, including the Cua Driver installer and `doctor`). The Makefile now
+  only calls it, so every target also works on Windows with GNU make.
+  `.gitattributes` keeps line endings identical across platforms.
+- CI runs the Python suite on `ubuntu-latest` and `windows-latest`.
+- `core/bootstrap.py`: the CLI and web entry points default `LITELLM_LOCAL_MODEL_COST_MAP=True`
+  (litellm's bundled price map) before litellm is imported, which removes the slow, noisy remote
+  download behind TLS-intercepting proxies. An explicit value in the environment wins; the library
+  itself never sets it. **Behavior change on every platform:** model prices are no longer fetched
+  live at startup; set `LITELLM_LOCAL_MODEL_COST_MAP=False` to restore that.
+
+### Changed
+
+- MCP launcher commands are parsed per platform (`NAME=value` prefixes become environment
+  variables where there is no `env` program; `npx` resolves to `npx.cmd`).
+- Confined file paths reject Windows-only aliases (drive-relative, device, stream and trailing-dot
+  names); `.task\…` and `.TASK/…` route to task storage; directory junctions are treated like
+  symlinks.
+- Windows privilege-escalation forms (`runas`, `gsudo`, `psexec`, `-Verb RunAs`) are refused like
+  `sudo`.
+- A goal file saved with CRLF line endings is normalized to `\n`.
+- The dependency page and install hints use the platform's Playwright cache and interpreter paths.
+- `webui/package-lock.json` now lists every platform's optional binaries, so `npm ci` works on
+  Windows.
+
 ## [0.3.0] - 2026-12-29
 
 Full comparison: [`0.2.0...0.3.0`](https://github.com/tamanois/mel-harness/compare/0.2.0...0.3.0).

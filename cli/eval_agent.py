@@ -19,12 +19,15 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import bootstrap  # noqa: E402,F401  (must precede every litellm import)
+
 from agents import RunStatus  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.tasks import bind_workspace, resolve_task, runtime_relative  # noqa: E402
 from cli.run_agent import build_session  # noqa: E402
 from core.config import Settings  # noqa: E402
 from core.logging_setup import configure_logging  # noqa: E402
+from core.stdio import use_utf8_streams  # noqa: E402
 from tools.files.paths import PathSandbox  # noqa: E402
 
 
@@ -106,6 +109,7 @@ def _summarize(name: str, samples: list[Sample]) -> str:
 
 
 def main() -> int:
+    use_utf8_streams()
     parser = argparse.ArgumentParser(description="Compare agent memory/context configurations.")
     parser.add_argument("--goal", required=True, help="Task to run repeatedly.")
     parser.add_argument("--runs", type=int, default=3, help="Trials per variant.")

@@ -42,11 +42,19 @@ jobs:
               - '.github/workflows/ci.yml'
 
   python:
-    name: Python tests (agent + web API)
+    name: Python tests (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      # litellm fetches its model-price map on import; use the bundled copy offline.
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      PYTHONUTF8: "1"
 
     steps:
       - name: Checkout repository
@@ -58,24 +66,24 @@ jobs:
           python-version: "3.10"
           cache: pip
 
+      # The venv interpreter is called directly (no activation), so the same steps
+      # work on Linux and on Windows, where the layout is .venv/Scripts/python.exe.
       - name: Install dependencies
+        shell: bash
         run: |
           python -m venv .venv
-          . .venv/bin/activate
-          pip install --upgrade pip setuptools wheel
-          pip install -r requirements.txt
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv/Scripts/python.exe; else PY=.venv/bin/python; fi
+          echo "VENV_PY=$PY" >> "$GITHUB_ENV"
+          "$PY" -m pip install --upgrade pip setuptools wheel
+          "$PY" -m pip install -r requirements.txt
 
-      - name: Verify every Python file compiles (build check)
-        run: |
-          . .venv/bin/activate
-          echo "=== compileall — all .py files in the tree ==="
-          python -m compileall -q . 2>&1 || { echo "Compilation failed"; exit 1; }
+      - name: Verify the source compiles (build check)
+        shell: bash
+        run: '"$VENV_PY" -m compileall -q main.py agents cli client core demo scripts tools web tests'
 
       - name: Run unit tests (includes web API)
-        run: |
-          . .venv/bin/activate
-          echo "=== unittest discover ==="
-          python -m unittest discover -s tests -v 2>&1
+        shell: bash
+        run: '"$VENV_PY" -m unittest discover -s tests -v'
 
   frontend:
     name: Frontend tests (webui)

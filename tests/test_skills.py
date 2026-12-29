@@ -6,7 +6,6 @@ import hashlib
 import os
 import shutil
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -133,7 +132,7 @@ class FakeRunResult:
 
 class SkillStoreTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "skills"
 
@@ -330,7 +329,7 @@ class SkillStoreTests(unittest.TestCase):
 
 class SkillsToolTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "skills"
         _write_skill(self.root, "alpha", name="alpha")
@@ -356,7 +355,7 @@ class SkillsToolTests(unittest.TestCase):
 
 class SaveSkillToolTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "skills"
         self.store = _store(self.root)

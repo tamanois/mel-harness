@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -71,6 +70,41 @@ class CommandBinaryTests(unittest.TestCase):
 
     def test_empty_has_no_binary(self):
         self.assertEqual(dependencies.command_binary(""), "")
+
+
+class PlatformHintTests(unittest.TestCase):
+    def test_the_playwright_cache_follows_the_platform(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\Users\x\AppData\Local"}), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+            with mock.patch.object(dependencies.sys, "platform", "win32"):
+                self.assertEqual(
+                    dependencies._playwright_cache(),
+                    Path(r"C:\Users\x\AppData\Local") / "ms-playwright",
+                )
+            with mock.patch.object(dependencies.sys, "platform", "darwin"):
+                self.assertEqual(
+                    dependencies._playwright_cache(),
+                    Path.home() / "Library" / "Caches" / "ms-playwright",
+                )
+            with mock.patch.object(dependencies.sys, "platform", "linux"):
+                self.assertEqual(
+                    dependencies._playwright_cache(), Path.home() / ".cache" / "ms-playwright"
+                )
+
+    def test_an_explicit_browsers_path_wins_everywhere(self):
+        with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": "/opt/browsers"}):
+            for platform in ("win32", "linux"):
+                with mock.patch.object(dependencies.sys, "platform", platform):
+                    self.assertEqual(dependencies._playwright_cache(), Path("/opt/browsers"))
+
+    def test_install_hints_name_the_platforms_interpreter_and_cua_installer(self):
+        with mock.patch.object(dependencies.sys, "platform", "win32"):
+            self.assertEqual(dependencies._venv_python(), ".venv\\Scripts\\python.exe")
+            self.assertIn("install.ps1", dependencies._cua_install_hint())
+        with mock.patch.object(dependencies.sys, "platform", "linux"):
+            self.assertEqual(dependencies._venv_python(), ".venv/bin/python")
+            self.assertEqual(dependencies._cua_install_hint(), "make cua")
 
 
 class ProbeTests(unittest.TestCase):
@@ -227,10 +261,10 @@ class InstallJobTests(unittest.TestCase):
         self.fail("job never finished")
 
     def test_a_successful_job_reports_ok_and_keeps_its_output(self):
-        script = "printf 'installed things\\n'"
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["echo-test"] = dependencies.ActionSpec(
-                "echo-test", "Echo", "test", ("/bin/sh", "-c", script)
+                "echo-test", "Echo", "test",
+                (sys.executable, "-c", "print('installed things')"),
             )
             job, error = self.manager.start(_settings(self.agent_dir), "echo-test")
             self.assertEqual(error, "")
@@ -242,7 +276,8 @@ class InstallJobTests(unittest.TestCase):
     def test_a_failing_command_reports_failed(self):
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["fail-test"] = dependencies.ActionSpec(
-                "fail-test", "Fail", "test", ("/bin/sh", "-c", "exit 3")
+                "fail-test", "Fail", "test",
+                (sys.executable, "-c", "import sys; sys.exit(3)"),
             )
             job, error = self.manager.start(_settings(self.agent_dir), "fail-test")
             self.assertEqual(error, "")
@@ -251,11 +286,10 @@ class InstallJobTests(unittest.TestCase):
         self.assertEqual(snapshot["exit_code"], 3)
 
     def test_a_second_job_is_refused_while_one_runs(self):
-        release = threading.Event()
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["slow-test"] = dependencies.ActionSpec(
                 "slow-test", "Slow", "test",
-                ("sleep", "30"),
+                (sys.executable, "-c", "import time; time.sleep(30)"),
             )
             job, error = self.manager.start(_settings(self.agent_dir), "slow-test")
             self.assertEqual(error, "")
@@ -270,8 +304,8 @@ class InstallJobTests(unittest.TestCase):
         with mock.patch.dict(dependencies.ACTIONS):
             dependencies.ACTIONS["hang-test"] = dependencies.ActionSpec(
                 "hang-test", "Hang", "test",
-                ("sleep", "60"),
-                timeout=0.15,
+                (sys.executable, "-c", "import time; time.sleep(60)"),
+                timeout=0.5,
             )
             job, error = self.manager.start(_settings(self.agent_dir), "hang-test")
             self.assertEqual(error, "")

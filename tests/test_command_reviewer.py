@@ -283,6 +283,23 @@ class CommandReviewerAgentTests(unittest.TestCase):
 
 
 class CommandReviewPromptTests(unittest.TestCase):
+    def test_the_prompt_names_the_shell_and_adds_powershell_notes_only_for_powershell(self) -> None:
+        powershell = build_command_review_prompt(
+            "goal",
+            {"command": "Remove-Item -Recurse x", "shell": "pwsh", "shell_dialect": "powershell"},
+        )
+        bash = build_command_review_prompt(
+            "goal", {"command": "rm -r x", "shell": "bash", "shell_dialect": "bash"}
+        )
+        bare = build_command_review_prompt("goal", {"command": "ls"})
+
+        self.assertIn("pwsh (dialect: powershell)", powershell)
+        self.assertIn("PowerShell notes", powershell)
+        self.assertIn("Invoke-Expression", powershell)
+        self.assertIn("bash (dialect: bash)", bash)
+        self.assertNotIn("PowerShell notes", bash)
+        self.assertNotIn("Execution shell", bare)
+
     def test_the_prompt_explains_workspace_relative_paths_when_files_are_readable(self) -> None:
         text = build_command_review_prompt(
             "goal", {"command": "python3 solver.py", "cwd": "."}, read_files=True

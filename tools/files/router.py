@@ -9,14 +9,17 @@ before, and the model only ever sees logical paths.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from tools.files.paths import FullSandbox, PathSandbox
+from tools.files.paths import FullSandbox, PathSandbox, is_link
 
 #: Reserved logical prefix that addresses the active task's storage.
 TASK_PREFIX = ".task"
+
+_WINDOWS = os.name == "nt"
 
 
 class RoutedSandbox:
@@ -50,6 +53,14 @@ class RoutedSandbox:
             raise ValueError("path must be a non-empty string")
         if "\x00" in raw_path:
             raise ValueError("path must not contain NUL bytes")
+        if _WINDOWS:
+            # Windows accepts both separators and is case-insensitive, so ``.task\x``
+            # and ``.TASK/x`` must reach the same storage as ``.task/x``, not a
+            # look-alike folder in the workspace.
+            first, _, remainder = raw_path.replace("\\", "/").partition("/")
+            if first.casefold() == TASK_PREFIX:
+                return self.task, (remainder.lstrip("/") or ".")
+            return self.workspace, raw_path
         if raw_path == TASK_PREFIX or raw_path.startswith(TASK_PREFIX + "/"):
             sub = raw_path[len(TASK_PREFIX):].lstrip("/")
             return self.task, (sub or ".")
@@ -90,7 +101,7 @@ class RoutedSandbox:
     def entry(self, path: Path) -> dict[str, Any]:
         """Describe one directory entry without following symlinks."""
         relative = self.relative(path)
-        if path.is_symlink():
+        if is_link(path):
             entry_type = "symlink"
         elif path.is_dir():
             entry_type = "directory"

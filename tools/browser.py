@@ -13,7 +13,6 @@ import atexit
 import base64
 import copy
 import logging
-import shlex
 import shutil
 import time
 from collections.abc import Callable
@@ -21,6 +20,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
+from core import processes
 from core.cancel import CancelScope
 from tools.mcp import McpClient
 from tools.spec import ToolSet, ToolSpec
@@ -82,7 +82,9 @@ def browser_tools(
     if not command:
         return ToolSet()
 
-    argv = shlex.split(command)
+    argv, env = processes.split_command(command)
+    if not argv:
+        return ToolSet()
     if headless:
         argv.append("--headless")
     cacheable = _client_factory is None
@@ -96,6 +98,8 @@ def browser_tools(
         client, tools = cached
     else:
         kwargs: dict[str, Any] = {"timeout": timeout}
+        if env:
+            kwargs["env"] = env
         if cwd is not None:
             # The server resolves relative output paths against its cwd; keep them
             # inside the agent workspace instead of the repository root.

@@ -7,6 +7,7 @@ import io
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,11 +20,16 @@ from unittest import mock
 from client import llm_client as llm_client_module
 from client.llm_client import LLMClient
 from core import prompt as prompt_io
+from core import processes
 from core.cancel import CancelScope
 from tests import support
 from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
 from tools.execution import authorization, executor
+from tools.execution.shell import ShellSpec
 from tools.files.paths import FullSandbox, PathSandbox
+
+#: A fixed shell spec so mocked-``Popen`` tests assert one argv on every platform.
+_BASH = ShellSpec("/bin/bash", "bash", "bash")
 
 
 def _popen(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock:
@@ -37,6 +43,7 @@ def _popen(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock
 
 class ExecHandlerTests(unittest.TestCase):
     def setUp(self) -> None:
+        support.fake_job_objects(self)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -70,6 +77,7 @@ class ExecHandlerTests(unittest.TestCase):
             _command_reviewer=reviewer,
             _prompt=prompt,
             _narration=lambda: narration,
+            _shell=_BASH,
         )
 
     # --- manual mode ---------------------------------------------------
@@ -88,7 +96,10 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(popen.call_args.args[0], ["/bin/bash", "-c", "echo hi"])
         self.assertEqual(popen.call_args.kwargs["cwd"], str(self.root))
         self.assertIs(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        if support.IS_WINDOWS:
+            self.assertTrue(popen.call_args.kwargs["creationflags"] & 0x00000200)
+        else:
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
     def test_manual_denied_does_not_execute(self) -> None:
         with mock.patch.object(executor.subprocess, "Popen") as popen:
@@ -157,7 +168,7 @@ class ExecHandlerTests(unittest.TestCase):
         stdin.readline.return_value = "y\n"
         with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
             prompt_io.select, "select", return_value=([stdin], [], [])
-        ), redirect_stdout(out):
+        ), mock.patch.object(prompt_io, "_WINDOWS", False), redirect_stdout(out):
             outcome = authorization.prompt_approval(
                 {
                     "command": "python3 solver.py",
@@ -409,7 +420,7 @@ class ExecHandlerTests(unittest.TestCase):
         stdin.readline.return_value = "n\n"
         with mock.patch.object(authorization.sys, "stdin", stdin), mock.patch.object(
             prompt_io.select, "select", return_value=([stdin], [], [])
-        ), redirect_stdout(out):
+        ), mock.patch.object(prompt_io, "_WINDOWS", False), redirect_stdout(out):
             outcome = authorization.prompt_approval(
                 {
                     "command": "rm -rf build",
@@ -467,6 +478,46 @@ class ExecHandlerTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "completed")
 
+    def test_windows_escalation_forms_are_blocked(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("a blocked command must not ask the user")
+
+        for command in (
+            "runas /user:Administrator cmd",
+            "gsudo whoami",
+            "Start-Process cmd -Verb RunAs",
+            "psexec -s cmd",
+        ):
+            with self.subTest(command=command), mock.patch.object(
+                executor.subprocess, "Popen"
+            ) as popen:
+                result = self._call(command=command, mode="dangerous", prompt=prompt)
+
+            popen.assert_not_called()
+            self.assertEqual(result["reason"], "privilege_escalation_blocked")
+
+    def test_a_windows_look_alike_is_not_escalation(self) -> None:
+        for command in ("Get-ChildItem C:\\runasdata", "Write-Output 'psexecutive'"):
+            with self.subTest(command=command), mock.patch.object(
+                executor.subprocess, "Popen", return_value=_popen(b"ok")
+            ):
+                result = self._call(command=command, mode="dangerous")
+
+            self.assertEqual(result["status"], "completed")
+
+    def test_the_reviewer_is_told_which_shell_it_is_judging(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def reviewer(request: dict[str, Any]) -> dict[str, Any]:
+            seen.append(dict(request))
+            return {"risk": "SAFE", "justification": "fine"}
+
+        with mock.patch.object(executor.subprocess, "Popen", return_value=_popen(b"ok")):
+            self._call(mode="review", reviewer=reviewer)
+
+        self.assertEqual(seen[0]["shell"], "bash")
+        self.assertEqual(seen[0]["shell_dialect"], "bash")
+
     # --- validation and execution outcomes -----------------------------
 
     def test_cwd_escape_is_rejected(self) -> None:
@@ -493,6 +544,7 @@ class ExecHandlerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._call(command="echo \x00", prompt=lambda request, timeout: "approved")
 
+    @unittest.skipIf(support.IS_WINDOWS, "POSIX process groups")
     def test_execution_timeout_is_reported(self) -> None:
         process = mock.Mock()
         process.pid = 4321
@@ -502,8 +554,8 @@ class ExecHandlerTests(unittest.TestCase):
             (b"partial", b""),
         ]
         with mock.patch.object(executor.subprocess, "Popen", return_value=process), \
-            mock.patch.object(executor.os, "getpgid", return_value=4321) as getpgid, \
-            mock.patch.object(executor.os, "killpg") as killpg:
+            mock.patch.object(processes.os, "getpgid", return_value=4321) as getpgid, \
+            mock.patch.object(processes.os, "killpg") as killpg:
             result = self._call(timeout=5, prompt=lambda request, timeout: "approved")
 
         self.assertEqual(result["status"], "timeout")
@@ -511,6 +563,24 @@ class ExecHandlerTests(unittest.TestCase):
         self.assertEqual(result["stdout"], "partial")
         getpgid.assert_called_once_with(4321)
         killpg.assert_called_once_with(4321, signal.SIGKILL)
+
+    @unittest.skipUnless(support.IS_WINDOWS, "Windows job objects")
+    def test_execution_timeout_terminates_the_job(self) -> None:
+        process = mock.Mock()
+        process.pid = 4321
+        process.returncode = None
+        process.communicate.side_effect = [
+            subprocess.TimeoutExpired(cmd=["powershell"], timeout=5),
+            (b"partial", b""),
+        ]
+        with mock.patch.object(executor.subprocess, "Popen", return_value=process), \
+            mock.patch.object(executor, "_SIGNAL_SLICE_SECONDS", 100), \
+            mock.patch("core.processes.kill_tree") as kill_tree:
+            result = self._call(timeout=5, prompt=lambda request, timeout: "approved")
+
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["stdout"], "partial")
+        kill_tree.assert_called_once()
 
     def test_output_is_truncated(self) -> None:
         with mock.patch.object(
@@ -562,7 +632,7 @@ class ToolsetTests(unittest.TestCase):
             prompt=lambda request, timeout: "denied",
         )
 
-        self.assertEqual(toolset.schemas, [EXEC_TOOL])
+        self.assertEqual([schema["function"]["name"] for schema in toolset.schemas], ["exec_command"])
         result = toolset.handlers["exec_command"](command="echo hi", purpose="test")
         self.assertEqual(result["status"], "rejected")
         self.assertEqual(result["reason"], "user_denied")
@@ -585,8 +655,38 @@ class ToolsetTests(unittest.TestCase):
             jobs=registry,
         )
 
-        self.assertEqual(toolset.schemas, [EXEC_TOOL, JOB_TOOL])
+        self.assertEqual(
+            [schema["function"]["name"] for schema in toolset.schemas], ["exec_command", "job"]
+        )
         self.assertEqual(set(toolset.handlers), {"exec_command", "job"})
+
+    def test_the_command_description_names_the_shell(self) -> None:
+        for shell, expected in (
+            (_BASH, "bash -c"),
+            (ShellSpec("pwsh.exe", "powershell", "pwsh"), "PowerShell syntax"),
+        ):
+            toolset = exec_tools(
+                "manual",
+                sandbox=self.sandbox,
+                default_timeout=10,
+                approval_timeout=300,
+                max_output_chars=1000,
+                shell=shell,
+            )
+            command = toolset.schemas[0]["function"]["parameters"]["properties"]["command"]
+            self.assertIn(expected, command["description"])
+
+    def test_an_unavailable_shell_offers_no_tools(self) -> None:
+        toolset = exec_tools(
+            "manual",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            shell="definitely-not-a-shell",
+        )
+
+        self.assertFalse(toolset)
 
     def test_job_start_authorizes_but_read_and_stop_do_not(self) -> None:
         registry = JobRegistry(Path(self._tmp.name))
@@ -767,14 +867,20 @@ class RunCommandCancelTests(unittest.TestCase):
 
         def run() -> None:
             result.update(
-                executor.run_command("sleep 30", self.root, 30, 1000, cancel=scope)
+                executor.run_command(
+                    support.python_command("import time; time.sleep(30)"),
+                    self.root,
+                    30,
+                    1000,
+                    cancel=scope,
+                )
             )
 
         thread = threading.Thread(target=run)
         thread.start()
-        time.sleep(0.05)
+        time.sleep(0.5)
         scope.cancel()
-        thread.join(5)
+        thread.join(10)
 
         self.assertFalse(thread.is_alive(), "the cancelled command was not killed")
         self.assertEqual(result.get("status"), "cancelled")
@@ -785,16 +891,69 @@ class RunCommandCancelTests(unittest.TestCase):
         scope.cancel()
 
         start = time.monotonic()
-        result = executor.run_command("sleep 30", self.root, 30, 1000, cancel=scope)
+        result = executor.run_command(
+            support.python_command("import time; time.sleep(30)"),
+            self.root,
+            30,
+            1000,
+            cancel=scope,
+        )
 
         self.assertEqual(result["status"], "cancelled")
-        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertLess(time.monotonic() - start, 5.0)
 
     def test_no_scope_keeps_the_completed_status(self) -> None:
-        result = executor.run_command("printf ok", self.root, 10, 1000)
+        result = executor.run_command("echo ok", self.root, 30, 1000)
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["stdout"], "ok")
+        self.assertEqual(result["stdout"].strip(), "ok")
+
+    def test_a_nonzero_exit_code_is_reported(self) -> None:
+        result = executor.run_command(
+            support.python_command("import sys; sys.exit(7)"), self.root, 30, 1000
+        )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["exit_code"], 7)
+
+    def test_a_timeout_kills_the_command_and_keeps_partial_output(self) -> None:
+        result = executor.run_command(
+            support.python_command(
+                "import sys, time; print('early', flush=True); time.sleep(30)"
+            ),
+            self.root,
+            2,
+            1000,
+        )
+
+        self.assertEqual(result["status"], "timeout")
+        self.assertIn("early", result["stdout"])
+
+    @unittest.skipUnless(support.IS_WINDOWS, "Windows job objects")
+    def test_a_timeout_also_kills_descendants_on_windows(self) -> None:
+        marker = self.root / "started.txt"
+        script = self.root / "descendant_marker_script.py"
+        script.write_text(
+            f"import time, pathlib\npathlib.Path(r'{marker}').write_text('x')\ntime.sleep(60)\n",
+            encoding="utf-8",
+        )
+        command = (
+            f"Start-Process -FilePath '{sys.executable}' "
+            f"-ArgumentList '\"{script}\"' -WindowStyle Hidden; Start-Sleep 60"
+        )
+        result = executor.run_command(command, self.root, 5, 1000)
+
+        self.assertEqual(result["status"], "timeout", result)
+        self.assertTrue(marker.exists(), "the descendant never started")
+        time.sleep(0.5)
+        probe = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_Process | Where-Object "
+             "{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*descendant_marker_script*' } "
+             "| Measure-Object).Count"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(probe.stdout.strip(), "0")
 
 
 class ExecSchemaTests(unittest.TestCase):

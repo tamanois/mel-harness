@@ -22,10 +22,13 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core import bootstrap  # noqa: E402,F401  (must precede every litellm import)
+
 from agents import Agent, ChatSession, RunStatus  # noqa: E402
 from cli.console import print_compaction_event  # noqa: E402
 from client.llm_client import LLMClient  # noqa: E402
 from core.config import Settings  # noqa: E402
+from core.stdio import use_utf8_streams  # noqa: E402
 from core.errors import LLMToolLoopError  # noqa: E402
 from tools.demo_weather import WEATHER_TOOL, get_weather  # noqa: E402
 from tools.web import GET_TIME_TOOL, get_time  # noqa: E402
@@ -90,6 +93,7 @@ def live_checks(settings: Settings) -> bool:
 
 
 def main() -> int:
+    use_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="run offline checks only; no network")
     args = parser.parse_args()

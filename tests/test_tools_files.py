@@ -28,6 +28,7 @@ from tools.files.checklist import (  # noqa: E402
 from tools.files.paths import MAX_WRITE_BYTES, PathSandbox  # noqa: E402
 from tools.files.plan import UPDATE_PLAN_TOOL, plan_tool, update_plan  # noqa: E402
 from tools.files.router import RoutedSandbox  # noqa: E402
+from tests import support  # noqa: E402
 
 
 class FileToolsTests(unittest.TestCase):
@@ -41,13 +42,13 @@ class FileToolsTests(unittest.TestCase):
     def _write(self, relative: str, text: str) -> Path:
         path = self.files.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text.encode("utf-8"))
         return path
 
     def _link(self, target: str | Path, relative: str) -> Path:
         link = self.files.root / relative
         link.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(target), link)
+        support.make_symlink(self, str(target), link)
         return link
 
     def test_root_is_created(self) -> None:
@@ -563,6 +564,7 @@ class FileToolsTests(unittest.TestCase):
         self.assertTrue(result["overwritten"])
         self.assertEqual((self.files.root / "notes.txt").read_text(encoding="utf-8"), "bye")
 
+    @unittest.skipIf(support.IS_WINDOWS, "POSIX file modes")
     def test_overwrite_preserves_the_file_mode(self) -> None:
         target = self._write("notes.txt", "hello")
         os.chmod(target, 0o640)
@@ -751,9 +753,11 @@ class FileToolsTests(unittest.TestCase):
         self.assertEqual(list(self.files.root.glob(".edit-*.tmp")), [])
 
         path = self.files.root / "notes.txt"
-        path.chmod(0o640)
+        if not support.IS_WINDOWS:  # POSIX file modes
+            path.chmod(0o640)
         self.files.edit_file("notes.txt", "one", "two")
-        self.assertEqual(S_IMODE(path.stat().st_mode), 0o640)
+        if not support.IS_WINDOWS:
+            self.assertEqual(S_IMODE(path.stat().st_mode), 0o640)
 
     def test_create_directory_is_idempotent(self) -> None:
         first = self.files.create_directory("a/b")
@@ -891,7 +895,7 @@ class ReadFileBytesTests(unittest.TestCase):
             self.files.read_bytes("missing.bin")
         # An internal dangling link reaches the dangling check; an outside target is
         # already rejected by the resolver, so both refusals hold inside the sandbox.
-        os.symlink(self.files.root / "gone.bin", self.files.root / "dangling.bin")
+        support.make_symlink(self, self.files.root / "gone.bin", self.files.root / "dangling.bin")
         with self.assertRaises(FileNotFoundError):
             self.files.read_bytes("dangling.bin")
         (self.files.root / "dir").mkdir()
@@ -905,7 +909,7 @@ class ReadFileBytesTests(unittest.TestCase):
             self.files.read_bytes("../outside.bin")
         with self.assertRaises(ValueError):
             self.files.read_bytes(str(outside))
-        os.symlink(outside, self.files.root / "escape.bin")
+        support.make_symlink(self, outside, self.files.root / "escape.bin")
         with self.assertRaises(ValueError):
             self.files.read_bytes("escape.bin")
 
@@ -1017,6 +1021,7 @@ class ChecklistToolTests(unittest.TestCase):
 
         self.assertEqual(nested.read_bytes(), b"  - [x] nested item\r\n")
 
+    @unittest.skipIf(support.IS_WINDOWS, "POSIX file modes")
     def test_file_mode_is_preserved(self) -> None:
         self.path.chmod(0o640)
 
@@ -1184,6 +1189,7 @@ class UpdatePlanToolTests(unittest.TestCase):
         self.assertEqual(self.path.read_text(encoding="utf-8"), "second")
         self.assertTrue(result["overwritten"])
 
+    @unittest.skipIf(support.IS_WINDOWS, "POSIX file modes")
     def test_file_mode_is_preserved_when_replacing(self) -> None:
         update_plan(self.sandbox, self.target, "first")
         self.path.chmod(0o640)

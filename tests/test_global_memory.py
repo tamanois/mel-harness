@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -73,7 +72,7 @@ def _store(path: Path, **overrides) -> GlobalMemory:
 
 class GlobalMemoryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.path = Path(self._tmp.name) / "global-memory"
         self.store = _store(self.path)
@@ -194,7 +193,7 @@ class EmbeddingFunctionSelectionTests(unittest.TestCase):
 
 class GlobalMemoryToolTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = support.temp_dir()
         self.addCleanup(self._tmp.cleanup)
         self.store = _store(Path(self._tmp.name) / "global-memory")
 

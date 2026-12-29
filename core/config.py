@@ -581,6 +581,13 @@ class Settings(BaseSettings):
         "everything. Empty selects the mode default: 'review', in both limited and full "
         "mode.",
     )
+    llm_agent_exec_shell: str = Field(
+        default="auto",
+        description="Shell that runs exec_command and job commands: 'auto' picks PowerShell 7 "
+        "(pwsh) then Windows PowerShell 5.1 on Windows and /bin/bash elsewhere; or 'bash', "
+        "'pwsh', 'powershell', or the path to one of those executables. An explicit shell "
+        "that is not installed disables the exec tools instead of falling back.",
+    )
     llm_agent_exec_timeout: int = Field(
         default=60,
         ge=1,

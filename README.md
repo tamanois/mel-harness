@@ -28,7 +28,8 @@ per task: transcript, plan, evidence, working notes and run records.
 ## Quick start
 
 Requirements: Python 3.10+, a litellm provider (a local `llama.cpp`/vLLM server or a hosted API),
-Node 20+ for the browser tools and the web UI build.
+Node 20+ for the browser tools and the web UI build. Linux, macOS and native Windows 10/11 are
+supported; Windows needs no WSL (see [Windows](#windows)).
 
 ```bash
 git clone https://github.com/tamanois/mel-harness.git && cd mel-harness
@@ -52,6 +53,38 @@ suite is fully mocked, so you can check the wiring without a live endpoint:
 ```bash
 .venv/bin/python -m unittest discover -s tests -q
 ```
+
+### Windows
+
+Native Windows has no `make` or bash by default, so `cli/setup.py` does the same install with
+Python alone (the Makefile also works on Windows with GNU make and just calls that script).
+Run everything from PowerShell in the repository root, calling the virtualenv's interpreter
+directly (no activation, no execution-policy change):
+
+```powershell
+py -3 cli/setup.py --browsers --cua --webui   # venv, dependencies, .env, Chromium, Cua Driver, web UI
+py -3 cli/setup.py --step doctor              # verify the Cua Driver (open a new terminal first)
+.\.venv\Scripts\python.exe -m web.app     # serve http://localhost:8300
+.\.venv\Scripts\python.exe cli/run_agent.py --goal "Create notes.txt containing hello, then read it back."
+.\.venv\Scripts\python.exe -m unittest discover -s tests -q
+```
+
+- **Shell.** `exec_command` and `job` run PowerShell: `pwsh` (7+) when installed, otherwise
+  Windows PowerShell 5.1. The model is told which one, so it writes PowerShell rather than bash.
+  Set `LLM_AGENT_EXEC_SHELL=bash` to use Git Bash instead; an explicitly chosen shell that is not
+  installed disables the exec tools rather than silently switching dialect.
+- **Process cleanup.** Every command, background job, MCP server (and the browser it starts) and
+  web worker runs in a kill-on-close Windows Job Object, so a stop, a timeout or the harness
+  exiting ends the whole process tree.
+- **Approvals.** `manual` and `review` prompts work in a normal console window, with the same
+  timeout behavior as on Linux.
+- **Browser tools** work with Node.js's `npx`; `cli/setup.py --browsers` installs both browsers.
+  `computer_use` needs the Cua Driver: `py -3 cli/setup.py --step cua` (runs
+  `irm https://cua.ai/driver/install.ps1 | iex`).
+- **Limits.** Authorization is not isolation (as everywhere). File permissions follow Windows ACLs,
+  not POSIX modes: the harness never changes them. Skills that ship `.sh` scripts need Git Bash.
+  See [docs/troubleshooting.md](docs/troubleshooting.md) for symlink, long-path and certificate
+  problems.
 
 ### Web search and fetch
 

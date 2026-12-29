@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
+import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from core.config import Settings
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_WINDOWS = os.name == "nt"
 
 
 def log_path(settings: Settings, *, today: datetime | None = None) -> Path | None:
@@ -46,13 +50,45 @@ def _level(name: str, default: int) -> int:
     return value if isinstance(value, int) else default
 
 
+class _TolerantRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """A rotating handler that keeps logging when Windows refuses the rename.
+
+    Windows cannot rename a file another process has open, and the web server and
+    each of its workers share one dated log. A refused rollover reopens the file
+    for appending and waits a while before trying again, instead of raising on every
+    record.
+    """
+
+    _RETRY_SECONDS = 60.0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._retry_at = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:  # noqa: N802 - stdlib API
+        if time.monotonic() < self._retry_at:
+            return False
+        return bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:  # noqa: N802 - stdlib API
+        try:
+            super().doRollover()
+        except OSError:
+            self._retry_at = time.monotonic() + self._RETRY_SECONDS
+            if self.stream is None:
+                self.stream = self._open()
+
+
 def _file_handler(settings: Settings, level: int) -> logging.Handler | None:
     path = log_path(settings)
     if path is None:
         return None
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.handlers.RotatingFileHandler(
+    handler_class = (
+        _TolerantRotatingFileHandler if _WINDOWS else logging.handlers.RotatingFileHandler
+    )
+    handler = handler_class(
         path,
         maxBytes=settings.log_rotate_max_bytes,
         backupCount=settings.log_rotate_backups,

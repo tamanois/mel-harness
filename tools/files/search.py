@@ -14,6 +14,7 @@ from tools.files.paths import (
     MAX_SEARCH_RESULTS,
     MAX_SEARCH_SNIPPET,
     PathSandbox,
+    is_link,
 )
 
 
@@ -76,7 +77,7 @@ def search_names(
                 if len(results) >= result_limit:
                     truncated = True
                     return
-            if child.is_dir() and not child.is_symlink():
+            if child.is_dir() and not is_link(child):
                 walk(child)
 
     walk(lexical, top=True)
@@ -205,7 +206,7 @@ def search_content(
         for child in children:
             if truncated:
                 return
-            if child.is_symlink():
+            if is_link(child):
                 files_skipped += 1
                 continue
             if child.is_dir():
