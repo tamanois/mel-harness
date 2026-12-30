@@ -22,6 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from core import fsutil
+from tools.files.paths import check_windows_component
+
+_WINDOWS = os.name == "nt"
 
 LOGGER = logging.getLogger("web.uploads")
 
@@ -105,6 +108,12 @@ def sanitize_filename(raw: str) -> str:
         else:
             name = name[:MAX_NAME_CHARS].rstrip(".")
         name = name or "file"
+    if _WINDOWS:
+        name = name.rstrip(" .") or "file"
+        try:
+            check_windows_component(name)
+        except ValueError:
+            name = f"_{name}"  # a device name (CON, NUL.txt) would otherwise reach the device
     return name
 
 

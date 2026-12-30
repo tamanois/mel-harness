@@ -104,6 +104,18 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             spec.argv("x" * (shell_module.MAX_WINDOWS_COMMAND_CHARS + 1))
 
+    def test_scrub_removes_the_wrapper_powershell_echoes_into_an_error(self) -> None:
+        spec = ShellSpec("pwsh", "powershell", "pwsh")
+        echoed = (
+            f"{shell_module._PRELUDE}\r\nWrite-Error 'boom'\r\n{shell_module._EPILOGUE} : boom"
+        )
+
+        self.assertEqual(spec.scrub_stderr(echoed), "Write-Error 'boom' : boom")
+        wrapped = echoed.replace("[Console]::OutputEncoding=$", "[Console]::OutputEncoding=$\r\n")
+        self.assertEqual(spec.scrub_stderr(wrapped), "Write-Error 'boom' : boom")
+        self.assertEqual(spec.scrub_stderr("plain error"), "plain error")
+        self.assertEqual(ShellSpec("b", "bash", "bash").scrub_stderr(echoed), echoed)
+
     def test_the_command_description_names_the_dialect(self) -> None:
         self.assertIn("bash -c", ShellSpec("b", "bash", "bash").command_description("run"))
         windows = ShellSpec("p", "powershell", "powershell").command_description("run")

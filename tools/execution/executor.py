@@ -50,8 +50,9 @@ def run_command(
     message, so this function never raises for an expected subprocess failure.
     """
     try:
+        spec = resolve_shell(shell)
         process = processes.spawn(
-            resolve_shell(shell).argv(command),
+            spec.argv(command),
             cwd=str(cwd),
             env=command_environment(),
             stdin=subprocess.DEVNULL,
@@ -81,20 +82,22 @@ def run_command(
         # is cleaned up here; a command meant to outlive the call belongs in ``job``.
         processes.release(process)
 
+    stdout_text = _decode(stdout_bytes)
+    stderr_text = spec.scrub_stderr(_decode(stderr_bytes))
     if cancel is not None and cancel.cancelled:
         return _bounded(
             "cancelled",
             process.returncode,
-            _decode(stdout_bytes),
-            _decode(stderr_bytes),
+            stdout_text,
+            stderr_text,
             max_output_chars,
         )
     if timed_out:
         return _bounded(
             "timeout",
             None,
-            _decode(stdout_bytes),
-            _decode(stderr_bytes),
+            stdout_text,
+            stderr_text,
             max_output_chars,
             timeout_seconds=timeout,
         )
@@ -102,8 +105,8 @@ def run_command(
     return _bounded(
         "completed",
         process.returncode,
-        _decode(stdout_bytes),
-        _decode(stderr_bytes),
+        stdout_text,
+        stderr_text,
         max_output_chars,
     )
 

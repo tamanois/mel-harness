@@ -6,6 +6,8 @@ describe("formatDuration", () => {
     expect(formatDuration(0.412)).toBe("412ms");
     expect(formatDuration(4.7)).toBe("4.7s");
     expect(formatDuration(123.5)).toBe("2m04s");
+    expect(formatDuration(239.6)).toBe("4m");
+    expect(formatDuration(3599.6)).toBe("1h00m");
     expect(formatDuration(3900)).toBe("1h05m");
   });
   it("returns ? for invalid input", () => {

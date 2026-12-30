@@ -28,6 +28,7 @@ def format_duration(seconds: float | None) -> str:
         return "?"
     if seconds < 1:
         return f"{seconds * 1000:.0f}ms"
+    seconds = round(seconds, 1)  # 59.96 must read 1m00.0s, never 60.0s or 1m60.0s
     if seconds < 60:
         return f"{seconds:.1f}s"
     minutes, remainder = divmod(seconds, 60)

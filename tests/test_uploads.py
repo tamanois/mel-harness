@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from web import uploads
 
@@ -19,6 +20,16 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(uploads.sanitize_filename("a\x00b\x1f.txt"), "ab.txt")
         self.assertEqual(uploads.sanitize_filename("  ..  "), "file")
         self.assertEqual(uploads.sanitize_filename(""), "file")
+
+    def test_windows_names_never_reach_a_device_or_lose_characters(self):
+        with mock.patch.object(uploads, "_WINDOWS", True):
+            self.assertEqual(uploads.sanitize_filename("CON"), "_CON")
+            self.assertEqual(uploads.sanitize_filename("nul.txt"), "_nul.txt")
+            self.assertEqual(uploads.sanitize_filename("report. "), "report")
+            self.assertEqual(uploads.sanitize_filename("notes.txt"), "notes.txt")
+        with mock.patch.object(uploads, "_WINDOWS", False):
+            self.assertEqual(uploads.sanitize_filename("CON"), "CON")
+            self.assertEqual(uploads.sanitize_filename("report. "), "report.")
 
     def test_caps_length_keeping_the_extension(self):
         name = uploads.sanitize_filename("x" * 300 + ".png")

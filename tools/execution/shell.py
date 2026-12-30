@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -36,6 +37,12 @@ _PRELUDE = (
     "$global:LASTEXITCODE=0"
 )
 _EPILOGUE = "$__ok=$?;if($__ok){exit 0};if($LASTEXITCODE){exit $LASTEXITCODE};exit 1"
+def _wrapped(text: str) -> str:
+    """Regex for ``text`` that tolerates the console-width line breaks PowerShell adds."""
+    return r"(?:\r?\n)?".join(re.escape(char) for char in text)
+
+
+_WRAPPER_RE = re.compile(rf"{_wrapped(_PRELUDE)}\r?\n|\r?\n{_wrapped(_EPILOGUE)}")
 
 
 @dataclass(frozen=True)
@@ -72,6 +79,12 @@ class ShellSpec:
             )
         script = f"{_PRELUDE}\n{command}\n{_EPILOGUE}"
         return [self.executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+
+    def scrub_stderr(self, text: str) -> str:
+        """Drop the wrapper PowerShell echoes into an error that names the whole script."""
+        if self.dialect == "bash":
+            return text
+        return _WRAPPER_RE.sub("", text)
 
 
 def command_environment() -> dict[str, str] | None:

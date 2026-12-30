@@ -44,6 +44,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `webui/package-lock.json` now lists every platform's optional binaries, so `npm ci` works on
   Windows.
 
+### Fixed
+
+- Uploads named after a Windows device (`CON`, `NUL.txt`) or ending in a dot or space are renamed
+  on Windows instead of reaching the device or losing characters.
+- A PowerShell error that echoed the whole wrapped command (`Write-Error`) no longer leaks the
+  internal prelude and epilogue into `exec_command` stderr.
+- Durations rounding up to a full minute read `4m00.0s` / `4m` instead of `3m60s` (Python and web UI).
+
 ## [0.3.0] - 2026-12-29
 
 Full comparison: [`0.2.0...0.3.0`](https://github.com/tamanois/mel-harness/compare/0.2.0...0.3.0).
