@@ -28,7 +28,7 @@ export function WorkingIndicator({ state }: { state: RunState }) {
           {elapsed}
         </span>
       )}
-      {!state.connected && (
+      {state.everConnected && !state.connected && (
         <span className="working-offline" data-testid="working-offline">
           reconnecting…
         </span>

@@ -354,6 +354,16 @@ export async function downloadFile(taskId: string, path: string): Promise<Downlo
     filename: filenameFromDisposition(response.headers.get("Content-Disposition"), path),
   };
 }
+
+/** Fetch a file as a blob for inline display (auth-aware, unlike a plain img src). */
+export async function fetchInlineFile(taskId: string, path: string): Promise<Blob> {
+  const url =
+    `/api/tasks/${encodeURIComponent(taskId)}/download` +
+    `?path=${encodeURIComponent(path)}&inline=true`;
+  const response = await fetch(url, { headers: authHeaders() });
+  if (!response.ok) throw await errorFromResponse(response);
+  return response.blob();
+}
 export const getSettingsSurface = () => apiFetch<SettingsSurface>("/api/settings");
 export const patchSettings = (values: Record<string, unknown>) =>
   apiFetch<{ ok: boolean; fields: SettingsField[] }>("/api/settings", {

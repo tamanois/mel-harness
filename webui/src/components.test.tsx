@@ -28,6 +28,7 @@ import {
   listFiles,
   readFile,
   downloadFile,
+  fetchInlineFile,
   type SettingsField,
   type SettingsSurface,
 } from "./api";
@@ -41,6 +42,7 @@ vi.mock("./api", () => ({
   listFiles: vi.fn(),
   readFile: vi.fn(),
   downloadFile: vi.fn(),
+  fetchInlineFile: vi.fn(),
 }));
 
 vi.mock("./download", () => ({
@@ -160,14 +162,37 @@ describe("Composer", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it("an empty box while running is the Stop gesture", async () => {
+  it("renders a separate icon-only Stop button while running", async () => {
     const onStop = vi.fn();
     render(
       <Composer mode="inject" running onSubmit={vi.fn()} onInject={vi.fn()} onStop={onStop} />,
     );
-    expect(screen.getByTestId("composer-stop")).toBeInTheDocument();
-    await userEvent.click(screen.getByTestId("composer-stop"));
+    const stop = screen.getByTestId("composer-stop");
+    expect(stop).toHaveAttribute("aria-label", "Stop");
+    expect(stop).toHaveTextContent("");
+    expect(screen.getByTestId("composer-submit")).toHaveAttribute("aria-label", "Send");
+    expect(screen.getByTestId("composer-submit")).toHaveTextContent("");
+    await userEvent.click(stop);
     expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides Stop when idle and ignores Enter in an empty box", async () => {
+    const onStop = vi.fn();
+    const onSubmit = vi.fn();
+    const { rerender } = render(
+      <Composer mode="inject" onSubmit={onSubmit} onInject={vi.fn()} onStop={onStop} />,
+    );
+    expect(screen.queryByTestId("composer-stop")).toBeNull();
+    const box = screen.getByLabelText("Message");
+    await userEvent.click(box);
+    await userEvent.type(box, "{Enter}");
+    expect(onSubmit).not.toHaveBeenCalled();
+    rerender(
+      <Composer mode="inject" running onSubmit={onSubmit} onInject={vi.fn()} onStop={onStop} />,
+    );
+    await userEvent.click(box);
+    await userEvent.type(box, "{Enter}");
+    expect(onStop).not.toHaveBeenCalled();
   });
 
   it("Enter sends and Shift+Enter does not", async () => {
@@ -185,7 +210,7 @@ describe("Composer", () => {
     expect(screen.getByTestId("composer-submit")).toBeDisabled();
   });
 
-  it("locks submission while sending and clears the draft only on success", async () => {
+  it("clears immediately and stays ready while the send is in flight", async () => {
     let finish: () => void = () => undefined;
     const onSubmit = vi.fn(
       () =>
@@ -197,15 +222,16 @@ describe("Composer", () => {
     const box = screen.getByLabelText("Message");
     await userEvent.type(box, "do it");
     await userEvent.click(screen.getByTestId("composer-submit"));
-    expect(screen.getByTestId("composer-submit")).toBeDisabled();
-    expect(screen.getByTestId("composer-submit")).toHaveTextContent("Sending…");
-    await userEvent.click(screen.getByTestId("composer-submit"));
     expect(onSubmit).toHaveBeenCalledTimes(1);
-    expect(box).toHaveValue("do it");
+    expect(box).toHaveValue("");
+    // The next message can be typed and sent before the first request resolves.
+    await userEvent.type(box, "next");
+    await userEvent.click(screen.getByTestId("composer-submit"));
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    expect(box).toHaveValue("");
     await act(async () => {
       finish();
     });
-    expect(box).toHaveValue("");
   });
 
   it("keeps the draft when sending fails", async () => {
@@ -310,6 +336,10 @@ describe("MessageList paging", () => {
     expect(onLoadOlder).toHaveBeenCalledTimes(1);
     rerender(<MessageList messages={page} hasOlder loadingOlder onLoadOlder={onLoadOlder} />);
     expect(screen.getByTestId("loading-older")).toBeInTheDocument();
+    expect(screen.getByTestId("loading-older")).toHaveTextContent(
+      "loading earlier messages…",
+    );
+    expect(screen.queryByTestId("message-skeleton")).toBeNull();
     expect(screen.queryByTestId("load-earlier")).toBeNull();
   });
 
@@ -773,6 +803,7 @@ describe("WorkspacePanel", () => {
       entries: [
         { path: "notes.txt", type: "file" },
         { path: "plot.bin", type: "file" },
+        { path: "photo.png", type: "file" },
         { path: "nested", type: "directory" },
       ],
       truncated: false,
@@ -812,7 +843,7 @@ describe("WorkspacePanel", () => {
     expect(screen.getByTestId("workspace-error")).toHaveTextContent("too large to download");
   });
 
-  it("shows the open file preview with its own download action", async () => {
+  it("opens a text file in the preview modal with its own download action", async () => {
     fileListing();
     vi.mocked(readFile).mockResolvedValue({
       path: "notes.txt",
@@ -828,13 +859,16 @@ describe("WorkspacePanel", () => {
     render(<WorkspacePanel taskId="t-1" />);
     await openFiles();
     await userEvent.click(screen.getByTestId("workspace-entry-notes.txt"));
-    expect(screen.getByTestId("workspace-content")).toHaveTextContent("alpha");
-    expect(screen.getByTestId("workspace-preview-head")).toHaveTextContent("notes.txt");
-    await userEvent.click(screen.getByTestId("workspace-content-download"));
+    expect(await screen.findByTestId("file-preview-content")).toHaveTextContent("alpha");
+    expect(screen.getByTestId("file-preview-path")).toHaveTextContent("notes.txt");
+    expect(screen.queryByTestId("workspace-content")).toBeNull();
+    await userEvent.click(screen.getByTestId("file-preview-download"));
     expect(downloadFile).toHaveBeenCalledWith("t-1", "notes.txt");
+    await userEvent.click(screen.getByTestId("file-preview-close"));
+    expect(screen.queryByTestId("file-preview-modal")).toBeNull();
   });
 
-  it("keeps the binary placeholder in the preview", async () => {
+  it("shows a binary placeholder in the preview modal", async () => {
     fileListing();
     vi.mocked(readFile).mockResolvedValue({
       path: "plot.bin",
@@ -849,7 +883,50 @@ describe("WorkspacePanel", () => {
     render(<WorkspacePanel taskId="t-1" />);
     await openFiles();
     await userEvent.click(screen.getByTestId("workspace-entry-plot.bin"));
-    expect(screen.getByTestId("workspace-content")).toHaveTextContent("(binary file)");
+    expect(await screen.findByTestId("file-preview-binary")).toHaveTextContent(
+      "binary file — download to view",
+    );
+  });
+
+  it("shows raster images in the preview modal through an inline blob", async () => {
+    fileListing();
+    vi.mocked(fetchInlineFile).mockResolvedValue(new Blob(["png"], { type: "image/png" }));
+    const createObjectURL = vi.fn(() => "blob:preview-image");
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    await userEvent.click(screen.getByTestId("workspace-entry-photo.png"));
+    const image = await screen.findByTestId("file-preview-image");
+    expect(fetchInlineFile).toHaveBeenCalledWith("t-1", "photo.png");
+    expect(image).toHaveAttribute("src", "blob:preview-image");
+    await userEvent.click(screen.getByTestId("file-preview-close"));
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:preview-image");
+    vi.unstubAllGlobals();
+  });
+
+  it("closes the preview modal with Escape and the backdrop", async () => {
+    fileListing();
+    vi.mocked(readFile).mockResolvedValue({
+      path: "notes.txt",
+      content: "hello",
+      start_line: 1,
+      end_line: 1,
+      total_lines: 1,
+      truncated: false,
+      size_bytes: 5,
+      binary: false,
+    });
+    render(<WorkspacePanel taskId="t-1" />);
+    await openFiles();
+    await userEvent.click(screen.getByTestId("workspace-entry-notes.txt"));
+    expect(await screen.findByTestId("file-preview-modal")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByTestId("file-preview-modal")).toBeNull();
+    await userEvent.click(screen.getByTestId("workspace-entry-notes.txt"));
+    expect(await screen.findByTestId("file-preview-modal")).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("file-preview-backdrop"));
+    expect(screen.queryByTestId("file-preview-modal")).toBeNull();
   });
 
   it("hides dotfiles until the show-hidden toggle is on, and remembers it", async () => {
@@ -1086,6 +1163,28 @@ describe("StatusStrip", () => {
     expect(screen.queryByText("?")).toBeNull();
   });
 
+  it("marks carried metrics from the previous run until new data arrives", () => {
+    render(
+      <StatusStrip
+        compact
+        state={stateWith({
+          metricsFromPrevious: true,
+          cumulative: { prompt_tokens: 600, completion_tokens: 400, total_tokens: 1000 },
+          prefillTokPerSec: 800,
+        })}
+      />,
+    );
+    expect(screen.getByTestId("status-strip")).toHaveAttribute("data-carried", "true");
+    expect(screen.getByTestId("status-tokens")).toHaveAttribute(
+      "title",
+      expect.stringContaining("previous run"),
+    );
+    expect(screen.getByTestId("status-speed")).toHaveAttribute(
+      "title",
+      expect.stringContaining("previous run"),
+    );
+  });
+
   it("a hydrated strip has no offline badge and no placeholder tokens", () => {
     render(
       <StatusStrip
@@ -1103,7 +1202,18 @@ describe("WorkingIndicator", () => {
     render(<WorkingIndicator state={{ ...initialRunState(), status: "running" }} />);
     expect(screen.getByTestId("working-label")).toHaveTextContent("working");
     expect(screen.queryByTestId("working-elapsed")).toBeNull();
+    expect(screen.queryByTestId("working-offline")).toBeNull();
     expect(screen.queryByText("?")).toBeNull();
+  });
+
+  it("shows reconnecting only after a connected stream drops", () => {
+    const state: RunState = { ...initialRunState(), status: "running" };
+    const { rerender } = render(<WorkingIndicator state={state} />);
+    expect(screen.queryByTestId("working-offline")).toBeNull();
+    rerender(<WorkingIndicator state={{ ...state, connected: true, everConnected: true }} />);
+    expect(screen.queryByTestId("working-offline")).toBeNull();
+    rerender(<WorkingIndicator state={{ ...state, connected: false, everConnected: true }} />);
+    expect(screen.getByTestId("working-offline")).toHaveTextContent("reconnecting…");
   });
 
   it("shows the active planning phase while the planner runs", () => {
@@ -1566,6 +1676,40 @@ describe("Message copy and reviewer rendering", () => {
     expect(button).toHaveAttribute("data-copied", "true");
   });
 
+  it("copies just the fenced code block from its inline copy icon", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <MessageList
+        messages={[
+          {
+            role: "assistant",
+            content: "before\n\n```js\nconst x = 1;\n```\n\nafter",
+            runId: "r1",
+          },
+        ]}
+      />,
+    );
+    const button = screen.getByTestId("copy-code");
+    expect(button).toHaveAttribute("aria-label", "Copy code");
+    expect(button).toHaveTextContent("");
+    await userEvent.click(button);
+    expect(writeText).toHaveBeenCalledWith("const x = 1;");
+    expect(button).toHaveAttribute("data-copied", "true");
+  });
+
+  it("does not add a copy button to inline code", () => {
+    render(
+      <MessageList
+        messages={[{ role: "assistant", content: "use `command` here", runId: "r1" }]}
+      />,
+    );
+    expect(screen.queryByTestId("copy-code")).toBeNull();
+  });
+
   it("copies raw markdown via execCommand when the clipboard API is unavailable", async () => {
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
     let copied = "";
@@ -1710,6 +1854,20 @@ describe("TaskSidebar status", () => {
       />,
     );
     expect(screen.getByTestId("task-status")).toHaveTextContent("paused");
+  });
+
+  it("shows the See more loading state only for an explicit load-more", () => {
+    const shared = {
+      ...props([base]),
+      total: 20,
+      hasMore: true,
+    };
+    const { rerender } = render(<TaskSidebar {...shared} loading />);
+    expect(screen.getByTestId("see-more")).not.toBeDisabled();
+    expect(screen.getByTestId("see-more")).toHaveTextContent("See more (19)");
+    rerender(<TaskSidebar {...shared} loading loadingMore />);
+    expect(screen.getByTestId("see-more")).toBeDisabled();
+    expect(screen.getByTestId("see-more")).toHaveTextContent("loading…");
   });
 });
 

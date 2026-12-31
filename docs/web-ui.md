@@ -35,7 +35,14 @@ JSON responses are gzipped on request (SSE stays uncompressed), and `POST /api/r
 UI pieces:
 
 - **Status strip** — hydrated from `GET /api/tasks/{id}/status` when no worker is live (status,
-  elapsed, turns, tokens, plan steps).
+  elapsed, turns, tokens, plan steps). A follow-up run keeps the previous run's metrics visible
+  (marked as carried in tooltips) until the new run reports its own.
+- **Message composer** — Enter sends, Shift+Enter inserts a newline. A sent message clears from
+  the input and appears as an optimistic bubble immediately, with the working dots following
+  before any API response; the composer stays ready so another message can be queued while the
+  first is being sent. An independent icon-only Stop button is shown only while the agent works
+  (Enter on an empty box no longer stops the run). Send and Stop use inline SVG icons.
+
 - **Plan mode & cards** — the mode chip offers `off | only | auto` (`only`/`auto` revise an existing
   plan); interactive planning adds a clarifying-questions card with a live countdown (`10 min`
   default, `LLM_AGENT_PLAN_ANSWER_TIMEOUT`) that closes as soon as you submit (or when the
@@ -44,15 +51,19 @@ UI pieces:
   is final — after interactive refinement and the summary call, which the working indicator shows
   as "summarizing the plan" — so a draft plan or an un-summarized full plan never flashes by.
 - **Transcript paging** — a conversation opens on its newest 30 messages and loads 30 more each
-  time you scroll to the top (with a loading row and stable scroll position); a shorter viewport
-  fills itself automatically.
+  time you scroll to the top (with a visible three-dot loading row and stable scroll position); a
+  shorter viewport fills itself automatically.
 - **Plan panel** — the plan as Markdown with its step checklist, updated as ticks move.
 - **Approval card** — risk, purpose, narration and reviewer justification; **Approve** / **Deny**
   post to the run's approval endpoint.
 - **Context panel** — provider-measured usage (`provider` vs `estimate`) and last compaction detail.
 - **Workspace panel** — read-only workspace and `.task/` evidence browser with byte-for-byte
-  download. Dotfiles (`.env`, `.git`, …) are hidden by default; a *show hidden* toggle (persisted
-  per browser) reveals them, dimmed. The filter is a display preference, not access control.
+  download. Clicking a file opens a modal preview: text files in a scrollable monospace view
+  (with copy/download), whitelisted raster images (PNG/JPEG/GIF/WebP/BMP/AVIF/ICO) rendered inline
+  through `GET /api/tasks/{id}/download?inline=true`, and other binaries (including SVG) as a
+  download-only notice. Escape or the backdrop closes the modal. Dotfiles (`.env`, `.git`, …) are
+  hidden by default; a *show hidden* toggle (persisted per browser) reveals them, dimmed. The
+  filter is a display preference, not access control.
 - **Task reviewer** — `LLM_AGENT_TASK_REVIEWER_MODE=review|fix` audits after a run, plan or not.
   Its own turns stream into the chat under a reviewer caption, and its final assessment is one
   labelled block; the evidence prompt stays hidden.
@@ -61,9 +72,10 @@ UI pieces:
   later runs until you clear it (persisted in this browser), and the task menu adds replan and
   review-only for one worker without touching `.env`.
 - **Display toggles** — show tool calls (on by default), tool arguments and tool results, persisted
-  per browser; every agent message carries a copy button for its raw markdown. The side menu picks
-  the theme (System / Light / Dark) directly, and actions that wait on the server show skeleton
-  placeholders or a busy button so they cannot be triggered twice.
+  per browser; every agent message carries a copy button for its raw markdown, and every fenced
+  code block has a hover/focus copy icon in its bottom-right corner that copies just the code.
+  The side menu picks the theme (System / Light / Dark) directly, and actions that wait on the
+  server show skeleton placeholders or a busy button so they cannot be triggered twice.
 - **File attachments** — the composer takes files through the paperclip, drag-and-drop or
   clipboard paste. Each file uploads immediately, the user turn names the saved files under
   `.task/uploads/`, and the agent reads them with the existing file tools (images via

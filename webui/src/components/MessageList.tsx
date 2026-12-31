@@ -528,11 +528,11 @@ export function MessageList({
           ) : (
             <>
               {loadingOlder && (
-                <div className="chat-load-older" data-testid="loading-older">
-                  <SkeletonBubbles bubbles={1} />
-                  <span className="sr-only" role="status">
-                    loading earlier messages…
+                <div className="chat-load-older" data-testid="loading-older" role="status">
+                  <span className="working-dots" aria-hidden>
+                    <i /> <i /> <i />
                   </span>
+                  <span className="chat-load-older-label">loading earlier messages…</span>
                 </div>
               )}
               {!loadingOlder && hasOlder && (

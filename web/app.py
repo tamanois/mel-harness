@@ -71,6 +71,18 @@ SSE_HEARTBEAT_SECONDS = 15.0
 LOG_TAIL_MAX_LINES = 2000
 #: The built SPA (`npm --prefix webui run build`), served at `/` when present.
 SPA_DIST = Path(__file__).resolve().parent.parent / "webui" / "dist"
+#: Raster image extensions the workspace preview modal may render inline. SVG is
+#: deliberately excluded (XML can carry script); everything else stays a download.
+INLINE_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".ico": "image/x-icon",
+}
 
 
 class RunRequest(BaseModel):
@@ -859,14 +871,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/tasks/{task_id}/download")
-    async def download_task_file(task_id: str, path: str) -> Response:
-        """Serve one file byte-for-byte as an attachment (binary included).
+    async def download_task_file(task_id: str, path: str, inline: bool = False) -> Response:
+        """Serve one file byte-for-byte (attachment by default, inline for images).
 
         The path resolves through the same ``FileTools``/``RoutedSandbox`` routing as
         the sibling file endpoints, so ``limited`` mode rejects absolute paths, ``..``
         and symlink escapes exactly as they do (``full`` mode, the default, resolves
-        the host filesystem). The response is always ``application/octet-stream`` with
-        ``nosniff`` so nothing is ever rendered inline.
+        the host filesystem). Without ``inline`` the response is always
+        ``application/octet-stream`` with ``nosniff`` so nothing is rendered inline.
+        With ``inline=true`` a whitelisted raster image gets its image media type and
+        an inline disposition; every other file keeps the attachment response.
         """
         _, task_dir, manifest = _task_dir(settings, task_id)
         tools = _task_file_tools(settings, task_dir, manifest)
@@ -881,12 +895,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ch for ch in name if ch not in '"\\' and ord(ch) >= 32 and ord(ch) != 127
         )
         ascii_name = clean.encode("ascii", "ignore").decode("ascii").strip() or "download"
+        media_type = INLINE_IMAGE_TYPES.get(Path(name).suffix.lower()) if inline else None
+        disposition = "inline" if media_type else "attachment"
         return Response(
             content=bytes(result["data"]),
-            media_type="application/octet-stream",
+            media_type=media_type or "application/octet-stream",
             headers={
                 "Content-Disposition": (
-                    f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean)}'
+                    f'{disposition}; filename="{ascii_name}"; '
+                    f"filename*=UTF-8''{quote(clean)}"
                 ),
                 "X-Content-Type-Options": "nosniff",
             },

@@ -11,12 +11,18 @@ const api = vi.hoisted(() => {
     live: true,
     serverMessages: [] as unknown[],
     tasks: [] as unknown[],
+    taskTotal: 0,
+    hasMore: false,
     transcripts: {} as Record<string, unknown[]>,
     created: [] as unknown[][],
     injected: [] as unknown[][],
+    stopped: [] as string[],
+    listCalls: 0,
     transcriptCalls: [] as Array<Record<string, unknown>>,
     /** When set, `getTaskStatus` waits for it before answering. */
     statusGate: null as Promise<void> | null,
+    /** When set, `createRun` waits for it before resolving. */
+    createGate: null as Promise<void> | null,
   };
   return { state };
 });
@@ -29,13 +35,16 @@ vi.mock("./api", async (importOriginal) => {
     setAuthToken: () => undefined,
     getHealth: async () => ({ ok: true, model_configured: true }),
     getSettingsSurface: async () => ({ fields: [], groups: [], overlay_path: "", overlay_active: false }),
-    listTasks: async () => ({
-      tasks: [...api.state.tasks],
-      total: api.state.tasks.length,
-      offset: 0,
-      limit: 8,
-      has_more: false,
-    }),
+    listTasks: async (limit = 8, offset = 0) => {
+      api.state.listCalls += 1;
+      return {
+        tasks: [...api.state.tasks],
+        total: api.state.taskTotal || api.state.tasks.length,
+        offset,
+        limit,
+        has_more: api.state.hasMore,
+      };
+    },
     uploadAttachment: async (file: File) => ({
       upload_id: "a000000000001",
       name: file.name,
@@ -44,13 +53,17 @@ vi.mock("./api", async (importOriginal) => {
     }),
     createRun: async (...args: unknown[]) => {
       api.state.created.push(args);
+      if (api.state.createGate) await api.state.createGate;
       return { worker_id: "w1" };
     },
     injectMessage: async (...args: unknown[]) => {
       api.state.injected.push(args);
       return { ok: true };
     },
-    stopRun: async () => ({ ok: true }),
+    stopRun: async (id: string) => {
+      api.state.stopped.push(id);
+      return { ok: true };
+    },
     pauseRun: async () => ({ ok: true }),
     resumeRun: async () => ({ ok: true }),
     deleteTask: async () => ({ ok: true, task_id: "T", stopped_runs: 0 }),
@@ -122,7 +135,12 @@ describe("App message sending", () => {
     api.state.transcripts = {};
     api.state.created = [];
     api.state.injected = [];
+    api.state.stopped = [];
+    api.state.listCalls = 0;
+    api.state.taskTotal = 0;
+    api.state.hasMore = false;
     api.state.statusGate = null;
+    api.state.createGate = null;
   });
 
   it("forwards the uploaded attachment ids with the message", async () => {
@@ -363,6 +381,180 @@ describe("App message sending", () => {
     await waitFor(() =>
       expect(within(screen.getByTestId("message-list")).getAllByText("second goal")).toHaveLength(1),
     );
+  });
+});
+
+describe("App optimistic sending and carried metrics", () => {
+  beforeEach(() => {
+    window.location.hash = "#/";
+    api.state.onEvent = () => undefined;
+    api.state.onFinish = () => undefined;
+    api.state.live = true;
+    api.state.serverMessages = [];
+    api.state.tasks = [];
+    api.state.taskTotal = 0;
+    api.state.hasMore = false;
+    api.state.transcripts = {};
+    api.state.created = [];
+    api.state.injected = [];
+    api.state.stopped = [];
+    api.state.listCalls = 0;
+    api.state.createGate = null;
+  });
+
+  it("clears the composer and shows working dots before createRun resolves", async () => {
+    let finish: () => void = () => undefined;
+    api.state.createGate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const box = screen.getByLabelText("Message");
+    await user.type(box, "first goal");
+    await user.click(screen.getByTestId("composer-submit"));
+    expect(box).toHaveValue("");
+    expect(within(screen.getByTestId("message-list")).getByText("first goal")).toBeInTheDocument();
+    expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+    expect(screen.queryByTestId("working-offline")).toBeNull();
+    expect(screen.getByTestId("composer-stop")).toBeInTheDocument();
+    await act(async () => {
+      finish();
+    });
+    await waitFor(() => expect(api.state.created).toHaveLength(1));
+  });
+
+  it("queues a second message while the first create is in flight", async () => {
+    let finish: () => void = () => undefined;
+    api.state.createGate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    const box = screen.getByLabelText("Message");
+    await user.type(box, "first");
+    await user.click(screen.getByTestId("composer-submit"));
+    await user.type(box, "second");
+    await user.click(screen.getByTestId("composer-submit"));
+    expect(api.state.created).toHaveLength(1);
+    const list = screen.getByTestId("message-list");
+    expect(within(list).getByText("first")).toBeInTheDocument();
+    expect(within(list).getByText("second")).toBeInTheDocument();
+    await act(async () => {
+      finish();
+    });
+    await waitFor(() => expect(api.state.injected).toHaveLength(1));
+    expect(api.state.injected[0][0]).toBe("w1");
+    expect(api.state.injected[0][1]).toBe("second");
+  });
+
+  it("applies a Stop clicked during an optimistic create once the worker attaches", async () => {
+    let finish: () => void = () => undefined;
+    api.state.createGate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.type(screen.getByLabelText("Message"), "first goal");
+    await user.click(screen.getByTestId("composer-submit"));
+    await user.click(screen.getByTestId("composer-stop"));
+    expect(api.state.stopped).toHaveLength(0);
+    expect(screen.getByTestId("composer-note")).toBeInTheDocument();
+    await act(async () => {
+      finish();
+    });
+    await waitFor(() => expect(api.state.stopped).toEqual(["w1"]));
+  });
+
+  it("keeps the previous run metrics visible while a follow-up starts", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    const box = screen.getByLabelText("Message");
+    await user.type(box, "first goal");
+    await user.click(screen.getByTestId("composer-submit"));
+    await act(async () => {
+      api.state.onEvent(ev("run_started", { task_id: "T", goal: "first goal" }));
+    });
+    await waitFor(() => expect(window.location.hash).toBe("#/tasks/T"));
+    await act(async () => {
+      api.state.onEvent(ev("loop", { iteration: 20, cumulative_usage: { total_tokens: 1000 } }));
+    });
+    await act(async () => {
+      api.state.live = false;
+      api.state.onEvent(
+        ev("run_finished", {
+          task_id: "T",
+          status: "completed",
+          usage: { total_tokens: 1000 },
+          iterations: 20,
+          elapsed_ms: 65000,
+          prefill_tokens_per_second: 800,
+          decode_tokens_per_second: 40,
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("status-tokens")).toHaveTextContent("1000 total tok"),
+    );
+    expect(screen.getByTestId("status-speed")).toHaveTextContent("prefill 800/s");
+
+    api.state.live = true;
+    let finish: () => void = () => undefined;
+    api.state.createGate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await user.type(box, "second goal");
+    await user.click(screen.getByTestId("composer-submit"));
+    expect(screen.getByTestId("status-tokens")).toHaveTextContent("1000 total tok");
+    expect(screen.getByTestId("status-speed")).toHaveTextContent("prefill 800/s");
+    expect(screen.getByTestId("status-strip")).toHaveAttribute("data-carried", "true");
+    await act(async () => {
+      finish();
+    });
+    // The attached run is seeded from the same task's previous snapshot too.
+    expect(screen.getByTestId("status-tokens")).toHaveTextContent("1000 total tok");
+  });
+
+  it("refreshes a live sidebar silently without flashing See more loading", async () => {
+    api.state.tasks = [
+      {
+        task_id: "T0",
+        goal: "live task",
+        created_at: "2026-12-22T12:00:00",
+        updated_at: "2026-12-22T12:05:00",
+        latest_run: "r0",
+        plan_file: "",
+        active_worker_id: "w0",
+        status: "running",
+        activity: "goal",
+      },
+    ];
+    api.state.taskTotal = 20;
+    api.state.hasMore = true;
+    const callbacks: Array<() => void> = [];
+    const intervalSpy = vi.spyOn(window, "setInterval").mockImplementation((handler) => {
+      if (typeof handler === "function") callbacks.push(handler as () => void);
+      return 1 as unknown as ReturnType<typeof window.setInterval>;
+    });
+    const clearSpy = vi.spyOn(window, "clearInterval").mockImplementation(() => undefined);
+    try {
+      render(<App />);
+      const seeMore = await screen.findByTestId("see-more");
+      expect(seeMore).toHaveTextContent("See more (19)");
+      expect(seeMore).not.toBeDisabled();
+      await waitFor(() => expect(callbacks.length).toBeGreaterThan(0));
+      const before = api.state.listCalls;
+      act(() => {
+        callbacks.forEach((callback) => callback());
+      });
+      await waitFor(() => expect(api.state.listCalls).toBeGreaterThan(before));
+      await waitFor(() =>
+        expect(screen.getByTestId("see-more")).toHaveTextContent("See more (19)"),
+      );
+      expect(screen.getByTestId("see-more")).not.toBeDisabled();
+    } finally {
+      intervalSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
   });
 });
 

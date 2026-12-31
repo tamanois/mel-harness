@@ -25,7 +25,15 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
   const prefill = speed(state.prefillTokPerSec);
   const decode = speed(state.decodeTokPerSec);
   const elapsed = formatElapsed(state.elapsedMs);
-  const elapsedTitle = "Total run duration from start to now (all phases)";
+  const elapsedTitle = state.metricsFromPrevious
+    ? "Previous run duration — shown until this run reports its own"
+    : "Total run duration from start to now (all phases)";
+  const tokensTitle = state.metricsFromPrevious
+    ? "Total tokens reported by the previous run — shown until this run reports its own"
+    : "Total tokens across every request in this run (all phases and turns)";
+  const speedTitle = state.metricsFromPrevious
+    ? "Prefill/decode speed from the previous run — shown until this run finishes"
+    : "Prefill/decode tok/s reported by the provider";
   const hasTokens = Boolean(
     totals.total_tokens || totals.prompt_tokens || totals.completion_tokens,
   );
@@ -40,6 +48,7 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
     <div
       className={`status-strip ${compact ? "status-strip-compact" : ""}`}
       data-testid="status-strip"
+      data-carried={state.metricsFromPrevious ? "true" : undefined}
     >
       <span className={`chip chip-${state.status}`} data-testid="status-chip">
         <i className={`beacon beacon-${state.status}`} data-testid="status-beacon" aria-hidden />
@@ -59,7 +68,7 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
           <span
             className="status-metric status-tokens"
             data-testid="status-tokens"
-            title="Total tokens across every request in this run (all phases and turns)"
+            title={tokensTitle}
           >
             {totals.total_tokens ? `${totals.total_tokens} total tok` : formatUsage(totals)}
           </span>
@@ -67,7 +76,7 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
           <span
             className="status-metric status-tokens"
             data-testid="status-tokens"
-            title="Total tokens across every request in this run (all phases and turns)"
+            title={tokensTitle}
           >
             {formatUsage(totals)}
           </span>
@@ -83,7 +92,11 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
         </span>
       )}
       {(prefill || decode) && (
-        <span className="status-metric status-speed" data-testid="status-speed">
+        <span
+          className="status-metric status-speed"
+          data-testid="status-speed"
+          title={speedTitle}
+        >
           {prefill ? `prefill ${prefill}` : ""}
           {prefill && decode ? " · " : ""}
           {decode ? `decode ${decode}` : ""}
@@ -99,7 +112,7 @@ export function StatusStrip({ state, compact = false }: { state: RunState; compa
           {state.stepsDone}/{state.stepsTotal} steps
         </span>
       )}
-      {compact && !state.connected && !state.hydrated && (
+      {compact && state.everConnected && !state.connected && !state.hydrated && (
         <span className="status-metric status-offline" data-testid="status-offline">
           offline
         </span>

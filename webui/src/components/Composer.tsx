@@ -3,10 +3,11 @@
  *  - idle task: send creates a resumed run;
  *  - running run: send injects into the next turn boundary;
  *  - paused run: send injects and auto-resumes;
- *  while a run executes, the send button becomes Stop.
- *  Enter sends, Shift+Enter makes a newline; the textarea auto-grows.
- *  Files attach through the paperclip, drag-and-drop or paste; each one uploads
- *  immediately and its staged id rides the send. */
+ *  The message clears and the bubble appears immediately; a separate Stop
+ *  button exists only while the agent is working. Enter sends, Shift+Enter
+ *  makes a newline; the textarea auto-grows. Files attach through the
+ *  paperclip, drag-and-drop or paste; each one uploads immediately and its
+ *  staged id rides the send. */
 
 import {
   useEffect,
@@ -49,6 +50,32 @@ function PaperclipIcon() {
   );
 }
 
+function SendIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M12 19V5M6 11l6-6 6 6" />
+    </svg>
+  );
+}
+
+function StopIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+      <rect x="3" y="3" width="10" height="10" rx="2" />
+    </svg>
+  );
+}
+
 export function Composer({
   mode,
   running = false,
@@ -60,7 +87,7 @@ export function Composer({
 }: {
   /** What an empty-or-text send targets — derived by the shell. */
   mode: "create" | "resume" | "inject" | "inject-resume";
-  /** A run is executing: an empty box turns the button into Stop. */
+  /** The agent is working: show the independent Stop button. */
   running?: boolean;
   /** A stop is already in flight. */
   stopping?: boolean;
@@ -71,10 +98,10 @@ export function Composer({
 }) {
   const [text, setText] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-  const [sending, setSending] = useState(false);
   // State alone is not a lock: two triggers in one task (a fast double click
-  // or Enter + click) both read the pre-update state. The ref is the guard.
-  const sendingRef = useRef(false);
+  // or Enter + click) both read the pre-update state. The ref guards that same
+  // tick only — the composer is immediately ready for the next message.
+  const submitLockRef = useRef(false);
   // The mode overrides are a browser-wide persisted preference, not per-component.
   const options = useRunOptions();
   const areaRef = useRef<HTMLTextAreaElement>(null);
@@ -94,10 +121,6 @@ export function Composer({
   const ready = attachments
     .filter((item): item is PendingAttachment & { info: AttachmentInfo } => Boolean(item.info))
     .map((item) => item.info);
-  // While a run executes an EMPTY box (and no attachments) is the Stop gesture;
-  // with text or a file the button sends (injects) instead.
-  const showStop =
-    running && !stopping && !sending && !text.trim() && attachments.length === 0;
 
   function addFiles(files: File[]) {
     if (disabled || stopping) return;
@@ -161,37 +184,39 @@ export function Composer({
     setAttachments((current) => current.filter((item) => item.key !== key));
   }
 
-  async function submit() {
+  function submit() {
     const trimmed = text.trim();
-    if (disabled || stopping || uploading || sendingRef.current) return;
-    if (!trimmed && ready.length === 0) {
-      // Empty box while a run executes: that's the Stop gesture.
-      if (running) onStop();
-      return;
-    }
+    if (disabled || stopping || uploading || submitLockRef.current) return;
+    if (!trimmed && ready.length === 0) return;
     const sent = [...ready];
-    sendingRef.current = true;
-    setSending(true);
+    const snapshotText = text;
+    const snapshotAttachments = attachments;
+    // Hide the draft as soon as the person validates it; the shell shows the
+    // optimistic bubble and working indicator without waiting for any request.
+    setText("");
+    setAttachments([]);
+    submitLockRef.current = true;
+    void Promise.resolve().then(() => {
+      submitLockRef.current = false;
+    });
+    let pending: Promise<void> | void;
     try {
-      if (injecting) {
-        await onInject(trimmed, sent);
-      } else {
-        await onSubmit(trimmed, options, sent);
-      }
-      setText("");
-      setAttachments([]);
-    } catch {
-      /* The shell shows the error banner; the draft stays so it can be resent. */
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
+      pending = injecting ? onInject(trimmed, sent) : onSubmit(trimmed, options, sent);
+    } catch (err) {
+      pending = Promise.reject(err);
     }
+    void Promise.resolve(pending).catch(() => {
+      // The shell shows the error banner; restore the draft only if the person
+      // has not already started typing the next message.
+      setText((current) => (current ? current : snapshotText));
+      setAttachments((current) => (current.length ? current : snapshotAttachments));
+    });
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void submit();
+      submit();
     }
   }
 
@@ -272,37 +297,34 @@ export function Composer({
           onPaste={onPaste}
           rows={1}
         />
-        {showStop ? (
+        {running && (
           <button
             type="button"
-            className="danger"
+            className="composer-icon-btn composer-stop-btn"
             data-testid="composer-stop"
+            aria-label={stopping ? "Stopping" : "Stop"}
+            title={stopping ? "Stopping…" : "Stop run"}
+            disabled={stopping}
             onClick={onStop}
           >
-            Stop
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="primary"
-            data-testid="composer-submit"
-            disabled={
-              disabled || stopping || uploading || sending || (!text.trim() && ready.length === 0)
-            }
-            onClick={() => void submit()}
-          >
-            {stopping ? "Stopping…" : sending ? "Sending…" : "Send"}
+            {stopping ? <span className="button-spinner" aria-hidden /> : <StopIcon />}
           </button>
         )}
+        <button
+          type="button"
+          className="primary composer-icon-btn composer-send-btn"
+          data-testid="composer-submit"
+          aria-label="Send"
+          title="Send"
+          disabled={disabled || stopping || uploading || (!text.trim() && ready.length === 0)}
+          onClick={submit}
+        >
+          <SendIcon />
+        </button>
       </div>
       {stopping && (
         <span className="composer-note" data-testid="composer-note">
           stopping the current work now — your snapshot is being saved…
-        </span>
-      )}
-      {!stopping && (running || mode === "inject-resume") && attachments.length === 0 && (
-        <span className="composer-note" data-testid="composer-stop-hint">
-          empty box + Enter stops the run
         </span>
       )}
     </div>

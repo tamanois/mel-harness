@@ -35,6 +35,7 @@ export function TaskSidebar({
   total,
   hasMore,
   loading = false,
+  loadingMore = false,
   activeTaskId,
   onSelect,
   onNew,
@@ -45,6 +46,7 @@ export function TaskSidebar({
   total: number;
   hasMore: boolean;
   loading?: boolean;
+  loadingMore?: boolean;
   activeTaskId: string;
   onSelect: (taskId: string) => void;
   onNew: () => void;
@@ -116,10 +118,10 @@ export function TaskSidebar({
             type="button"
             className="link see-more"
             data-testid="see-more"
-            disabled={loading}
+            disabled={loadingMore}
             onClick={onLoadMore}
           >
-            {loading ? "loading…" : `See more (${total - tasks.length})`}
+            {loadingMore ? "loading…" : `See more (${total - tasks.length})`}
           </button>
         )}
       </div>

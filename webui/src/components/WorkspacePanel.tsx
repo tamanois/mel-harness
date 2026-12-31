@@ -1,8 +1,9 @@
 /** A read-only browser over the task's workspace and `.task/` evidence. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { downloadFile, listFiles, readFile, type FileContent, type FileEntry } from "../api";
+import { downloadFile, listFiles, type FileEntry } from "../api";
 import { saveBlob } from "../download";
+import { DownloadIcon, FilePreviewModal } from "./FilePreviewModal";
 import { SkeletonRows } from "./Skeleton";
 
 const TABS: Array<{ id: string; label: string; root: string }> = [
@@ -19,36 +20,15 @@ function isHiddenEntry(entry: FileEntry): boolean {
   return name.startsWith(".");
 }
 
-function DownloadIcon() {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <path d="M8 2.5v7.5M8 10 5 7m3 3 3-3" />
-      <path d="M2.5 11.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1" />
-    </svg>
-  );
-}
-
 export function WorkspacePanel({ taskId }: { taskId: string }) {
   const [tab, setTab] = useState(TABS[0].id);
   const [path, setPath] = useState(TABS[0].root);
   const [entries, setEntries] = useState<FileEntry[] | null>(null);
-  const [content, setContent] = useState<FileContent | null>(null);
+  const [preview, setPreview] = useState<FileEntry | null>(null);
   const [error, setError] = useState("");
   const [downloading, setDownloading] = useState<Record<string, boolean>>({});
   const [loadingDir, setLoadingDir] = useState(false);
-  const [loadingFile, setLoadingFile] = useState(false);
   const dirRequestRef = useRef(0);
-  const fileRequestRef = useRef(0);
   const [showHidden, setShowHidden] = useState<boolean>(
     () => localStorage.getItem(HIDDEN_PREF_KEY) === "true",
   );
@@ -93,39 +73,18 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
 
   useEffect(() => {
     setPath(root);
-    setContent(null);
-    fileRequestRef.current += 1;
-    setLoadingFile(false);
+    setPreview(null);
     refresh(root);
   }, [root, refresh]);
 
   function open(entry: FileEntry) {
     if (entry.type === "directory") {
       setPath(entry.path);
-      setContent(null);
-      fileRequestRef.current += 1;
-      setLoadingFile(false);
+      setPreview(null);
       refresh(entry.path);
       return;
     }
-    // A newer file click wins; the older read is dropped when it lands.
-    const request = ++fileRequestRef.current;
-    setContent(null);
-    setLoadingFile(true);
-    readFile(taskId, entry.path)
-      .then((file) => {
-        if (request !== fileRequestRef.current) return;
-        setContent(file);
-        setError("");
-      })
-      .catch((err) => {
-        if (request === fileRequestRef.current) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (request === fileRequestRef.current) setLoadingFile(false);
-      });
+    setPreview(entry);
   }
 
   function download(at: string) {
@@ -189,7 +148,7 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
                 className="link"
                 onClick={() => {
                   setPath(root);
-                  setContent(null);
+                  setPreview(null);
                   refresh(root);
                 }}
               >
@@ -205,7 +164,7 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
                       className="link"
                       onClick={() => {
                         setPath(at);
-                        setContent(null);
+                        setPreview(null);
                         refresh(at);
                       }}
                     >
@@ -268,35 +227,15 @@ export function WorkspacePanel({ taskId }: { taskId: string }) {
             ))}
           </ul>
         )}
-        {loadingFile && !content && (
-          <p className="workspace-empty" data-testid="workspace-preview-loading" role="status">
-            loading file…
-          </p>
-        )}
-        {content && (
-          <div className="workspace-preview">
-            <div className="workspace-preview-head" data-testid="workspace-preview-head">
-              <span className="workspace-preview-path" title={content.path}>
-                {content.path}
-              </span>
-              <button
-                type="button"
-                className="icon-button"
-                aria-label={`Download ${content.path}`}
-                title="Download"
-                data-testid="workspace-content-download"
-                disabled={downloading[content.path] === true}
-                onClick={() => download(content.path)}
-              >
-                <DownloadIcon />
-              </button>
-            </div>
-            <pre className="workspace-content" data-testid="workspace-content">
-              {content.binary ? "(binary file)" : content.content}
-            </pre>
-          </div>
-        )}
       </details>
+      {preview && (
+        <FilePreviewModal
+          key={preview.path}
+          taskId={taskId}
+          path={preview.path}
+          onClose={() => setPreview(null)}
+        />
+      )}
     </section>
   );
 }

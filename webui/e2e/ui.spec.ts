@@ -100,6 +100,26 @@ test("downloads workspace files byte-for-byte from the Files drawer", async ({ p
   }
 });
 
+test("opens text and image file previews in a modal, not the panel", async ({ page }) => {
+  await page.goto("/");
+  await openTask(page, DEMO);
+  await page.getByTestId("drawer-toggle").click();
+  await page.getByTestId("drawer-tab-files").click();
+  await page.locator(".workspace-panel summary").click();
+
+  await page.getByTestId("workspace-entry-notes.txt").click();
+  await expect(page.getByTestId("file-preview-modal")).toBeVisible();
+  await expect(page.getByTestId("file-preview-content")).toContainText("demo workspace notes");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("file-preview-modal")).toBeHidden();
+
+  await page.getByTestId("workspace-entry-photo.png").click();
+  await expect(page.getByTestId("file-preview-image")).toBeVisible();
+  await page.getByTestId("file-preview-backdrop").click({ position: { x: 5, y: 5 } });
+  await expect(page.getByTestId("file-preview-modal")).toBeHidden();
+  await expect(page.getByTestId("workspace-content")).toHaveCount(0);
+});
+
 test("pages a long transcript backwards on scroll and hides dotfiles by default", async ({ page }) => {
   await page.goto(`/#/tasks/${PAGED}`);
   // The newest 30 messages (10..39) load first; scrolling to the top fetches the rest.
@@ -161,14 +181,18 @@ test("injects into a running run and shows the message immediately", async ({ pa
   await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
 });
 
-test("an empty composer while running stops the run", async ({ page }) => {
+test("the separate Stop button stops the run while empty Enter does not", async ({ page }) => {
   await page.goto("/");
   await openTask(page, OLD);
   await startRun(page, "continue please");
+  await expect(page.getByTestId("composer-stop")).toBeVisible();
+  await expect(page.getByTestId("composer-submit")).toHaveAttribute("aria-label", "Send");
+  await page.getByTestId("composer-input").press("Enter");
+  await page.waitForTimeout(200);
+  await expect(page.getByTestId("status-chip")).not.toHaveText("stopped");
   const stopped = page.waitForResponse(
     (response) => response.url().endsWith("/stop") && response.request().method() === "POST",
   );
-  await expect(page.getByTestId("composer-stop")).toBeVisible();
   await page.getByTestId("composer-stop").click();
   expect((await stopped).status()).toBe(200);
   await expect(page.getByTestId("status-chip")).toHaveText("stopped", { timeout: 5_000 });

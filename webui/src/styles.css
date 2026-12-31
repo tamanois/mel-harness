@@ -291,7 +291,16 @@ textarea {
 
 .chat-load-older {
   display: flex;
+  align-items: center;
   justify-content: center;
+  gap: 8px;
+  min-height: 26px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.chat-load-older-label {
+  white-space: nowrap;
 }
 
 .chat-load-older-btn {
@@ -466,8 +475,47 @@ textarea {
   margin-bottom: 0;
 }
 
+.code-block {
+  position: relative;
+}
+
 .markdown pre {
   position: relative;
+  padding-bottom: 28px;
+}
+
+.code-copy-btn {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+@media (hover: none) {
+  .code-copy-btn {
+    opacity: 0.85;
+    pointer-events: auto;
+  }
+}
+
+.code-block:hover .code-copy-btn,
+.code-block:focus-within .code-copy-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.code-copy-btn[data-copied="true"] {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .markdown code {
@@ -1016,6 +1064,51 @@ textarea {
 .composer .danger {
   height: 44px;
   min-width: 84px;
+}
+
+.composer .composer-icon-btn {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.composer .composer-stop-btn {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  color: var(--ink);
+}
+
+.composer .composer-stop-btn:hover:not(:disabled),
+.composer .composer-stop-btn:focus-visible {
+  border-color: var(--fail);
+  color: var(--fail);
+}
+
+.composer .composer-icon-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.button-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .composer-note {
@@ -1836,24 +1929,6 @@ textarea {
   cursor: default;
 }
 
-.workspace-preview-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.workspace-preview-path {
-  flex: 1;
-  min-width: 0;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 0.74rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .workspace-error {
   color: var(--fail);
 }
@@ -1862,14 +1937,70 @@ textarea {
   color: var(--muted);
 }
 
-.workspace-content {
-  background: var(--sunken);
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-sm);
-  padding: 10px 12px;
-  max-height: 300px;
+.file-preview-backdrop {
+  z-index: 70;
+}
+
+.file-preview-modal {
+  max-width: min(920px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.file-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-preview-path {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-preview-size {
+  color: var(--muted);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.file-preview-body {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.file-preview-text {
+  margin: 0;
+  max-height: 70vh;
   overflow: auto;
   font-size: 0.8rem;
+}
+
+.file-preview-image {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  margin: 0 auto;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+.file-preview-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
 }
 
 /* ------------------------------------------------------------ settings page */
@@ -2433,6 +2564,7 @@ textarea {
   .logs-live-dot,
   .tool-card-dot-running,
   .working-dots i,
+  .button-spinner,
   .skeleton-line {
     animation: none;
   }

@@ -148,11 +148,17 @@ export interface RunState {
   logs: LogLine[];
   /** True while the SSE connection to the run is open. */
   connected: boolean;
+  /** True once the SSE stream has connected for this watched run: suppresses
+   *  "reconnecting" before the first connection (including optimistic starts). */
+  everConnected: boolean;
   /** True when rebuilt from a persisted task summary (no live worker). */
   hydrated: boolean;
   /** Prefill/decode speed from the terminal `run_finished` (tok/s), if sent. */
   prefillTokPerSec: number | null;
   decodeTokPerSec: number | null;
+  /** True while the visible metrics are the previous run's snapshot, carried
+   *  over until this run emits its own first `loop`/`run_finished`. */
+  metricsFromPrevious: boolean;
 }
 
 function str(value: unknown): string {
@@ -248,9 +254,34 @@ export function initialRunState(): RunState {
     messages: [],
     logs: [],
     connected: false,
+    everConnected: false,
     hydrated: false,
     prefillTokPerSec: null,
     decodeTokPerSec: null,
+    metricsFromPrevious: false,
+  };
+}
+
+/** Start a new watched run while keeping the previous run's visible metrics in
+ *  the header until the new run reports its own. Callers must pass a previous
+ *  state only when it belongs to the same task. */
+export function seedRunState(previous: RunState | null): RunState {
+  const next = initialRunState();
+  if (!previous) return next;
+  return {
+    ...next,
+    iteration: previous.iteration,
+    limit: previous.limit,
+    cumulative: { ...previous.cumulative },
+    elapsedMs: previous.elapsedMs,
+    context: previous.context ? { ...previous.context } : null,
+    compactions: previous.compactions,
+    stepsTotal: previous.stepsTotal,
+    stepsDone: previous.stepsDone,
+    nextText: previous.nextText,
+    prefillTokPerSec: previous.prefillTokPerSec,
+    decodeTokPerSec: previous.decodeTokPerSec,
+    metricsFromPrevious: true,
   };
 }
 
@@ -344,6 +375,7 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
         context,
         contextMessages: contextMessages ?? next.contextMessages,
         toolCallsMade: toolCalls ?? next.toolCallsMade,
+        metricsFromPrevious: false,
       };
     }
     case "checklist_tick": {
@@ -453,6 +485,7 @@ export function applyEvent(state: RunState, ev: RunEvent): RunState {
         planQuestions: null,
         prefillTokPerSec: num(ev.prefill_tokens_per_second) ?? next.prefillTokPerSec,
         decodeTokPerSec: num(ev.decode_tokens_per_second) ?? next.decodeTokPerSec,
+        metricsFromPrevious: false,
       };
     }
     default:
@@ -478,7 +511,13 @@ export function applyEvents(state: RunState, events: RunEvent[]): RunState {
   return events.reduce(applyEvent, state);
 }
 
-/** Mark the SSE connection state without an event round-trip. */
+/** Mark the SSE connection state without an event round-trip. The first
+ *  successful connection raises `everConnected`; a later drop marks connected
+ *  false while keeping that flag so only a real reconnect shows the hint. */
 export function withConnected(state: RunState, connected: boolean): RunState {
-  return state.connected === connected ? state : { ...state, connected };
+  if (connected) {
+    if (state.connected && state.everConnected) return state;
+    return { ...state, connected: true, everConnected: true };
+  }
+  return state.connected ? { ...state, connected: false } : state;
 }

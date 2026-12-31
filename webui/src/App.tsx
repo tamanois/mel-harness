@@ -49,6 +49,7 @@ import {
   dismissPlanQuestions,
   hydrateRunState,
   initialRunState,
+  seedRunState,
   withConnected,
   type RunState,
 } from "./state";
@@ -74,6 +75,13 @@ interface PendingMessage {
   id: number;
   text: string;
   attachments: AttachmentInfo[];
+}
+
+/** A message sent before the run's worker existed: injected once it attaches. */
+interface QueuedSend {
+  text: string;
+  attachments: AttachmentInfo[];
+  pendingId: number;
 }
 
 /** One fetched transcript entry mapped onto the chat list's shape. */
@@ -155,7 +163,10 @@ export default function App() {
   const [taskTotal, setTaskTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [tasksLoading, setTasksLoading] = useState(false);
+  const [tasksLoadingMore, setTasksLoadingMore] = useState(false);
   const [loadedPages, setLoadedPages] = useState(0);
+  const tasksRequestRef = useRef(0);
+  const tasksLoadingMoreRef = useRef(false);
 
   const taskId = route.name === "task" ? route.taskId : "";
   const lastTaskRef = useRef("");
@@ -177,6 +188,12 @@ export default function App() {
   const olderPagesRef = useRef(0);
   const [state, setState] = useState<RunState | null>(null);
   const [workerId, setWorkerId] = useState("");
+  // A create/resume request is in flight: show the working indicator (and keep
+  // the composer able to queue the next message) before a worker exists.
+  const [pendingStart, setPendingStart] = useState(false);
+  const creatingRef = useRef(false);
+  const stopRequestedRef = useRef(false);
+  const outboxRef = useRef<QueuedSend[]>([]);
   // Sent messages shown immediately, before the run's transcript event lands.
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
   const pendingSeqRef = useRef(0);
@@ -200,32 +217,49 @@ export default function App() {
 
   // ---- task list (paged ------------------------------------------------------------
 
-  const loadTasks = useCallback(async (pages = 1) => {
-    setTasksLoading(true);
-    try {
-      let offset = 0;
-      const pageTasks: TaskInfo[] = [];
-      let total = 0;
-      let more = false;
-      for (let page = 0; page < pages; page++) {
-        const result = await listTasks(PAGE_SIZE, offset);
-        pageTasks.push(...result.tasks);
-        total = result.total;
-        more = result.has_more;
-        offset = pageTasks.length;
+  const loadTasks = useCallback(
+    async (pages = 1, options: { silent?: boolean; more?: boolean } = {}) => {
+      const silent = options.silent === true;
+      const more = options.more === true;
+      const request = ++tasksRequestRef.current;
+      if (!silent) setTasksLoading(true);
+      if (more) {
+        tasksLoadingMoreRef.current = true;
+        setTasksLoadingMore(true);
       }
-      setTasks(pageTasks);
-      setTaskTotal(total);
-      setHasMore(more);
-      setLoadedPages(pages);
-      loadedPagesRef.current = pages;
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) setTokenPrompt(true);
-      else setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTasksLoading(false);
-    }
-  }, []);
+      try {
+        let offset = 0;
+        const pageTasks: TaskInfo[] = [];
+        let total = 0;
+        let hasMore = false;
+        for (let page = 0; page < pages; page++) {
+          const result = await listTasks(PAGE_SIZE, offset);
+          if (request !== tasksRequestRef.current) return;
+          pageTasks.push(...result.tasks);
+          total = result.total;
+          hasMore = result.has_more;
+          offset = pageTasks.length;
+        }
+        if (request !== tasksRequestRef.current) return;
+        setTasks(pageTasks);
+        setTaskTotal(total);
+        setHasMore(hasMore);
+        setLoadedPages(pages);
+        loadedPagesRef.current = pages;
+      } catch (err) {
+        if (request !== tasksRequestRef.current) return;
+        if (err instanceof ApiError && err.status === 401) setTokenPrompt(true);
+        else if (!silent) setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (more) {
+          tasksLoadingMoreRef.current = false;
+          setTasksLoadingMore(false);
+        }
+        if (!silent) setTasksLoading(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     void loadTasks(1);
@@ -316,7 +350,7 @@ export default function App() {
     setOlderCursor("");
     void reloadTranscript(taskId);
     // The task list carries live status: refresh it when the selected task changes.
-    void loadTasks(loadedPagesRef.current || 1);
+    void loadTasks(loadedPagesRef.current || 1, { silent: true });
   }, [taskId, reloadTranscript, loadTasks]);
 
   // ---- live run attach --------------------------------------------------------------
@@ -325,12 +359,15 @@ export default function App() {
     // Already streaming this worker: re-attaching would wipe the live state and
     // the stream effect would not restart (workerId is unchanged).
     if (workerIdRef.current === id) return;
+    const previous = stateRef.current;
+    const sameTask = Boolean(taskIdRef.current) && previous?.taskId === taskIdRef.current;
     workerIdRef.current = id;
     streamRef.current?.abort();
     lastSeqRef.current = null;
     setStopPending(false);
+    setPendingStart(false);
     setWorkerId(id);
-    setState(initialRunState());
+    setState(seedRunState(sameTask ? previous : null));
   }, []);
 
   const detach = useCallback(() => {
@@ -406,7 +443,7 @@ export default function App() {
           flush();
           // The worker has exited: re-list so a finished task's live pulse clears
           // (the terminal refresh can race the server marking the worker done).
-          void loadTasks(loadedPagesRef.current || 1);
+          void loadTasks(loadedPagesRef.current || 1, { silent: true });
           const current = stateRef.current;
           if (current === null || TERMINAL.has(current.status) || current.hydrated) return;
           // The stream closed without a terminal event (the worker was killed after
@@ -446,6 +483,13 @@ export default function App() {
   }, [workerId, loadTasks]);
 
   const terminal = state !== null && TERMINAL.has(state.status);
+  const provisionalState: RunState | null = pendingStart
+    ? {
+        ...seedRunState(state && taskId && state.taskId === taskId ? state : null),
+        status: "starting",
+      }
+    : null;
+  const displayState = provisionalState ?? state;
   const watchedTaskId = state?.taskId || "";
   stateRef.current = state;
   taskIdRef.current = taskId;
@@ -505,7 +549,7 @@ export default function App() {
     } else {
       void reloadTranscript(taskId);
     }
-    void loadTasks(1);
+    void loadTasks(loadedPagesRef.current || 1, { silent: true });
   }, [terminal, taskId, reloadTranscript, loadTasks]);
 
   const currentTask = useMemo(
@@ -513,8 +557,10 @@ export default function App() {
     [tasks, taskId],
   );
 
-  const running = Boolean(workerId) && state !== null && !terminal && !stopPending;
+  const live = Boolean(workerId) && state !== null && !terminal;
+  const running = live && !stopPending;
   const paused = running && state?.status === "paused";
+  const composerBusy = live || pendingStart;
 
   // While anything is executing, keep the sidebar's live status fresh.
   const anyLive =
@@ -522,7 +568,8 @@ export default function App() {
   useEffect(() => {
     if (!anyLive) return;
     const timer = window.setInterval(() => {
-      void loadTasks(loadedPagesRef.current || 1);
+      if (tasksLoadingMoreRef.current) return;
+      void loadTasks(loadedPagesRef.current || 1, { silent: true });
     }, 5000);
     return () => window.clearInterval(timer);
   }, [anyLive, loadTasks]);
@@ -568,8 +615,48 @@ export default function App() {
     });
   }
 
+  function stopWorker(id: string) {
+    setStopPending(true);
+    stopRun(id).catch((err) => {
+      setStopPending(false);
+      fail(err);
+    });
+  }
+
+  /** Queue a send that arrived while the first create/resume was in flight. */
+  function queueForAttach(text: string, attachments: AttachmentInfo[] = []) {
+    if (!text.trim() && attachments.length === 0) return;
+    const pendingId = addPending(text, attachments);
+    outboxRef.current.push({ text, attachments, pendingId });
+  }
+
+  async function flushOutbox(id: string) {
+    const queued = outboxRef.current.splice(0);
+    for (const item of queued) {
+      const attachmentIds = item.attachments.map((entry) => entry.upload_id);
+      try {
+        await injectMessage(
+          id,
+          item.text,
+          attachmentIds,
+          keyForSubmission(`inject|${id}|${item.text}|${attachmentIds.join(",")}`),
+        );
+        submissionKeysRef.current = null;
+      } catch (err) {
+        removePending(item.pendingId);
+        fail(err);
+      }
+    }
+  }
+
   async function handleCreate(goal: string, options: { exec_mode?: string; plan_mode?: string; task_reviewer_mode?: string }, attachments: AttachmentInfo[] = []) {
+    if (creatingRef.current) {
+      queueForAttach(goal, attachments);
+      return;
+    }
     setError("");
+    creatingRef.current = true;
+    setPendingStart(true);
     const pendingId = addPending(goal, attachments);
     const attachmentIds = attachments.map((item) => item.upload_id);
     const overrides = {
@@ -594,7 +681,14 @@ export default function App() {
       submissionKeysRef.current = null;
       if (!taskId) draftWorkerRef.current = run.worker_id;
       attach(run.worker_id);
-      void loadTasks(1);
+      if (stopRequestedRef.current) {
+        stopRequestedRef.current = false;
+        for (const item of outboxRef.current.splice(0)) removePending(item.pendingId);
+        stopWorker(run.worker_id);
+      } else {
+        void flushOutbox(run.worker_id);
+      }
+      void loadTasks(loadedPagesRef.current || 1, { silent: true });
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const existing = typeof err.payload?.worker_id === "string" ? err.payload.worker_id : "";
@@ -610,7 +704,17 @@ export default function App() {
               keyForSubmission(`inject|${existing}|${goal}|${attachmentIds.join(",")}`),
             );
             submissionKeysRef.current = null;
+            if (stopRequestedRef.current) {
+              stopRequestedRef.current = false;
+              for (const item of outboxRef.current.splice(0)) removePending(item.pendingId);
+              stopWorker(existing);
+            } else {
+              await flushOutbox(existing);
+            }
           } catch (injectError) {
+            stopRequestedRef.current = false;
+            setStopPending(false);
+            for (const item of outboxRef.current.splice(0)) removePending(item.pendingId);
             removePending(pendingId);
             fail(injectError);
             throw injectError;
@@ -618,15 +722,24 @@ export default function App() {
           return;
         }
       }
+      stopRequestedRef.current = false;
+      setStopPending(false);
+      for (const item of outboxRef.current.splice(0)) removePending(item.pendingId);
       removePending(pendingId);
       fail(err);
-      // Rethrow so the composer keeps the draft text and attachments for a retry.
+      // Rethrow so the composer restores the draft text and attachments for a retry.
       throw err;
+    } finally {
+      creatingRef.current = false;
+      setPendingStart(false);
     }
   }
 
   async function handleInject(text: string, attachments: AttachmentInfo[] = []) {
-    if (!workerId) return;
+    if (!workerId) {
+      if (creatingRef.current) queueForAttach(text, attachments);
+      return;
+    }
     const pendingId = addPending(text, attachments);
     const attachmentIds = attachments.map((item) => item.upload_id);
     try {
@@ -645,12 +758,15 @@ export default function App() {
   }
 
   function handleStop() {
-    if (!workerId || stopPending) return;
-    setStopPending(true);
-    stopRun(workerId).catch((err) => {
-      setStopPending(false);
-      fail(err);
-    });
+    if (stopPending) return;
+    if (!workerId) {
+      if (creatingRef.current) {
+        stopRequestedRef.current = true;
+        setStopPending(true);
+      }
+      return;
+    }
+    stopWorker(workerId);
   }
 
   function handlePauseResume() {
@@ -674,7 +790,7 @@ export default function App() {
         setPendingMessages([]);
         setTasks((current) => current.filter((task) => task.task_id !== taskId));
         navigate({ name: "new" });
-        void loadTasks(1);
+        void loadTasks(loadedPagesRef.current || 1, { silent: true });
       })
       .catch(fail)
       .finally(() => setDeleting(false));
@@ -716,7 +832,7 @@ export default function App() {
     setAuthToken(tokenDraft.trim());
     setTokenPrompt(false);
     setTokenDraft("");
-    void loadTasks(loadedPages || 1);
+    void loadTasks(loadedPagesRef.current || loadedPages || 1);
   }
 
   // ---- render -------------------------------------------------------------------------
@@ -753,19 +869,35 @@ export default function App() {
     route.name === "new" ? pendingChat : [...liveMessages, ...pendingChat];
 
   // A pending user bubble clears as soon as the run's live transcript (which
-  // replays from seq 0) or the reloaded newest page carries it. No history
-  // counting is needed now that only the newest page is fetched.
+  // replays from seq 0) or the reloaded newest page carries it. Match one
+  // source message per pending bubble so rapid duplicate texts keep their
+  // second optimistic bubble until a second echo arrives. While a new run is
+  // live, only its own messages count (older history never clears a new send).
   useEffect(() => {
     if (pendingMessages.length === 0) return;
-    const source = state && state.messages.length > 0 ? state.messages : baseMessages;
+    const source =
+      state && !terminal
+        ? state.messages
+        : [...baseMessages, ...(state?.messages ?? [])];
     setPendingMessages((current) => {
-      const next = current.filter(
-        (pending) => !source.some((message) => pendingCarried(message, pending)),
-      );
-      return next.length === current.length ? current : next;
+      if (current.length === 0) return current;
+      const used = new Set<number>();
+      const matched = new Set<number>();
+      current.forEach((pending, pendingIndex) => {
+        for (let index = 0; index < source.length; index += 1) {
+          if (used.has(index)) continue;
+          if (pendingCarried(source[index], pending)) {
+            used.add(index);
+            matched.add(pendingIndex);
+            break;
+          }
+        }
+      });
+      if (matched.size === 0) return current;
+      return current.filter((_, index) => !matched.has(index));
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, baseMessages, pendingMessages.length]);
+  }, [state, baseMessages, pendingMessages.length, terminal]);
 
   const showChat = route.name === "task" || route.name === "new";
   const title =
@@ -793,6 +925,7 @@ export default function App() {
           total={taskTotal}
           hasMore={hasMore}
           loading={tasksLoading}
+          loadingMore={tasksLoadingMore}
           activeTaskId={taskId}
           onSelect={(id) => {
             setPendingMessages([]);
@@ -804,7 +937,7 @@ export default function App() {
             navigate({ name: "new" });
             setSidebarOpen(false);
           }}
-          onLoadMore={() => void loadTasks(loadedPages + 1)}
+          onLoadMore={() => void loadTasks(loadedPagesRef.current + 1, { more: true })}
           onOpenMenu={() => setSideMenuOpen((open) => !open)}
         />
         {sideMenuOpen && (
@@ -861,7 +994,7 @@ export default function App() {
               {title}
             </span>
           )}
-          {route.name === "task" && state && <StatusStrip state={state} compact />}
+          {route.name === "task" && displayState && <StatusStrip state={displayState} compact />}
           <span className="chat-header-actions">
             {route.name === "task" && (
               <>
@@ -952,9 +1085,9 @@ export default function App() {
                 loadingOlder={loadingOlder}
                 onLoadOlder={() => void loadOlderMessages()}
               />
+              {showChat && displayState && <WorkingIndicator state={displayState} />}
               {route.name === "task" && workerId && state && (
                 <>
-                  <WorkingIndicator state={state} />
                   {state.approval && (
                     <ApprovalCard
                       card={state.approval}
@@ -998,13 +1131,13 @@ export default function App() {
                 mode={
                   route.name === "new"
                     ? "create"
-                    : running
-                      ? paused
+                    : live
+                      ? state?.status === "paused"
                         ? "inject-resume"
                         : "inject"
                       : "resume"
                 }
-                running={running}
+                running={composerBusy}
                 stopping={stopPending}
                 disabled={route.name === "task" && !taskId}
                 onSubmit={handleCreate}

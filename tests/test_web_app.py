@@ -891,6 +891,41 @@ class TaskArtifactTests(_AppTestCase):
         self.assertEqual(evidence.status_code, 200)
         self.assertEqual(evidence.content, b"the fetched page\n")
 
+    def test_download_inline_serves_raster_images_with_their_media_type(self):
+        task_id = self._seed()
+        workspace = Path(self._tmp.name) / "workspace"
+        (workspace / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\xffphoto")
+        client = self._client(_settings(self.agent_dir, llm_agent_access_mode="limited"))
+        response = client.get(
+            f"/api/tasks/{task_id}/download",
+            params={"path": "photo.png", "inline": "true"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"\x89PNG\r\n\x1a\n\x00\xffphoto")
+        self.assertEqual(response.headers["content-type"], "image/png")
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        self.assertTrue(response.headers["content-disposition"].startswith("inline;"))
+        plain = client.get(f"/api/tasks/{task_id}/download", params={"path": "photo.png"})
+        self.assertEqual(plain.headers["content-type"], "application/octet-stream")
+        self.assertTrue(plain.headers["content-disposition"].startswith("attachment;"))
+
+    def test_download_inline_keeps_non_images_and_svg_as_attachments(self):
+        task_id = self._seed()
+        workspace = Path(self._tmp.name) / "workspace"
+        (workspace / "diagram.svg").write_text("<svg></svg>", encoding="utf-8")
+        client = self._client(_settings(self.agent_dir, llm_agent_access_mode="limited"))
+        for name in ("notes.txt", "plot.bin", "diagram.svg"):
+            response = client.get(
+                f"/api/tasks/{task_id}/download",
+                params={"path": name, "inline": "true"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["content-type"], "application/octet-stream")
+            self.assertTrue(
+                response.headers["content-disposition"].startswith("attachment;"),
+                name,
+            )
+
     def test_download_sanitizes_quotes_and_control_characters_in_the_filename(self):
         task_id = self._seed()
         workspace = Path(self._tmp.name) / "workspace"

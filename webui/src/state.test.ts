@@ -8,6 +8,7 @@ import {
   hydrateRunState,
   initialRunState,
   phaseLabel,
+  seedRunState,
   withConnected,
   MAX_LOGS,
   MAX_MESSAGES,
@@ -16,6 +17,46 @@ import {
 function ev(type: string, fields: Record<string, unknown> = {}): RunEvent {
   return { v: 3, type, run_id: "run-1", ts: 1, ...fields } as RunEvent;
 }
+
+describe("seedRunState", () => {
+  it("keeps the previous run's visible metrics until the new run reports", () => {
+    const previous = {
+      ...applyEvent(initialRunState(), ev("run_started", { task_id: "t-1", goal: "g" })),
+      cumulative: { prompt_tokens: 600, completion_tokens: 400, total_tokens: 1000 },
+      elapsedMs: 65000,
+      iteration: 20,
+      limit: 40,
+      prefillTokPerSec: 800,
+      decodeTokPerSec: 42,
+      context: { tokens: 50000, limit: 200000, source: "provider" },
+      compactions: 2,
+      stepsTotal: 5,
+      stepsDone: 3,
+      nextText: "next step",
+    };
+    const seeded = seedRunState(previous);
+    expect(seeded.metricsFromPrevious).toBe(true);
+    expect(seeded.status).toBe("starting");
+    expect(seeded.cumulative.total_tokens).toBe(1000);
+    expect(seeded.elapsedMs).toBe(65000);
+    expect(seeded.iteration).toBe(20);
+    expect(seeded.prefillTokPerSec).toBe(800);
+    expect(seeded.decodeTokPerSec).toBe(42);
+    expect(seeded.stepsDone).toBe(3);
+    const fresh = applyEvent(seeded, ev("loop", { iteration: 1, cumulative_usage: { total_tokens: 50 } }));
+    expect(fresh.metricsFromPrevious).toBe(false);
+    expect(fresh.cumulative.total_tokens).toBe(50);
+    expect(fresh.iteration).toBe(1);
+  });
+
+  it("starts clean without a previous state and clears the flag at run_finished", () => {
+    expect(seedRunState(null).metricsFromPrevious).toBe(false);
+    const seeded = seedRunState({ ...initialRunState(), prefillTokPerSec: 500 });
+    expect(seeded.metricsFromPrevious).toBe(true);
+    const finished = applyEvent(seeded, ev("run_finished", { status: "completed" }));
+    expect(finished.metricsFromPrevious).toBe(false);
+  });
+});
 
 describe("applyEvent", () => {
   it("starts a run with its goal and task", () => {
@@ -230,10 +271,17 @@ describe("applyEvent", () => {
     expect(state.decodeTokPerSec).toBe(43.2);
   });
 
-  it("withConnected is idempotent", () => {
+  it("withConnected is idempotent and only marks reconnection after a first connect", () => {
     const state = initialRunState();
+    expect(state.everConnected).toBe(false);
     expect(withConnected(state, false)).toBe(state);
-    expect(withConnected(withConnected(state, true), true).connected).toBe(true);
+    const live = withConnected(state, true);
+    expect(live.connected).toBe(true);
+    expect(live.everConnected).toBe(true);
+    expect(withConnected(live, true)).toBe(live);
+    const dropped = withConnected(live, false);
+    expect(dropped.connected).toBe(false);
+    expect(dropped.everConnected).toBe(true);
   });
 
   it("opens and clears the interactive-plan question card", () => {

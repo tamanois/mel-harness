@@ -121,6 +121,7 @@ const DEMO_FILES = {
   entries: [
     { path: "notes.txt", type: "file", size_bytes: 42 },
     { path: "plot.bin", type: "file", size_bytes: 12 },
+    { path: "photo.png", type: "file", size_bytes: 12 },
     { path: ".env", type: "file", size_bytes: 28 },
     { path: "docs", type: "directory" },
   ],
@@ -130,6 +131,7 @@ const DEMO_FILES = {
 const DOWNLOADS = {
   "notes.txt": Buffer.from("demo workspace notes\n"),
   "plot.bin": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]),
+  "photo.png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3]),
 };
 
 const DEMO_FILE_CONTENT = {
@@ -694,9 +696,11 @@ const server = createServer(async (request, response) => {
     const fixture = DOWNLOADS[rel];
     if (!fixture) return json(response, 400, { detail: `file not found: ${rel}` });
     const name = rel.split("/").pop() || "download";
+    const inline = url.searchParams.get("inline") === "true";
+    const image = inline && /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i.test(name);
     response.writeHead(200, {
-      "content-type": "application/octet-stream",
-      "content-disposition": `attachment; filename="${name}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      "content-type": image ? "image/png" : "application/octet-stream",
+      "content-disposition": `${image ? "inline" : "attachment"}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(name)}`,
       "x-content-type-options": "nosniff",
       "content-length": String(fixture.length),
     });
