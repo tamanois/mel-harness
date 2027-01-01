@@ -820,6 +820,12 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
         help="Most agent-created scheduled jobs that may exist at once.",
     ),
     FieldSpec(
+        "llm_agent_job_skill_creation", "Allow jobs to create skills", "bool", "Jobs",
+        help="Let scheduled job runs author or update skills via save_skill. Off by "
+        "default: jobs run unattended and would change the shared skills library "
+        "without review.",
+    ),
+    FieldSpec(
         "web_jobs_enabled", "Run scheduler in server", "bool", "Jobs",
         help="Fire due jobs while the web server is running.",
     ),
@@ -1124,6 +1130,7 @@ SETTINGS_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "llm_agent_schedule_enabled",
                 "llm_agent_schedule_min_interval_minutes",
                 "llm_agent_schedule_max_jobs",
+                "llm_agent_job_skill_creation",
                 "web_jobs_enabled",
                 "web_jobs_tick_seconds",
                 "web_jobs_max_concurrent",

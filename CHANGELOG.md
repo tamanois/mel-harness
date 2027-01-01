@@ -22,9 +22,18 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and MEDIUM commands and rejects RISKY (and unclassified/reviewer-failed) commands without ever
   asking. Default for scheduled jobs; jobs accept only `disabled`, `job` and `dangerous`.
 - Settings: `LLM_AGENT_SCHEDULE_ENABLED`, `LLM_AGENT_SCHEDULE_MIN_INTERVAL_MINUTES`,
-  `LLM_AGENT_SCHEDULE_MAX_JOBS`, `WEB_JOBS_ENABLED`, `WEB_JOBS_TICK_SECONDS`,
-  `WEB_JOBS_MAX_CONCURRENT`, `WEB_JOBS_DEFAULT_RETENTION_RUNS`,
+  `LLM_AGENT_SCHEDULE_MAX_JOBS`, `LLM_AGENT_JOB_SKILL_CREATION`, `WEB_JOBS_ENABLED`,
+  `WEB_JOBS_TICK_SECONDS`, `WEB_JOBS_MAX_CONCURRENT`, `WEB_JOBS_DEFAULT_RETENTION_RUNS`,
   `WEB_JOBS_DEFAULT_RETENTION_DAYS`.
+
+### Fixed
+
+- **Job run stores** — a scheduled job run builds global memory and the skills library from its
+  unbound settings (`LLM_AGENT_DIR`), not from the workspace binding, so job runs share the same
+  stores as interactive runs instead of creating private copies inside the shared workspace.
+- **Job skill authoring is off by default** — scheduled job runs no longer get `save_skill`
+  (and the read-only `skills` tool description drops the mention) unless
+  `LLM_AGENT_JOB_SKILL_CREATION=true`; the read-only `skills` tool stays available.
 
 ## [0.3.0] - 2026-12-29
 

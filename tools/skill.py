@@ -11,6 +11,7 @@ alongside the author's feedback.
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable
 from functools import partial
@@ -118,9 +119,27 @@ SAVE_SKILL_TOOL: dict[str, Any] = {
 }
 
 
-def skills_tool(store: "SkillStore") -> ToolSet:
-    """The read-only skills tool, bound to one store."""
-    return ToolSet.of(ToolSpec.from_schema(SKILLS_TOOL, partial(skills, store)))
+def _skills_schema(allow_authoring: bool) -> dict[str, Any]:
+    """The read-only skills schema, pointing at save_skill only when it is offered."""
+    if allow_authoring:
+        return SKILLS_TOOL
+    schema = copy.deepcopy(SKILLS_TOOL)
+    function = schema["function"]
+    function["description"] = str(function.get("description") or "").replace(
+        " Read-only: skills are authored via save_skill.", " Read-only."
+    )
+    return schema
+
+
+def skills_tool(store: "SkillStore", *, allow_authoring: bool = True) -> ToolSet:
+    """The read-only skills tool, bound to one store.
+
+    ``allow_authoring=False`` drops the save_skill mention from the schema
+    description so a run without the authoring tool never points the model at it.
+    """
+    return ToolSet.of(
+        ToolSpec.from_schema(_skills_schema(allow_authoring), partial(skills, store))
+    )
 
 
 def save_skill_tool(

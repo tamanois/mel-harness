@@ -289,6 +289,11 @@ so a crash never bursts duplicate fires, honours `overlap` (`skip|queue|allow`),
 `web.job_worker` subprocess that runs one turn with `build_agent` (plan/reviewer/interactive off,
 no `schedule_job`, job storage as `.task/`, shared workspace), writes the record (expected result
 + execution report with a model summary and deterministic fallback) and log, prunes and notifies.
+Job runs get the shared workspace plus global memory and read-only `skills` — both stores are
+built from the unbound settings, so they live under `LLM_AGENT_DIR` — while `save_skill` is
+withheld by default: `llm_agent_job_skill_creation` (default false) is the advanced opt-in
+passed as `build_agent(..., with_skill_creation=...)`, and `skills_tool(..., allow_authoring=False)`
+keeps the read-only tool's description free of the removed tool.
 Jobs accept only the non-interactive exec modes `disabled|job|dangerous` (default `job`). The
 agent's `schedule_job` tool is executor-only, bound by callers to a `JobStore` built from the
 unbound settings (not the workspace binding), stamps `source="agent"` + origin, dedupes, enforces

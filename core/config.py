@@ -277,6 +277,12 @@ class Settings(BaseSettings):
         description="Most agent-created scheduled jobs that may exist at once; a new "
         "create is refused beyond this cap.",
     )
+    llm_agent_job_skill_creation: bool = Field(
+        default=False,
+        description="Allow scheduled job runs to author or update skills via save_skill. "
+        "Off by default: jobs run unattended and would change the shared skills library "
+        "without review; the read-only skills tool stays available either way.",
+    )
 
     # --- Web interface (web/) ---------------------------------------------
     web_host: str = Field(

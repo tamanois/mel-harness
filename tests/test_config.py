@@ -853,6 +853,7 @@ class ContextSettingsTests(unittest.TestCase):
         self.assertTrue(settings.llm_agent_skills)
         self.assertEqual(settings.llm_agent_skills_dir, "skills")
         self.assertEqual(settings.llm_agent_skill_creation, "on")
+        self.assertFalse(settings.llm_agent_job_skill_creation)
         self.assertEqual(settings.llm_agent_skill_dedupe_threshold, 0.90)
         self.assertEqual(settings.llm_agent_skill_recall_k, 5)
         self.assertEqual(settings.llm_agent_skill_recall_max_chars, 10_000)

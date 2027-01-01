@@ -353,6 +353,14 @@ class SkillsToolTests(unittest.TestCase):
         self.assertEqual(listed["count"], 1)
         self.assertEqual(listed["skills"][0]["skill_dir"], str((self.root / "alpha").resolve()))
 
+    def test_toolset_without_authoring_hides_the_save_skill_mention(self) -> None:
+        toolset = skills_tool(self.store, allow_authoring=False)
+
+        self.assertEqual(toolset.names, (SKILLS_TOOL["function"]["name"],))
+        schema = toolset.schemas[0]
+        self.assertNotIn("save_skill", schema["function"]["description"])
+        self.assertIn("skill_dir", schema["function"]["description"])
+
 
 class SaveSkillToolTests(unittest.TestCase):
     def setUp(self) -> None:

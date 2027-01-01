@@ -37,6 +37,12 @@ exec `disabled`. Job runs themselves cannot create or change jobs. The tool tell
 `exec_mode_note` which unattended exec policy applies, and the prompt fragment requires it to
 tell the user the job is unattended.
 
+**Job capabilities** — a job run gets the shared workspace, global memory and the read-only
+`skills` library (both durable stores live under `LLM_AGENT_DIR`, not the workspace), but **not**
+`save_skill` by default: jobs run unattended and would change the shared skills library without
+review. Set the advanced `LLM_AGENT_JOB_SKILL_CREATION=true` (Settings → Jobs, default `false`)
+to let job runs author skills; `LLM_AGENT_SKILL_CREATION=off` still overrides it.
+
 **Unattended exec mode** — jobs default to `llm_agent_exec_mode=job`: the command reviewer
 auto-approves SAFE and MEDIUM commands and rejects RISKY ones (and a failed reviewer or an
 unclassified command) without ever asking. `disabled` (no shell) and `dangerous` are the other

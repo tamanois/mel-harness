@@ -905,6 +905,23 @@ class SkillsWiringTests(unittest.TestCase):
         self.assertNotIn(SAVE_SKILL_DELEGATION_INSTRUCTIONS, agent.instructions)
         self.assertIn(SKILLS_INSTRUCTIONS, agent.instructions)
 
+    def test_with_skill_creation_false_drops_save_skill_and_its_mention(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True),
+            skills=self._store(),
+            with_skill_creation=False,
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertIn("skills", names)
+        self.assertNotIn("save_skill", names)
+        self.assertNotIn(SAVE_SKILL_DELEGATION_INSTRUCTIONS, agent.instructions)
+        self.assertIn(SKILLS_INSTRUCTIONS, agent.instructions)
+        skills_schema = next(
+            tool for tool in agent.tools or [] if tool["function"]["name"] == "skills"
+        )
+        self.assertNotIn("save_skill", skills_schema["function"]["description"])
+
     def test_subagents_do_not_get_save_skill(self) -> None:
         settings = _settings(llm_agent_dir=self.agent_dir, llm_agent_skills=True)
         file_tools = FileTools(settings.llm_agent_dir)

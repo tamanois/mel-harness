@@ -92,6 +92,7 @@ class JobRunnerTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.settings = support.settings(
             llm_agent_dir=self.dir,
+            llm_agent_access_mode="limited",
             llm_agent_tools=False,
             api_key="none",
             model_name="test-model",
@@ -235,6 +236,55 @@ class JobRunnerTests(unittest.TestCase):
         self.assertEqual(effective.llm_agent_plan_mode, "off")
         self.assertEqual(effective.llm_agent_task_reviewer_mode, "off")
         self.assertFalse(effective.llm_agent_plan_interactive)
+
+    def test_stores_use_the_unbound_agent_dir_not_the_workspace(self) -> None:
+        seen: list[tuple[str, Path]] = []
+
+        def capture(label: str, value: Any):
+            def fake(settings: Any) -> Any:
+                seen.append((label, Path(settings.llm_agent_dir)))
+                return value
+
+            return fake
+
+        with mock.patch.object(
+            job_runner_module, "_global_memory", side_effect=capture("memory", "GM")
+        ), mock.patch.object(
+            job_runner_module, "_skills", side_effect=capture("skills", "SKILLS")
+        ), mock.patch.object(
+            job_runner_module, "build_agent", return_value=_agent_with_tools()
+        ) as build, mock.patch.object(
+            llm_client_module, "completion", return_value=_final("result")
+        ):
+            run_job(self.job, settings=self.settings, store=self.store, run_id="run_stores")
+
+        self.assertEqual(seen, [("memory", self.dir), ("skills", self.dir)])
+        build_settings = build.call_args.args[0]
+        self.assertEqual(
+            Path(build_settings.llm_agent_dir).resolve(),
+            (self.dir / "shared-workspace").resolve(),
+        )
+        self.assertEqual(build.call_args.kwargs["global_memory"], "GM")
+        self.assertEqual(build.call_args.kwargs["skills"], "SKILLS")
+
+    def test_job_skill_creation_is_off_by_default_and_configurable(self) -> None:
+        self.assertFalse(self.settings.llm_agent_job_skill_creation)
+        with mock.patch.object(
+            job_runner_module, "build_agent", return_value=_agent_with_tools()
+        ) as build, mock.patch.object(
+            llm_client_module, "completion", return_value=_final("result")
+        ):
+            run_job(self.job, settings=self.settings, store=self.store, run_id="run_no_skill")
+        self.assertFalse(build.call_args.kwargs["with_skill_creation"])
+
+        enabled = self.settings.model_copy(update={"llm_agent_job_skill_creation": True})
+        with mock.patch.object(
+            job_runner_module, "build_agent", return_value=_agent_with_tools()
+        ) as build, mock.patch.object(
+            llm_client_module, "completion", return_value=_final("result")
+        ):
+            run_job(self.job, settings=enabled, store=self.store, run_id="run_with_skill")
+        self.assertTrue(build.call_args.kwargs["with_skill_creation"])
 
 
 class _ScriptedStdin:

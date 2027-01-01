@@ -403,6 +403,7 @@ def build_toolset(
     schedule_store: JobStore | None = None,
     schedule_origin: Mapping[str, Any] | None = None,
     with_schedule: bool = True,
+    with_skill_creation: bool = True,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -489,14 +490,15 @@ def build_toolset(
                 global_memory_recall_tool(global_memory)
             )
         )
-    if skills is not None and gate.may_build("skills"):
-        parts.append(skills_tool(skills))
-    if (
-        skills is not None
-        and with_exec
+    authoring_on = bool(
+        with_exec
+        and with_skill_creation
         and settings.llm_agent_skill_creation == "on"
         and gate.may_build("save_skill")
-    ):
+    )
+    if skills is not None and gate.may_build("skills"):
+        parts.append(skills_tool(skills, allow_authoring=authoring_on))
+    if skills is not None and authoring_on:
         # Skill authoring is a delegation, not a tool of the executor: the author
         # sub-agent writes inside the skills library and tests its scripts in place;
         # the handler verifies the library afterwards (summary/changes/hint).
@@ -885,6 +887,7 @@ def build_agent(
     schedule_store: JobStore | None = None,
     schedule_origin: Mapping[str, Any] | None = None,
     with_schedule: bool = True,
+    with_skill_creation: bool = True,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
 
@@ -924,6 +927,7 @@ def build_agent(
             schedule_store=schedule_store,
             schedule_origin=schedule_origin,
             with_schedule=with_schedule,
+            with_skill_creation=with_skill_creation,
         )
         # Only the delegation tools (browser_explore, computer_use) reach the executor;
         # the raw MCP tools stay in their sub-agents, so their output never grows the

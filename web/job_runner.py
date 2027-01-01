@@ -206,8 +206,10 @@ def run_job(
             job.options.exec_mode,
         )
         workspace_settings = bind_workspace(effective, layout)
-        global_memory = _global_memory(workspace_settings)
-        skills = _skills(workspace_settings)
+        # The durable stores live in the real agent container (LLM_AGENT_DIR), not
+        # under the shared workspace the file tools are bound to.
+        global_memory = _global_memory(effective)
+        skills = _skills(effective)
         agent = build_agent(
             workspace_settings,
             memory_store=None,
@@ -218,6 +220,7 @@ def run_job(
             goal=job.goal,
             cancel=scope,
             with_schedule=False,
+            with_skill_creation=bool(effective.llm_agent_job_skill_creation),
         )
         session = ChatSession(
             LLMClient(workspace_settings),

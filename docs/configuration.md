@@ -76,6 +76,7 @@ modes `disabled`, `job` and `dangerous`.
 | `LLM_AGENT_SCHEDULE_ENABLED` | `true` | offer the executor the `schedule_job` tool |
 | `LLM_AGENT_SCHEDULE_MIN_INTERVAL_MINUTES` | `15` | shortest gap between two fires accepted from the agent |
 | `LLM_AGENT_SCHEDULE_MAX_JOBS` | `50` | most active agent-created jobs allowed at once |
+| `LLM_AGENT_JOB_SKILL_CREATION` | `false` | allow job runs to author/update skills via `save_skill` (advanced; off because jobs run unattended) |
 | `WEB_JOBS_ENABLED` | `true` | run the scheduler tick loop inside the web server |
 | `WEB_JOBS_TICK_SECONDS` | `15` | seconds between scheduler ticks |
 | `WEB_JOBS_MAX_CONCURRENT` | `2` | most job runs executing at the same time |
