@@ -3,6 +3,29 @@
 Notable changes to Mel-harness, newest first.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Scheduled jobs** — first-class jobs (`LLM_AGENT_DIR/jobs/<id>/`) fired by a web-server
+  scheduler tick loop: a self-contained `goal` on a 5-field cron schedule or once at a timestamp,
+  each run isolated from tasks and the chat with its expected result, an execution report
+  (model-written summary plus deterministic stats) and a log. The Jobs page (`#/jobs`) lists and
+  edits jobs, shows run history with result/report/log, and supports run-now, stop, delete,
+  one-shot jobs, overlap/catch-up policies and two-criteria retention (keep last N runs and max
+  age). REST endpoints under `/api/jobs`.
+- **Agent scheduling tool** — `schedule_job` (create/list/update/pause/resume/cancel) lets the
+  executor create jobs from a conversation, with dedupe, interval floor, active-job cap, a 90-day
+  default expiry, origin tracking and a recursion guard; it never widens autonomy and tells the
+  user the unattended exec policy.
+- **`job` exec mode** — unattended command authorization: the command reviewer auto-approves SAFE
+  and MEDIUM commands and rejects RISKY (and unclassified/reviewer-failed) commands without ever
+  asking. Default for scheduled jobs; jobs accept only `disabled`, `job` and `dangerous`.
+- Settings: `LLM_AGENT_SCHEDULE_ENABLED`, `LLM_AGENT_SCHEDULE_MIN_INTERVAL_MINUTES`,
+  `LLM_AGENT_SCHEDULE_MAX_JOBS`, `WEB_JOBS_ENABLED`, `WEB_JOBS_TICK_SECONDS`,
+  `WEB_JOBS_MAX_CONCURRENT`, `WEB_JOBS_DEFAULT_RETENTION_RUNS`,
+  `WEB_JOBS_DEFAULT_RETENTION_DAYS`.
+
 ## [0.3.0] - 2026-12-29
 
 Full comparison: [`0.2.0...0.3.0`](https://github.com/tamanois/mel-harness/compare/0.2.0...0.3.0).

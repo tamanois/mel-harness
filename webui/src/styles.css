@@ -2624,3 +2624,370 @@ textarea {
     max-width: 94%;
   }
 }
+
+/* ---------------------------------------------------------------- jobs page */
+
+.jobs-page {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 28px 60px;
+}
+
+.chat-header + .jobs-page {
+  padding-top: 18px;
+}
+
+.jobs-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.jobs-head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.jobs-new {
+  margin-left: auto;
+}
+
+.jobs-notice {
+  color: var(--ok);
+  font-size: 0.84rem;
+  margin: 0 0 10px;
+}
+
+.jobs-layout {
+  display: grid;
+  grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .jobs-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.jobs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.jobs-empty {
+  padding: 14px;
+  border: 1px dashed var(--hairline);
+  border-radius: var(--radius-sm);
+}
+
+.job-row {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.job-row-active {
+  border-color: var(--accent);
+}
+
+.job-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.job-row-title {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  color: inherit;
+}
+
+.job-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 0.78rem;
+}
+
+.job-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.job-row-actions button {
+  padding: 3px 8px;
+  font-size: 0.78rem;
+}
+
+.agent-badge {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.job-status {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.job-status-running {
+  color: var(--accent);
+}
+
+.job-status-completed {
+  color: var(--ok);
+}
+
+.job-status-failed,
+.job-status-expired {
+  color: var(--fail);
+}
+
+.jobs-detail {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.jobs-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.jobs-detail-head h3,
+.jobs-detail-head h4 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.jobs-detail-head .link {
+  margin-left: auto;
+}
+
+.jobs-section-title {
+  margin: 18px 0 8px;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
+.job-origin {
+  font-size: 0.78rem;
+  margin: 0 0 8px;
+}
+
+.job-goal-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  margin: 10px 0 4px;
+}
+
+.job-goal-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  background: color-mix(in srgb, var(--hairline) 35%, transparent);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  margin: 0 0 10px;
+}
+
+.job-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px 14px;
+  margin: 8px 0;
+  font-size: 0.8rem;
+}
+
+.job-facts dt {
+  color: var(--muted);
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.job-facts dd {
+  margin: 0;
+  word-break: break-word;
+}
+
+.jobs-runs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.jobs-runs-table th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  border-bottom: 1px solid var(--hairline);
+  padding: 4px 6px;
+}
+
+.jobs-runs-table td {
+  border-bottom: 1px solid var(--hairline);
+  padding: 5px 6px;
+  vertical-align: top;
+}
+
+.job-run-active {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.job-run-summary {
+  max-width: 340px;
+}
+
+.job-run-trigger {
+  font-size: 0.7rem;
+}
+
+.job-run-detail {
+  margin-top: 16px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+}
+
+.job-report-summary {
+  margin: 0 0 8px;
+  font-size: 0.86rem;
+}
+
+.jobs-log {
+  max-height: 340px;
+  overflow: auto;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  margin-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+
+.job-editor {
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.job-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+}
+
+.job-field > span {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.job-field input,
+.job-field textarea,
+.job-field select {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+}
+
+.job-fieldset {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.job-fieldset legend {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  padding: 0 4px;
+}
+
+.jobs-kind-toggle {
+  display: flex;
+  gap: 8px;
+}
+
+.jobs-presets {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.jobs-presets button {
+  font-size: 0.74rem;
+  padding: 3px 8px;
+}
+
+.job-preview {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.jobs-option-row {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.jobs-option-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px 14px;
+}
+
+.job-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+}
+
+.job-form-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}

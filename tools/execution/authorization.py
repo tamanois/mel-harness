@@ -1,11 +1,14 @@
 """Authorization policy for the exec tool.
 
-Five modes map one proposed command to a decision, by increasing autonomy:
+Six modes map one proposed command to a decision, by increasing autonomy:
 
 * ``disabled``   - reject (the tool should not even be offered).
 * ``manual``     - ask the user, every time.
 * ``review``     - a command reviewer auto-approves SAFE, asks for MEDIUM and
                    rejects RISKY; a command reviewer failure falls back to asking the user.
+* ``job``        - unattended: a command reviewer auto-approves SAFE and MEDIUM and
+                   rejects RISKY (and anything unclassified, or a reviewer failure).
+                   It never prompts a human, so no decision can be left waiting.
 * ``permissive`` - a command reviewer auto-approves SAFE and MEDIUM, asks for RISKY and
                    runs it anyway when the answer times out or nobody can be asked, so an
                    explicit refusal is the only rejection. A command reviewer failure
@@ -16,7 +19,8 @@ The user prompt is synchronous and bounded by an approval timeout: it waits on
 stdin through :func:`core.prompt.read_line`. When stdin is not a terminal the
 decision is ``unavailable``, which ``manual`` and ``review`` treat as a rejection
 (fail closed) while ``permissive`` treats it as consent, so an unattended run
-fails closed in the cautious modes and never hangs in the permissive one.
+fails closed in the cautious modes and never hangs in the permissive one. ``job``
+never asks at all: SAFE and MEDIUM run, everything else fails closed.
 """
 
 from __future__ import annotations
@@ -79,13 +83,16 @@ def authorize(
     if mode == "disabled":
         return Decision(False, "execution_disabled")
 
-    if mode in {"review", "permissive"}:
+    if mode in {"review", "permissive", "job"}:
         assessment = command_reviewer(request) if command_reviewer is not None else None
         if assessment is None:
             if mode == "permissive":
                 # The risk is unknown: still ask when a user is reachable, but never
                 # block an unattended run on a broken reviewer.
                 return _ask(request, prompt, approval_timeout, on_timeout="approve")
+            if mode == "job":
+                # Nobody is there to answer: a broken reviewer fails closed.
+                return Decision(False, "review_unavailable")
             # A broken command reviewer must never approve: fall back to asking the user,
             # and report the command reviewer failure when nobody is available to ask.
             decision = _ask(request, prompt, approval_timeout)
@@ -94,6 +101,12 @@ def authorize(
             return decision
         risk = assessment.get("risk")
         justification = assessment.get("justification")
+        if mode == "job":
+            if risk in {"SAFE", "MEDIUM"}:
+                return Decision(True, "security_review", risk, justification)
+            # RISKY, and any value the reviewer was not supposed to produce, is
+            # rejected rather than asked: an unattended run has no human to ask.
+            return Decision(False, "security_review", risk, justification)
         if mode == "permissive":
             if risk in {"SAFE", "MEDIUM"}:
                 return Decision(True, "security_review", risk, justification)

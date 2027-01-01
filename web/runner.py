@@ -34,6 +34,7 @@ from agents import ChatSession, RunResult, RunStatus  # noqa: E402
 from agents import checkpoint, planner  # noqa: E402
 from agents import summary as summary_agent  # noqa: E402
 from agents.journal import Journal, REVIEWER_SCOPE, read_journal  # noqa: E402
+from agents.jobs import JobStore  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.session import SessionTotals  # noqa: E402
 from agents.tasks import (  # noqa: E402
@@ -451,6 +452,8 @@ class Runner:
             },
         )
         self.run_id = record.run_id
+        schedule_store = JobStore(settings)
+        schedule_origin = {"task_id": layout.task_id, "run_id": record.run_id}
         self._approvals.run_id = record.run_id
         self._plan_questions.run_id = record.run_id
         # A web run notifies through Telegram and the browser — never the desktop
@@ -533,6 +536,8 @@ class Runner:
                 user_text=typed_goal,
                 notes=notes,
                 prior_messages=prior_messages,
+                schedule_store=schedule_store,
+                schedule_origin=schedule_origin,
             )
             if status == "failed" and not error and self._run is not None:
                 # The loop reported a failed turn instead of raising: surface its
@@ -670,6 +675,8 @@ class Runner:
         user_text: str = "",
         notes: list[str],
         prior_messages: Sequence[Mapping[str, Any]] | None = None,
+        schedule_store: Any = None,
+        schedule_origin: Mapping[str, Any] | None = None,
     ) -> str:
         """The CLI's phase sequence, web-shaped; returns the run status."""
         append_entry = self._journal_sink(journal)
@@ -866,6 +873,8 @@ class Runner:
                     skills=skills,
                     journal_append=self._journal_sink(journal),
                     compaction=compaction,
+                    schedule_store=schedule_store,
+                    schedule_origin=schedule_origin,
                 )
                 self._session = review_session
             return self._closing_audit(
@@ -895,6 +904,8 @@ class Runner:
             skills=skills,
             journal_append=append_entry,
             compaction=compaction,
+            schedule_store=schedule_store,
+            schedule_origin=schedule_origin,
         )
         self._session = session
         if resume_checkpoint is not None:
@@ -1375,6 +1386,8 @@ class Runner:
         skills: Any,
         journal_append: Callable[[Mapping[str, Any]], None] | None,
         compaction: Callable[[str], None] | None,
+        schedule_store: Any = None,
+        schedule_origin: Mapping[str, Any] | None = None,
     ) -> ChatSession:
         """Build the executor's session, with the plan addendum when a plan exists."""
         protected: tuple[str, ...] = ()
@@ -1406,6 +1419,8 @@ class Runner:
                 goal=goal,
                 prompt=self._approvals.ask,
                 cancel=self._cancel,
+                schedule_store=schedule_store,
+                schedule_origin=schedule_origin,
             ),
             on_loop=self._on_loop,
             on_message=self._on_message,

@@ -10,8 +10,8 @@ commands, background jobs and MCP browser processes are killed, and background j
 left behind are swept too, so the run ends as stopped within seconds instead of waiting for a slow
 command's timeout.
 The UI also provides light/dark themes, a task sidebar, a run-log modal with a run picker, a
-full-page Settings editor (`.web-settings.json` overlay), a Dependencies page (offline probe plus
-whitelisted installs) and a health page.
+full-page Settings editor (`.web-settings.json` overlay), a Jobs page for scheduled jobs, a
+Dependencies page (offline probe plus whitelisted installs) and a health page.
 
 ```bash
 make web                             # build the SPA if missing, then run the server
@@ -57,6 +57,17 @@ UI pieces:
 - **Approval card** — risk, purpose, narration and reviewer justification; **Approve** / **Deny**
   post to the run's approval endpoint.
 - **Context panel** — provider-measured usage (`provider` vs `estimate`) and last compaction detail.
+- **Jobs page** (`#/jobs`) — scheduled jobs as first-class objects separate from tasks/chat.
+  Lists each job with its schedule, enabled toggle, next/last run, live running state and
+  run-now/stop/edit/delete actions; agent-created jobs carry an **agent** badge whose tooltip (and
+  detail link) points at the origin task. The editor covers name, goal prompt,
+  Recurring | Once schedule (cron presets or an expression, timezone, live next-runs preview from
+  `POST /api/jobs/preview`), non-interactive exec mode (`disabled | job | dangerous`), notify,
+  overlap, catch-up, retention (runs + days), expiry and max runs. Each run detail shows the
+  **Result** (Markdown), the **Execution report** (summary + stats) and the **Log** (parsed line
+  view). Backed by `GET/POST /api/jobs`, `GET/PATCH/DELETE /api/jobs/{id}`,
+  `POST /api/jobs/{id}/run|stop`, `GET /api/jobs/{id}/runs`, `…/runs/{run_id}` and
+  `…/runs/{run_id}/log`; the page polls while open. Job runs never create a task or a chat entry.
 - **Workspace panel** — read-only workspace and `.task/` evidence browser with byte-for-byte
   download. Clicking a file opens a modal preview: text files in a scrollable monospace view
   (with copy/download), whitelisted raster images (PNG/JPEG/GIF/WebP/BMP/AVIF/ICO) rendered inline

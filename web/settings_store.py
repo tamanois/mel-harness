@@ -54,7 +54,7 @@ class FieldSpec:
     step: float | None = None
 
 
-EXEC_MODES = ("disabled", "manual", "review", "permissive", "dangerous")
+EXEC_MODES = ("disabled", "manual", "review", "job", "permissive", "dangerous")
 PLAN_MODES = ("off", "only", "auto", "existing")
 #: Plan modes offered in the settings UI and mode chip (``existing`` stays env/CLI only).
 PLAN_MODE_OPTIONS = ("off", "only", "auto")
@@ -67,6 +67,7 @@ _EXEC_HELP = (
     ("disabled", "The agent never gets a command tool."),
     ("manual", "Every command asks you for approval before it runs."),
     ("review", "A reviewer agent auto-approves safe commands, asks for medium-risk ones and rejects risky ones (asks you when risky)."),
+    ("job", "Unattended: safe and medium-risk commands run on their own, risky ones are rejected. Never asks (the default for scheduled jobs)."),
     ("permissive", "Safe and medium-risk commands run on their own; risky ones ask you, and run if the question times out."),
     ("dangerous", "Everything runs without any review. Only for a sandboxed machine."),
 )
@@ -804,6 +805,42 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
         "web_upload_max_files", "Max attachments per message", "int", "Server", min=1,
         help="Most files one conversation message may carry.",
     ),
+    # --- Jobs -------------------------------------------------------------
+    FieldSpec(
+        "llm_agent_schedule_enabled", "Agent scheduling tool", "bool", "Jobs",
+        help="Let the agent create, edit and cancel scheduled jobs with schedule_job.",
+    ),
+    FieldSpec(
+        "llm_agent_schedule_min_interval_minutes", "Min schedule interval (min)", "int",
+        "Jobs", min=1,
+        help="Shortest allowed gap between two fires of a job.",
+    ),
+    FieldSpec(
+        "llm_agent_schedule_max_jobs", "Max agent-created jobs", "int", "Jobs", min=1,
+        help="Most agent-created scheduled jobs that may exist at once.",
+    ),
+    FieldSpec(
+        "web_jobs_enabled", "Run scheduler in server", "bool", "Jobs",
+        help="Fire due jobs while the web server is running.",
+    ),
+    FieldSpec(
+        "web_jobs_tick_seconds", "Scheduler tick (seconds)", "float", "Jobs", min=1,
+        help="How often the scheduler checks for due jobs.",
+    ),
+    FieldSpec(
+        "web_jobs_max_concurrent", "Max concurrent job runs", "int", "Jobs", min=1,
+        help="Most scheduled job runs executing at the same time.",
+    ),
+    FieldSpec(
+        "web_jobs_default_retention_runs", "Keep last runs (default)", "int", "Jobs",
+        min=1,
+        help="Default number of recent runs kept per job.",
+    ),
+    FieldSpec(
+        "web_jobs_default_retention_days", "Retention days (default)", "int", "Jobs",
+        min=0,
+        help="Default max age of a job run in days; 0 disables the age rule.",
+    ),
 )
 
 FIELD_BY_NAME = {spec.name: spec for spec in EDITABLE_FIELDS}
@@ -819,6 +856,7 @@ GROUPS = (
     "Workspace & storage",
     "Logging",
     "Server",
+    "Jobs",
 )
 
 #: Sub-headings inside each group, by purpose (settings page). Every editable field
@@ -1078,6 +1116,23 @@ SETTINGS_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         ("Security", ("web_auth_token",)),
         ("Attachments", ("web_upload_max_bytes", "web_upload_max_files")),
         ("Binding", ("web_host", "web_port")),
+    ),
+    "Jobs": (
+        (
+            "Scheduling",
+            (
+                "llm_agent_schedule_enabled",
+                "llm_agent_schedule_min_interval_minutes",
+                "llm_agent_schedule_max_jobs",
+                "web_jobs_enabled",
+                "web_jobs_tick_seconds",
+                "web_jobs_max_concurrent",
+            ),
+        ),
+        (
+            "Retention",
+            ("web_jobs_default_retention_runs", "web_jobs_default_retention_days"),
+        ),
     ),
 }
 

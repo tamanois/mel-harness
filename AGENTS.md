@@ -93,6 +93,7 @@ run/resume/review commands lives in `commands.md`.
 | `agents/skills.py` | `SkillStore`: the scanned skills library (`list`/`read`/hybrid `search`, `refresh`, `snapshot`/`layout_problems`); every skill entry carries its absolute `skill_dir`; the Chroma index sits beside the library (`<name>-index`, migrating a legacy in-root `.index/`); degrades to text-only on index failures |
 | `agents/skill_author.py` | Skill-author sub-agent: confined `FileTools` (root IS the library; `<skill>/SKILL.md`, no wrapper, no dot-dirs) + `exec_command` (inherits the run's exec mode) + read-only `skills`, never `save_skill`; must verify with `skills(list)` and test bundled scripts before finishing |
 | `agents/tasks.py` | Task identity: `runtime/task.json` manifest, per-task storage/runtime, `runtime/runs/`, id resolution, `bind_workspace` |
+| `agents/jobs.py` | Scheduled jobs: `JobStore` (`jobs/<id>/job.json`, `runs/<run_id>.json|.log`), in-house 5-field cron parser and `next_fire`, one-shot/cron schedules, `human_schedule`, two-criteria `prune_runs` (count + age) |
 | `agents/summary.py` | Completion-notification summary sidecar: one tools-free, history-free model call (`completion_summary`) seeded with the goal, final report and plan progress; never journals or touches the executor's conversation; degrades to the fallback text |
 | `tools/spec.py` | `ToolSpec` (schema + handler, name read from the schema) and `ToolSet` (merge/select/map) |
 | `tools/policy.py` | `ToolPolicy` (allow/deny), `apply_overrides`, `resolve` — which tools each agent may use |
@@ -105,6 +106,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/global_memory.py` | `global_memory_remember` (`save`/`update`/`forget`) and `global_memory_recall` (semantic query) tools for the durable cross-run store |
 | `tools/skill.py` | `skills` (read-only list/search/read over the `SkillStore`, each result carrying the skill's absolute `skill_dir`) and `save_skill` (delegation tool that runs the skill-author sub-agent and verifies the library afterwards — `summary`/`changes`/`hint`); both export `ToolSet`s and their prompt fragments live here |
 | `tools/investigate.py` | Delegated read-only sub-agent; auto-persists findings; `investigate_tool(runner, store)` |
+| `tools/schedule.py` | `schedule_job` tool (create/list/update/pause/resume/cancel scheduled jobs) bound to a `JobStore` with origin + creator exec mode; `SCHEDULE_INSTRUCTIONS` prompt fragment; no autonomy widening, dedupe, caps, recursion guard |
 | `tools/telegram.py` | `send_file_to_user` delivery tool (`telegram_send_tool(send_fn, resolver=…, max_sends=…)`): sandbox-resolved file upload to the configured Telegram chat with a caption; per-run send cap; offered to the executor only when exec tools are on and Telegram is configured |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`, `FullSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
@@ -120,6 +122,9 @@ run/resume/review commands lives in `commands.md`.
 octet-stream attachment via `FileTools.read_bytes`/`operations.read_file_bytes`, capped at
 `MAX_DOWNLOAD_BYTES`), context snapshot (`GET /api/tasks/{id}/context`), latest-run status summary (`GET /api/tasks/{id}/status`), run list + per-run log tail (`GET /api/tasks/{id}/runs`, `…/runs/<run>/log`), approvals + plan answers, settings GET/PATCH, dependencies probe + whitelisted install actions (`/api/dependencies…`), logs tail, health incl. `name`/`model_configured`/`spa_built`), Bearer-token auth, SSE relay/replay, SPA serving from `webui/dist`; per-run overrides validated against fixed tuples; binds `0.0.0.0` by default (warns when open without a token); `Idempotency-Key` memo on `POST /api/runs` and `…/messages` (bounded TTL map) and gzip middleware (SSE `text/event-stream` excluded) |
 | `web/transcript.py` | Merged task transcript (`read_transcript`): every run's journal oldest-first, keyset cursor `<run_id>:<index>`, newest page when `before` is empty; a page never splits a display group (leading tool results pull in their assistant turn, a leading `plan_summary` pulls in its plan document); legacy tasks (no context pointer) serve only their newest run |
+| `web/job_runner.py` | One scheduled-job run: isolated ephemeral agent turn (`build_agent` with plan/reviewer/schedule disabled, job `exec_mode`, job storage as `.task/`, shared workspace), writes the `JobRun` record (result + execution report) and formatted log, prunes, notifies; no task artifacts |
+| `web/job_worker.py` | One job run per subprocess: JSON-RPC `run_job`/`stop` on stdin, `job_run_finished` event on stdout, SIGTERM cancels the run |
+| `web/scheduler.py` | `JobScheduler`: web-server tick loop (due jobs, concurrency, overlap, catch-up, one-shot completion, expiry/max-runs), live run map (trigger/stop/discard), spawns `web.job_worker` |
 | `web/worker.py` | One run per subprocess: JSON-RPC on stdin, versioned events on stdout (real stdout is redirected to the logger); `_apply_overrides` re-copies `Settings` for the run's exec/plan/reviewer modes |
 | `web/workers.py` | Server-side spawner: one worker per run, `build_worker_env(settings)` re-materializes every Settings field as an uppercase env var (None pops a stale var, `SecretStr` unwrapped, containers JSON-dumped) so the subprocess reads the server's live config |
 | `web/runner.py` | The run inside the worker: reuses the CLI's phase helpers and translates observers into events (phase banners, loop + measured context, checklist ticks, compaction start/finish, approvals, interactive-plan questions); holds the planner's final plan document (`meta.kind="plan"` + `meta.final`, via `_PlanDocumentHold`) until interactive refinement finishes and the summary call returns, then appends the winning plan document and its `plan_summary` back-to-back (a `summarizing the plan` phase surrounds the call); emits run-wide accounting (`cumulative_usage`, `run_elapsed_ms`, `run_tool_calls_made`, `context_messages` on `loop`; total elapsed/usage on `run_finished` and the run record's `fields`); cold resume restores the conversation from `agents/checkpoint.py`'s task-context pointer; journals reviewer turns with `meta.scope="task_reviewer"`; passes a stop-only control into the planner and reviewer; builds a Telegram-only notifier (`desktop=False`) and sends the outcome notice with the shared completion summary; binds conversation-UI attachment ids into the task's `storage/uploads/` and appends the pointer note to the first turn (and at injection boundaries) |
@@ -152,6 +157,7 @@ New code has exactly one home. Put it where the table says, not at the repositor
 | A demo runner | `demo/`, dispatched from `cli/demo.py` |
 | Planning-phase behaviour (plan naming, plan file I/O, planner agent, executor addendum) | `agents/planner.py`; mode dispatch stays in `cli/run_agent.py` |
 | Task working-notes / global memory / evidence / journal store | `agents/`; the model-facing tools live in `tools/` |
+| Scheduled jobs (config, store, cron, retention) | `agents/jobs.py`; the agent tool in `tools/schedule.py`; execution in `web/job_runner.py`/`web/job_worker.py`; tick loop in `web/scheduler.py`; REST endpoints in `web/app.py` |
 | Task identity / workspace layout | `agents/tasks.py`; `.task/` path routing in `tools/files/router.py`; the CLI wiring stays in `cli/` |
 | An evaluation run | `cli/`, manual, never in `tests/` |
 | A web endpoint or SSE event | `web/` — handlers in `app.py`, emission in `runner.py` through `events.py`; a new event kind needs the matching `ALL_KINDS` entry in `webui/src/events.ts` |
@@ -230,9 +236,12 @@ the sandboxed behavior exactly.
 runs the `agents/command_reviewer.py` Agent (no history; by default read-only `read_file` over the shared
 workspace, bounded by `llm_agent_command_reviewer_max_loop`/`_max_calls`, and
 no tools at all when `llm_agent_command_reviewer_read_files` is off) that auto-approves SAFE, asks for MEDIUM
-and rejects RISKY; `permissive` runs the same reviewer but auto-approves SAFE and MEDIUM, asks for
-RISKY and runs it when the prompt times out or no TTY is available, so only an explicit denial
-rejects; `dangerous` skips approval. `permissive` and `dangerous` both log a startup warning.
+and rejects RISKY; `job` runs the same reviewer unattended, auto-approving SAFE and MEDIUM and
+rejecting RISKY, unclassified commands and reviewer failures without ever asking (the default
+exec mode for scheduled jobs); `permissive` runs the same reviewer but auto-approves SAFE and
+MEDIUM, asks for RISKY and runs it when the prompt times out or no TTY is available, so only an
+explicit denial rejects; `dangerous` skips approval. `job`, `permissive` and `dangerous` all log
+a startup warning.
 Privilege escalation (`sudo`/`doas`/`pkexec`/`su`)
 is refused by `authorize()` in every mode; an unset `llm_agent_exec_mode` means `review` in limited
 and full mode. The handler validates
@@ -267,6 +276,25 @@ planner have their own model/api_base/api_key/context overrides
 (`llm_agent_command_reviewer_*`, `llm_agent_planner_context_tokens`, `llm_agent_*_thinking`) layered by
 `command_reviewer_settings()` / `planner_settings()`; empty values, a zero context size and an unset
 thinking toggle fall back to the base config.
+
+**Scheduled jobs** (`agents/jobs.py`, `tools/schedule.py`, `web/scheduler.py`, `web/job_runner.py`,
+`web/job_worker.py`) — a job is a self-contained `goal` plus a 5-field cron schedule or a one-shot
+`run_at`, stored as `LLM_AGENT_DIR/jobs/<job_id>/job.json` with runs as `runs/<run_id>.json|.log`.
+Jobs are **not tasks**: a job run creates no task manifest, journal, checkpoint, planner, task
+reviewer or transcript event and never appears in `tasks/` or the chat. The scheduler tick loop
+runs in the web server lifespan when `web_jobs_enabled`; it stores `next_run_at` before spawning
+so a crash never bursts duplicate fires, honours `overlap` (`skip|queue|allow`), `catch_up`
+(`skip|once`), `expires_at`, `max_runs`, one-shot completion and both retention criteria (count
+`retention_runs`, age `retention_days`; newest + running runs always kept). Each fire spawns one
+`web.job_worker` subprocess that runs one turn with `build_agent` (plan/reviewer/interactive off,
+no `schedule_job`, job storage as `.task/`, shared workspace), writes the record (expected result
++ execution report with a model summary and deterministic fallback) and log, prunes and notifies.
+Jobs accept only the non-interactive exec modes `disabled|job|dangerous` (default `job`). The
+agent's `schedule_job` tool is executor-only, bound by callers to a `JobStore` built from the
+unbound settings (not the workspace binding), stamps `source="agent"` + origin, dedupes, enforces
+`llm_agent_schedule_min_interval_minutes`/`llm_agent_schedule_max_jobs`, defaults agent jobs to a
+90-day expiry, never grants `dangerous` or widens a `disabled` run, refuses mutation from job
+runs, and returns `exec_mode_note` for the model to relay to the user.
 
 **Web endpoints** — `web_search` and `web_fetch` receive their URL and timeout as keyword arguments
 (`_url`, `_timeout`) bound by the wiring; `tools/web.py` never imports `Settings`. `web_tools()`

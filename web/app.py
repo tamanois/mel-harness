@@ -33,7 +33,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import date
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -45,9 +46,22 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agents import checkpoint
+from agents.jobs import (
+    JOB_EXEC_MODES,
+    Job,
+    JobOptions,
+    JobSchedule,
+    JobStore,
+    human_schedule,
+    next_fire,
+    next_runs,
+    parse_run_at,
+    resolve_timezone,
+    schedule_error,
+)
 from agents.tasks import RUNTIME_DIR, RUNS_DIR, STORAGE_DIR, TASKS_DIR
 from core import run_log
 from core.config import Settings
@@ -55,6 +69,7 @@ from tools.execution.jobs import JOBS_DIR, JobRegistry
 from tools.files.checklist import checklist_progress
 from tools.files.service import FileTools
 from web import dependencies, events, log_stream, settings_store, transcript, uploads
+from web.scheduler import JobScheduler
 from web.workers import AgentWorker, WorkerError, build_worker_env
 
 LOGGER = logging.getLogger("web.app")
@@ -119,10 +134,124 @@ class SettingsRequest(BaseModel):
     values: dict[str, Any] = {}
 
 
+class ScheduleRequest(BaseModel):
+    kind: str = "cron"
+    cron: str = ""
+    timezone: str = ""
+    run_at: str = ""
+
+
+class JobOptionsRequest(BaseModel):
+    exec_mode: str = ""
+    notify: bool | None = None
+    overlap: str = ""
+    catch_up: str = ""
+    retention_runs: int | None = None
+    retention_days: int | None = None
+
+
+class JobRequest(BaseModel):
+    name: str = ""
+    goal: str = ""
+    schedule: ScheduleRequest = Field(default_factory=ScheduleRequest)
+    enabled: bool = True
+    options: JobOptionsRequest = Field(default_factory=JobOptionsRequest)
+    expires_at: str = ""
+    max_runs: int = 0
+
+
+class JobPatchRequest(BaseModel):
+    name: str | None = None
+    goal: str | None = None
+    schedule: ScheduleRequest | None = None
+    enabled: bool | None = None
+    options: JobOptionsRequest | None = None
+    expires_at: str | None = None
+    max_runs: int | None = None
+
+
+class JobPreviewRequest(BaseModel):
+    schedule: ScheduleRequest = Field(default_factory=ScheduleRequest)
+
+
 #: The valid values of the per-run autonomy overrides (the Settings literals).
-_EXEC_MODES = ("disabled", "manual", "review", "permissive", "dangerous")
+_EXEC_MODES = ("disabled", "manual", "review", "job", "permissive", "dangerous")
 _PLAN_MODES = ("off", "only", "auto", "existing")
 _REVIEWER_MODES = ("off", "review", "fix")
+
+
+def _job_schedule(body: ScheduleRequest) -> JobSchedule:
+    return JobSchedule(
+        kind=body.kind.strip() or "cron",
+        cron=body.cron.strip(),
+        timezone=body.timezone.strip(),
+        run_at=body.run_at.strip(),
+    )
+
+
+def _job_iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+def _validate_job_schedule(schedule: JobSchedule, now: datetime) -> None:
+    error = schedule_error(schedule, now=now)
+    if error:
+        raise HTTPException(status_code=422, detail=f"invalid schedule: {error}")
+
+
+def _normalize_expires_at(value: str, schedule: JobSchedule) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        moment = parse_run_at(text, resolve_timezone(schedule.timezone))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid expires_at: {exc}") from exc
+    return moment.isoformat()
+
+
+def _job_options(
+    store: JobStore, body: JobOptionsRequest | None, *, base: JobOptions | None = None
+) -> JobOptions:
+    """Validate and merge job options; jobs accept only non-interactive exec modes."""
+    defaults = (base or store.default_options()).to_dict()
+    if body is not None:
+        if body.exec_mode.strip():
+            defaults["exec_mode"] = body.exec_mode.strip()
+        if body.notify is not None:
+            defaults["notify"] = body.notify
+        if body.overlap.strip():
+            defaults["overlap"] = body.overlap.strip()
+        if body.catch_up.strip():
+            defaults["catch_up"] = body.catch_up.strip()
+        if body.retention_runs is not None:
+            if body.retention_runs < 1:
+                raise HTTPException(
+                    status_code=422, detail="retention_runs must be at least 1"
+                )
+            defaults["retention_runs"] = body.retention_runs
+        if body.retention_days is not None:
+            if body.retention_days < 0:
+                raise HTTPException(
+                    status_code=422, detail="retention_days must be 0 or more"
+                )
+            defaults["retention_days"] = body.retention_days
+    options = JobOptions.from_dict(defaults)
+    if options.exec_mode not in JOB_EXEC_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "jobs run unattended; exec_mode must be one of "
+                + ", ".join(JOB_EXEC_MODES)
+            ),
+        )
+    if options.overlap not in ("skip", "queue", "allow"):
+        raise HTTPException(
+            status_code=422, detail="overlap must be one of skip, queue, allow"
+        )
+    if options.catch_up not in ("skip", "once"):
+        raise HTTPException(status_code=422, detail="catch_up must be one of skip, once")
+    return options
 
 
 class _RunRecord:
@@ -370,16 +499,27 @@ def _task_file_tools(settings: Settings, task_dir: Path, manifest: dict[str, Any
     )
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, start_scheduler: bool = True) -> FastAPI:
     # The UI's overlay wins over ``.env``/shell defaults when settings is not supplied.
     if settings is None:
         settings = settings_store.apply_overlay(Settings())
-    app = FastAPI(title="Mel-harness", docs_url=None, redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):  # type: ignore[no-untyped-def]
+        if start_scheduler and app.state.settings.web_jobs_enabled:
+            app.state.scheduler.start()
+        try:
+            yield
+        finally:
+            app.state.scheduler.stop()
+
+    app = FastAPI(title="Mel-harness", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.settings = settings
     app.state.workers = {}
     app.state.lock = threading.Lock()
     app.state.idempotency = _Idempotency()
     app.state.deps = dependencies.build_manager(cwd=Path(__file__).resolve().parent.parent)
+    app.state.scheduler = JobScheduler(settings)
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next: Any) -> Any:  # type: ignore[no-untyped-def]
@@ -524,6 +664,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=500, detail=f"could not save settings: {exc}") from exc
         settings = settings.model_copy(update=updates)
         app.state.settings = settings
+        app.state.scheduler.set_settings(settings)
         LOGGER.info(
             "web settings updated: %s", ", ".join(sorted(updates)) or "(no changes)"
         )
@@ -934,6 +1075,245 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"task_id": task_id, **page}
+
+    def _jobs_store() -> JobStore:
+        return JobStore(app.state.settings)
+
+    def _job_or_404(job_id: str) -> Job:
+        job = _jobs_store().get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="unknown job")
+        return job
+
+    def _job_view(job: Job) -> dict[str, Any]:
+        view = job.to_dict()
+        view["human"] = human_schedule(job.schedule)
+        upcoming: list[str] = []
+        if job.enabled and job.status == "active":
+            try:
+                upcoming = [
+                    moment.isoformat()
+                    for moment in next_runs(job.schedule, datetime.now(timezone.utc), 3)
+                ]
+            except ValueError:
+                upcoming = []
+        view["upcoming"] = upcoming
+        live = app.state.scheduler.live(job.id)
+        view["running"] = bool(live and live.get("alive"))
+        view["live_run_id"] = live["run_id"] if view["running"] and live else ""
+        view["live_trigger"] = live["trigger"] if view["running"] and live else ""
+        return view
+
+    @app.get("/api/jobs")
+    async def list_jobs() -> dict[str, Any]:
+        store = _jobs_store()
+        defaults = store.default_options()
+        return {
+            "jobs": [_job_view(job) for job in store.list_jobs()],
+            "exec_modes": list(JOB_EXEC_MODES),
+            "defaults": {
+                "exec_mode": "job",
+                "retention_runs": defaults.retention_runs,
+                "retention_days": defaults.retention_days,
+            },
+        }
+
+    @app.post("/api/jobs/preview")
+    async def preview_job_schedule(body: JobPreviewRequest) -> dict[str, Any]:
+        schedule = _job_schedule(body.schedule)
+        now = datetime.now(timezone.utc)
+        error = schedule_error(schedule, now=now)
+        result: dict[str, Any] = {
+            "ok": not error,
+            "error": error,
+            "human": human_schedule(schedule),
+            "next_runs": [],
+        }
+        if not error:
+            try:
+                result["next_runs"] = [
+                    moment.isoformat() for moment in next_runs(schedule, now, 3)
+                ]
+            except ValueError as exc:
+                result.update(ok=False, error=str(exc))
+        return result
+
+    @app.post("/api/jobs", status_code=201)
+    async def create_job(body: JobRequest) -> dict[str, Any]:
+        name = body.name.strip()
+        goal = body.goal.strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="name must not be empty")
+        if not goal:
+            raise HTTPException(status_code=422, detail="goal must not be empty")
+        if body.max_runs < 0:
+            raise HTTPException(status_code=422, detail="max_runs must be 0 or more")
+        store = _jobs_store()
+        schedule = _job_schedule(body.schedule)
+        now = datetime.now(timezone.utc)
+        _validate_job_schedule(schedule, now)
+        options = _job_options(store, body.options)
+        expires_at = _normalize_expires_at(body.expires_at, schedule)
+        job = store.create(
+            name=name,
+            goal=goal,
+            schedule=schedule,
+            options=options,
+            enabled=body.enabled,
+            status="active",
+            source="user",
+            expires_at=expires_at,
+            max_runs=body.max_runs,
+            now=now,
+        )
+        return _job_view(job)
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str) -> dict[str, Any]:
+        return _job_view(_job_or_404(job_id))
+
+    @app.patch("/api/jobs/{job_id}")
+    async def patch_job(job_id: str, body: JobPatchRequest) -> dict[str, Any]:
+        store = _jobs_store()
+        job = _job_or_404(job_id)
+        now = datetime.now(timezone.utc)
+        changes: dict[str, Any] = {}
+        schedule = job.schedule
+        if body.name is not None:
+            name = body.name.strip()
+            if not name:
+                raise HTTPException(status_code=422, detail="name must not be empty")
+            changes["name"] = name
+        if body.goal is not None:
+            goal = body.goal.strip()
+            if not goal:
+                raise HTTPException(status_code=422, detail="goal must not be empty")
+            changes["goal"] = goal
+        schedule_changed = False
+        if body.schedule is not None:
+            schedule = _job_schedule(body.schedule)
+            previous = (
+                job.schedule.kind,
+                job.schedule.cron,
+                job.schedule.timezone,
+                job.schedule.run_at,
+            )
+            if (schedule.kind, schedule.cron, schedule.timezone, schedule.run_at) != previous:
+                schedule_changed = True
+                _validate_job_schedule(schedule, now)
+                changes["schedule"] = schedule
+        if body.expires_at is not None:
+            changes["expires_at"] = _normalize_expires_at(body.expires_at, schedule)
+        if body.max_runs is not None:
+            if body.max_runs < 0:
+                raise HTTPException(status_code=422, detail="max_runs must be 0 or more")
+            changes["max_runs"] = body.max_runs
+        if body.options is not None:
+            changes["options"] = _job_options(store, body.options, base=job.options)
+        enabled = job.enabled if body.enabled is None else bool(body.enabled)
+        if body.enabled is not None:
+            changes["enabled"] = enabled
+        status = job.status
+        # A completed/expired job re-arms when enabled with a schedule that fires again.
+        if enabled and status != "active" and (body.enabled is not None or schedule_changed):
+            error = schedule_error(schedule, now=now)
+            if error:
+                raise HTTPException(
+                    status_code=422, detail=f"cannot enable this job: {error}"
+                )
+            status = "active"
+            changes["status"] = "active"
+        if status == "active" and enabled:
+            if schedule_changed or changes.get("status") == "active" or body.enabled is True:
+                upcoming = next_fire(schedule, now)
+                changes["next_run_at"] = _job_iso(upcoming) if upcoming is not None else ""
+        elif body.enabled is not None and not enabled:
+            changes["next_run_at"] = ""
+        updated = store.update(job_id, now=now, **changes)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="unknown job")
+        return _job_view(updated)
+
+    @app.delete("/api/jobs/{job_id}")
+    async def delete_job(job_id: str) -> dict[str, Any]:
+        store = _jobs_store()
+        _job_or_404(job_id)
+        app.state.scheduler.discard_job(job_id)
+        if not store.delete(job_id):
+            raise HTTPException(status_code=500, detail="could not delete job")
+        return {"ok": True, "job_id": job_id}
+
+    @app.post("/api/jobs/{job_id}/run")
+    async def run_job_now(job_id: str) -> dict[str, Any]:
+        job = _job_or_404(job_id)
+        run_id, error = app.state.scheduler.trigger_run(job, trigger="manual")
+        if error:
+            status_code = 502 if "could not start" in error else 409
+            raise HTTPException(status_code=status_code, detail=error)
+        return {"ok": True, "job_id": job_id, "run_id": run_id}
+
+    @app.post("/api/jobs/{job_id}/stop")
+    async def stop_job(job_id: str) -> dict[str, Any]:
+        _job_or_404(job_id)
+        if not app.state.scheduler.stop_job(job_id):
+            raise HTTPException(status_code=409, detail="this job has no active run")
+        return {"ok": True, "job_id": job_id}
+
+    @app.get("/api/jobs/{job_id}/runs")
+    async def job_runs(job_id: str) -> list[dict[str, Any]]:
+        _job_or_404(job_id)
+        store = _jobs_store()
+        runs: list[dict[str, Any]] = []
+        for run in store.list_runs(job_id):
+            runs.append(
+                {
+                    "run_id": run.run_id,
+                    "job_id": run.job_id,
+                    "trigger": run.trigger,
+                    "status": run.status,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "elapsed_ms": run.elapsed_ms,
+                    "iterations": run.iterations,
+                    "tool_calls": run.tool_calls,
+                    "summary": str(run.report.get("summary") or ""),
+                    "error": run.error,
+                    "has_log": store.run_log_path(job_id, run.run_id).is_file(),
+                }
+            )
+        return runs
+
+    @app.get("/api/jobs/{job_id}/runs/{run_id}")
+    async def job_run_detail(job_id: str, run_id: str) -> dict[str, Any]:
+        _job_or_404(job_id)
+        store = _jobs_store()
+        run = store.read_run(job_id, run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="unknown job run")
+        payload = run.to_dict()
+        payload["has_log"] = store.run_log_path(job_id, run_id).is_file()
+        return payload
+
+    @app.get("/api/jobs/{job_id}/runs/{run_id}/log")
+    async def job_run_log(
+        job_id: str, run_id: str, tail: int = LOG_TAIL_MAX_LINES
+    ) -> dict[str, Any]:
+        _job_or_404(job_id)
+        store = _jobs_store()
+        runs_dir = store.runs_dir(job_id).resolve()
+        guarded = (runs_dir / f"{run_id}.log").resolve()
+        if not str(guarded).startswith(str(runs_dir)) or not guarded.is_file():
+            raise HTTPException(status_code=404, detail="no log for this run")
+        count = max(1, min(int(tail), LOG_TAIL_MAX_LINES))
+        raw = _tail_lines(guarded, count + 1)
+        truncated = len(raw) > count
+        lines = raw[-count:] if truncated else raw
+        return {
+            "job_id": job_id,
+            "run_id": run_id,
+            "entries": [log_stream.parse_record_line(line) for line in lines],
+            "truncated": truncated,
+        }
 
     @app.get("/api/logs/tail")
     async def tail_log(lines: int = 50) -> dict[str, Any]:

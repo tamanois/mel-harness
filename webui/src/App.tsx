@@ -32,6 +32,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DisplayToggles } from "./components/DisplayToggles";
 import { HealthPage } from "./components/HealthPage";
 import { DependenciesPage } from "./components/DependenciesPage";
+import { JobsPage } from "./components/JobsPage";
 import { LogsModal } from "./components/LogsModal";
 import { Menu } from "./components/Menu";
 import { MessageList, userTurnText, type ChatMessage } from "./components/MessageList";
@@ -946,6 +947,7 @@ export default function App() {
             placement="up"
             items={[
               { label: "Settings", onSelect: () => navigate({ name: "settings", field: "" }) },
+              { label: "Jobs", onSelect: () => navigate({ name: "jobs" }) },
               { label: "Dependencies", onSelect: () => navigate({ name: "dependencies" }) },
               { label: "Health", onSelect: () => navigate({ name: "health" }) },
               ...(["system", "light", "dark"] as const).map((mode) => ({
@@ -1075,6 +1077,11 @@ export default function App() {
           <HealthPage onBack={backFromPage} />
         ) : route.name === "dependencies" ? (
           <DependenciesPage onBack={backFromPage} />
+        ) : route.name === "jobs" ? (
+          <JobsPage
+            onBack={backFromPage}
+            onOpenTask={(id) => navigate({ name: "task", taskId: id })}
+          />
         ) : (
           <>
             <div className="chat-body">

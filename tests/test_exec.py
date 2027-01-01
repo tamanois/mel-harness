@@ -427,6 +427,94 @@ class ExecHandlerTests(unittest.TestCase):
             out.getvalue(),
         )
 
+    # --- job mode (unattended) -----------------------------------------
+
+    def test_job_safe_is_auto_approved_without_asking(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("job mode must never ask the user")
+
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ):
+            result = self._call(
+                mode="job",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "SAFE", "justification": "read only"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_job_medium_is_auto_approved_without_asking(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("job mode must never ask the user")
+
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"ok")
+        ):
+            result = self._call(
+                mode="job",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "MEDIUM", "justification": "installs code"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+
+    def test_job_risky_is_rejected_without_asking(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("job mode must never ask the user")
+
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                mode="job",
+                prompt=prompt,
+                reviewer=lambda request: {"risk": "RISKY", "justification": "drops a table"},
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "security_review")
+        self.assertEqual(result["risk"], "RISKY")
+
+    def test_job_unclassified_risk_is_rejected(self) -> None:
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                mode="job",
+                prompt=lambda request, timeout: "approved",
+                reviewer=lambda request: {"risk": "WHATEVER"},
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "security_review")
+
+    def test_job_reviewer_failure_fails_closed(self) -> None:
+        def prompt(request: dict[str, Any], timeout: int) -> str:
+            raise AssertionError("job mode must never ask the user")
+
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                mode="job",
+                prompt=prompt,
+                reviewer=lambda request: None,
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "review_unavailable")
+
+    def test_job_still_blocks_sudo(self) -> None:
+        with mock.patch.object(executor.subprocess, "Popen") as popen:
+            result = self._call(
+                command="sudo whoami",
+                mode="job",
+                prompt=lambda request, timeout: "approved",
+                reviewer=lambda request: {"risk": "SAFE"},
+            )
+
+        popen.assert_not_called()
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "privilege_escalation_blocked")
+
     # --- dangerous / disabled ------------------------------------------
 
     def test_dangerous_mode_skips_approval(self) -> None:

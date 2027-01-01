@@ -53,11 +53,38 @@ autonomous:
 - `disabled` hides both.
 - `manual` asks about every command.
 - `review` sends each command to a reviewer agent: SAFE runs, MEDIUM asks, RISKY is rejected.
+- `job` runs unattended: the reviewer auto-approves SAFE and MEDIUM commands and rejects RISKY
+  (and unclassified or reviewer-failed) ones — it never asks. This is the default for scheduled
+  jobs.
 - `permissive` runs SAFE and MEDIUM, asks about RISKY, and runs it if you walk away.
 - `dangerous` runs everything without asking.
 
-`review` is the default in both access modes. `permissive` and `dangerous` warn at startup. The
-subprocess keeps your permissions either way — this is authorization, not isolation.
+`review` is the default in both access modes. `job`, `permissive` and `dangerous` warn at
+startup. The subprocess keeps your permissions either way — this is authorization, not isolation.
+
+## Scheduled jobs
+
+Scheduled jobs live in `LLM_AGENT_DIR/jobs/<job_id>/` (`job.json`, `runs/<run_id>.json` and
+`runs/<run_id>.log`). They run in the shared workspace, never create tasks and never appear in
+the chat. The agent offers the `schedule_job` tool when `LLM_AGENT_SCHEDULE_ENABLED=true`
+(default); an agent-created job runs in exec mode `job` (or `disabled` if the creating run had
+exec disabled) and expires after 90 days by default. Jobs only accept the non-interactive exec
+modes `disabled`, `job` and `dangerous`.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `LLM_AGENT_SCHEDULE_ENABLED` | `true` | offer the executor the `schedule_job` tool |
+| `LLM_AGENT_SCHEDULE_MIN_INTERVAL_MINUTES` | `15` | shortest gap between two fires accepted from the agent |
+| `LLM_AGENT_SCHEDULE_MAX_JOBS` | `50` | most active agent-created jobs allowed at once |
+| `WEB_JOBS_ENABLED` | `true` | run the scheduler tick loop inside the web server |
+| `WEB_JOBS_TICK_SECONDS` | `15` | seconds between scheduler ticks |
+| `WEB_JOBS_MAX_CONCURRENT` | `2` | most job runs executing at the same time |
+| `WEB_JOBS_DEFAULT_RETENTION_RUNS` | `20` | default number of recent runs kept per job |
+| `WEB_JOBS_DEFAULT_RETENTION_DAYS` | `30` | default max age of a job run (`0` disables the age rule) |
+
+Each job also has per-job `overlap` (`skip`, `queue`, `allow`), `catch_up` (`skip`, `once`),
+`notify`, `retention_runs`, `retention_days`, `expires_at` and `max_runs`. Retention prunes runs
+beyond the count or older than the age limit; the newest run and any running run are kept.
 
 ## Logging
 

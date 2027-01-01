@@ -3,8 +3,54 @@
 Back to the [README](../README.md).
 
 Extra capabilities wired into the agent beyond the core file and web tools: durable memory,
-reusable skills, browser automation and desktop control. The file sandbox and tool policy are
-covered in [`AGENTS.md`](../AGENTS.md).
+reusable skills, scheduled jobs, browser automation and desktop control. The file sandbox and tool
+policy are covered in [`AGENTS.md`](../AGENTS.md).
+
+## Scheduled jobs
+
+A scheduled job is a **self-contained prompt** (`goal`) that fires on a 5-field cron schedule or
+once at an ISO timestamp. Jobs are not tasks: each run is an isolated, ephemeral agent turn with
+no task manifest, journal, checkpoint, planner or reviewer, and nothing about it appears in the
+chat or the task list. Each run is stored under `LLM_AGENT_DIR/jobs/<job_id>/`:
+
+- `job.json` — the config (`name`, `goal`, `schedule`, options, limits) and runtime pointers
+  (`next_run_at`, `last_run_id`, `runs_count`).
+- `runs/<run_id>.json` — the **result** (`result.text`) plus the **execution report** (model-written
+  summary, elapsed time, iterations, tool calls, tools used, token usage, model, error).
+- `runs/<run_id>.log` — the formatted execution log.
+
+Jobs run in the shared `LLM_AGENT_WORKSPACE`; their `.task/` storage is the job's own `storage/`
+directory (evidence etc.). The Jobs page (`#/jobs`) and the REST API (`/api/jobs…`) list jobs, edit
+their config, run them now, stop a live run, and show execution history with each run's result,
+report and log.
+
+**`schedule_job` tool** (executor only, `LLM_AGENT_SCHEDULE_ENABLED=true`): actions `create`,
+`list`, `update`, `pause`, `resume`, `cancel`. `create` takes `name`, `goal` and either `cron`
+(+ optional `timezone`) or a one-shot `run_at`, plus optional `expires_at`, `max_runs` and
+`notify`. Guardrails: the created job is marked `source: "agent"` with the creating task/run as
+its origin; it is deduped against an identical active job; intervals below
+`LLM_AGENT_SCHEDULE_MIN_INTERVAL_MINUTES` (default 15) are refused; at most
+`LLM_AGENT_SCHEDULE_MAX_JOBS` (default 50) active agent-created jobs may exist; agent-created jobs
+expire after 90 days unless `expires_at`/`max_runs` says otherwise. The agent cannot widen
+autonomy: it never sets `dangerous`, and a run created with exec `disabled` produces a job with
+exec `disabled`. Job runs themselves cannot create or change jobs. The tool tells the model in an
+`exec_mode_note` which unattended exec policy applies, and the prompt fragment requires it to
+tell the user the job is unattended.
+
+**Unattended exec mode** — jobs default to `llm_agent_exec_mode=job`: the command reviewer
+auto-approves SAFE and MEDIUM commands and rejects RISKY ones (and a failed reviewer or an
+unclassified command) without ever asking. `disabled` (no shell) and `dangerous` are the other
+modes a job may use; `manual`, `review` and `permissive` are rejected for jobs. See
+[docs/configuration.md](configuration.md).
+
+**Scheduling and retention** — the web server starts the scheduler tick loop
+(`WEB_JOBS_ENABLED`, `WEB_JOBS_TICK_SECONDS`, `WEB_JOBS_MAX_CONCURRENT`) when it listens. Each job
+has `overlap` (`skip` default / `queue` / `allow`) for a still-running previous run, `catch_up`
+(`skip` default / `once`) for slots missed while the server was down, `notify`, and two retention
+criteria: keep the last `retention_runs` runs (default `WEB_JOBS_DEFAULT_RETENTION_RUNS=20`) and
+drop runs older than `retention_days` (default `WEB_JOBS_DEFAULT_RETENTION_DAYS=30`, `0` disables
+age); the newest run and any running run are always kept. A one-shot job completes after firing
+and stays on the page; editing its `run_at` to the future re-arms it.
 
 ## Global memory
 

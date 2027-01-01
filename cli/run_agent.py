@@ -45,6 +45,7 @@ from agents import task_reviewer as task_reviewer_agent  # noqa: E402
 from agents.evidence import EvidenceSink  # noqa: E402
 from agents.global_memory import GlobalMemory  # noqa: E402
 from agents.journal import Journal, REVIEWER_SCOPE, journal_runs, read_journal  # noqa: E402
+from agents.jobs import JobStore  # noqa: E402
 from agents.memory import MemoryStore  # noqa: E402
 from agents.skills import SkillStore  # noqa: E402
 from agents.tasks import (  # noqa: E402
@@ -113,6 +114,7 @@ from tools.skill import (  # noqa: E402
     skills_tool,
 )
 from tools.policy import ToolGate, ToolPolicy, apply_settings, resolve  # noqa: E402
+from tools.schedule import SCHEDULE_INSTRUCTIONS, schedule_job_tool  # noqa: E402
 from tools.spec import ToolSet  # noqa: E402
 from tools.telegram import (  # noqa: E402
     TELEGRAM_DELIVERY_INSTRUCTIONS,
@@ -192,6 +194,7 @@ EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
     "global_memory_recall": GLOBAL_MEMORY_INSTRUCTIONS,
     "skills": SKILLS_INSTRUCTIONS,
     "save_skill": SAVE_SKILL_DELEGATION_INSTRUCTIONS,
+    "schedule_job": SCHEDULE_INSTRUCTIONS,
 }
 
 #: The executor may use every tool this run built.
@@ -227,6 +230,12 @@ def _warn_exec_mode(settings: Settings) -> None:
         LOGGER.warning(
             "exec mode='dangerous': commands run without approval, "
             "with this process's permissions"
+        )
+        return
+    if mode == "job":
+        LOGGER.warning(
+            "exec mode='job': the command reviewer auto-approves SAFE and MEDIUM "
+            "commands and rejects RISKY ones; it never asks for approval."
         )
         return
     if mode == "permissive":
@@ -391,6 +400,9 @@ def build_toolset(
     notifier: notify.Notifier | None = None,
     prompt: Callable[[dict[str, Any], int], str] | None = None,
     cancel: CancelScope | None = None,
+    schedule_store: JobStore | None = None,
+    schedule_origin: Mapping[str, Any] | None = None,
+    with_schedule: bool = True,
 ) -> ToolSet:
     """Every tool this run can build, before a policy narrows it.
 
@@ -447,7 +459,7 @@ def build_toolset(
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
                 command_reviewer=(
                     _command_reviewer(settings, goal, file_tools, control=control)
-                    if exec_mode in {"review", "permissive"}
+                    if exec_mode in {"review", "job", "permissive"}
                     else None
                 ),
                 narration=narration,
@@ -497,6 +509,24 @@ def build_toolset(
         # A plan is in play: offer the deterministic checklist tools, bound to this
         # run's state file, instead of making the model compute edit_file line numbers.
         parts.append(checklist_tool(file_tools.sandbox, state_target))
+    if (
+        with_exec
+        and with_schedule
+        and schedule_store is not None
+        and settings.llm_agent_schedule_enabled
+        and gate.may_build("schedule_job")
+    ):
+        # Agent-created scheduled jobs: self-contained prompts fired unattended. The
+        # store is built from the unbound settings by the caller so it lives under
+        # the real agent container, not the workspace binding.
+        parts.append(
+            schedule_job_tool(
+                settings,
+                schedule_store,
+                origin=schedule_origin,
+                creator_exec_mode=resolve_exec_mode(settings),
+            )
+        )
     if (
         with_exec
         and settings.telegram_bot_token.strip()
@@ -584,7 +614,7 @@ def _skill_author_agent(
                         library,
                         control=stop_control(lambda: cancel.cancelled) if cancel else None,
                     )
-                    if exec_mode in ("review", "permissive")
+                    if exec_mode in ("review", "job", "permissive")
                     else None
                 ),
                 cancel=cancel,
@@ -852,6 +882,9 @@ def build_agent(
     notifier: notify.Notifier | None = None,
     prompt: Callable[[dict[str, Any], int], str] | None = None,
     cancel: CancelScope | None = None,
+    schedule_store: JobStore | None = None,
+    schedule_origin: Mapping[str, Any] | None = None,
+    with_schedule: bool = True,
 ) -> Agent:
     """Build the :class:`Agent` from :class:`Settings`.
 
@@ -888,6 +921,9 @@ def build_agent(
             notifier=notifier,
             prompt=prompt,
             cancel=cancel,
+            schedule_store=schedule_store,
+            schedule_origin=schedule_origin,
+            with_schedule=with_schedule,
         )
         # Only the delegation tools (browser_explore, computer_use) reach the executor;
         # the raw MCP tools stay in their sub-agents, so their output never grows the
@@ -965,6 +1001,9 @@ def build_session(
     notifier: notify.Notifier | None = None,
     control: RunControl | None = None,
     cancel: CancelScope | None = None,
+    schedule_store: JobStore | None = None,
+    schedule_origin: Mapping[str, Any] | None = None,
+    with_schedule: bool = True,
 ) -> ChatSession:
     """Build the client, agent and session, wiring per-loop output when enabled."""
     show_loop = settings.llm_agent_verbose_loop if verbose_loop is None else verbose_loop
@@ -987,6 +1026,9 @@ def build_session(
             goal=goal,
             notifier=notifier,
             cancel=cancel,
+            schedule_store=schedule_store,
+            schedule_origin=schedule_origin,
+            with_schedule=with_schedule,
         ),
         on_loop=_print_loop if show_loop else None,
         on_message=_message_observer(show_loop, narration),
@@ -2516,6 +2558,8 @@ def _run_goal_body(
             **({"resume_of": prior_record.get("run_id", "")} if prior_record else {}),
         },
     )
+    schedule_store = JobStore(settings)
+    schedule_origin = {"task_id": layout.task_id, "run_id": record.run_id}
     # Read the prior run metadata before this run's journal file exists, so the resume
     # orientation names the previous run and not the one that is starting.
     prior_runs = journal_runs(container_sandbox, journal_directory) if resume else []
@@ -2682,6 +2726,8 @@ def _run_goal_body(
                     notifier=notifier,
                     control=stop,
                     cancel=cancel,
+                    schedule_store=schedule_store,
+                    schedule_origin=schedule_origin,
                 )
                 run = _turn(
                     session,
@@ -2838,6 +2884,8 @@ def _run_goal_body(
             notifier=notifier,
             control=stop,
             cancel=cancel,
+            schedule_store=schedule_store,
+            schedule_origin=schedule_origin,
         )
         run = _turn(
             session,
@@ -2971,6 +3019,8 @@ def _review_only_body(
         prompt=goal,
         fields={**fields, "review_only": True, "task_reviewer_mode": gated},
     )
+    schedule_store = JobStore(settings)
+    schedule_origin = {"task_id": layout.task_id, "run_id": record.run_id}
     status = "aborted"
     summary = ""
     journal: Journal | None = None
@@ -3051,6 +3101,8 @@ def _review_only_body(
                 notifier=notifier,
                 control=stop,
                 cancel=cancel,
+                schedule_store=schedule_store,
+                schedule_origin=schedule_origin,
             )
 
         phases = _task_review(
@@ -3235,6 +3287,8 @@ def main() -> int:
         )
         global_memory = _global_memory(settings)
         skills = _skills(settings)
+        schedule_store = JobStore(settings)
+        schedule_origin = {"task_id": layout.task_id, "run_id": record.run_id}
         status = "aborted"
         try:
             code = _interactive(
@@ -3251,6 +3305,8 @@ def main() -> int:
                     # instead of the synthetic "interactive" placeholder.
                     goal=goal_text or "",
                     notifier=notifier,
+                    schedule_store=schedule_store,
+                    schedule_origin=schedule_origin,
                 ),
                 fields=fields,
                 initial=goal_text,

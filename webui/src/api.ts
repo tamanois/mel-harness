@@ -518,6 +518,166 @@ export const stopRun = (workerId: string) =>
 export const deleteRun = (workerId: string) =>
   apiFetch<{ ok: boolean }>(`/api/runs/${workerId}`, { method: "DELETE" });
 
+// --- Scheduled jobs --------------------------------------------------------
+
+/** One job's schedule: a cron expression or a single future timestamp. */
+export interface JobSchedule {
+  kind: "cron" | "once" | string;
+  cron: string;
+  timezone: string;
+  run_at: string;
+}
+
+/** Per-job execution and retention settings (exec mode is non-interactive only). */
+export interface JobOptions {
+  exec_mode: string;
+  notify: boolean;
+  overlap: string;
+  catch_up: string;
+  retention_runs: number;
+  retention_days: number;
+}
+
+export interface JobOrigin {
+  task_id?: string;
+  run_id?: string;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+/** One scheduled job (`GET /api/jobs` → `jobs[]`). */
+export interface JobInfo {
+  id: string;
+  name: string;
+  goal: string;
+  schedule: JobSchedule;
+  options: JobOptions;
+  enabled: boolean;
+  status: string;
+  source: string;
+  origin: JobOrigin;
+  created_at: string;
+  updated_at: string;
+  next_run_at: string;
+  last_run_at: string;
+  last_status: string;
+  last_run_id: string;
+  expires_at: string;
+  max_runs: number;
+  runs_count: number;
+  human: string;
+  upcoming: string[];
+  running: boolean;
+  live_run_id: string;
+  live_trigger: string;
+}
+
+export interface JobsSurface {
+  jobs: JobInfo[];
+  exec_modes: string[];
+  defaults: { exec_mode: string; retention_runs: number; retention_days: number };
+}
+
+/** The editable job fields (`POST /api/jobs`, `PATCH /api/jobs/{id}`). */
+export interface JobPayload {
+  name?: string;
+  goal?: string;
+  schedule?: Partial<JobSchedule>;
+  enabled?: boolean;
+  options?: Partial<JobOptions>;
+  expires_at?: string;
+  max_runs?: number;
+}
+
+export interface JobSchedulePreview {
+  ok: boolean;
+  error: string;
+  human: string;
+  next_runs: string[];
+}
+
+/** One execution in a job's run list (`GET /api/jobs/{id}/runs`). */
+export interface JobRunSummary {
+  run_id: string;
+  job_id: string;
+  trigger: string;
+  status: string;
+  started_at: string;
+  finished_at: string;
+  elapsed_ms: number | null;
+  iterations: number;
+  tool_calls: number;
+  summary: string;
+  error: string;
+  has_log: boolean;
+}
+
+/** One run with its expected result and execution report. */
+export interface JobRunDetail extends JobRunSummary {
+  tools_used: Record<string, number>;
+  usage: Record<string, unknown>;
+  model: string;
+  result: { text?: string; files?: string[] };
+  report: {
+    summary?: string;
+    elapsed_ms?: number;
+    iterations?: number;
+    tool_calls?: number;
+    tools_used?: Record<string, number>;
+    usage?: Record<string, unknown>;
+    model?: string;
+    error?: string;
+  };
+}
+
+/** Parsed lines of a job run's log file. */
+export interface JobRunLog {
+  job_id: string;
+  run_id: string;
+  entries: RunLogEntry[];
+  truncated: boolean;
+}
+
+export const listJobs = () => apiFetch<JobsSurface>("/api/jobs");
+export const createJob = (payload: JobPayload) =>
+  apiFetch<JobInfo>("/api/jobs", { method: "POST", body: JSON.stringify(payload) });
+export const getJob = (jobId: string) =>
+  apiFetch<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`);
+export const patchJob = (jobId: string, payload: JobPayload) =>
+  apiFetch<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+export const deleteJob = (jobId: string) =>
+  apiFetch<{ ok: boolean; job_id: string }>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+export const previewJobSchedule = (schedule: Partial<JobSchedule>) =>
+  apiFetch<JobSchedulePreview>("/api/jobs/preview", {
+    method: "POST",
+    body: JSON.stringify({ schedule }),
+  });
+export const runJobNow = (jobId: string) =>
+  apiFetch<{ ok: boolean; job_id: string; run_id: string }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/run`,
+    { method: "POST" },
+  );
+export const stopJob = (jobId: string) =>
+  apiFetch<{ ok: boolean; job_id: string }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/stop`,
+    { method: "POST" },
+  );
+export const listJobRuns = (jobId: string) =>
+  apiFetch<JobRunSummary[]>(`/api/jobs/${encodeURIComponent(jobId)}/runs`);
+export const getJobRun = (jobId: string, runId: string) =>
+  apiFetch<JobRunDetail>(
+    `/api/jobs/${encodeURIComponent(jobId)}/runs/${encodeURIComponent(runId)}`,
+  );
+export const getJobRunLog = (jobId: string, runId: string, tail = 2000) =>
+  apiFetch<JobRunLog>(
+    `/api/jobs/${encodeURIComponent(jobId)}/runs/${encodeURIComponent(runId)}/log?tail=${tail}`,
+  );
+
 export interface StreamHandlers {
   onEvent: (event: RunEvent) => void;
   onDrop?: () => void;

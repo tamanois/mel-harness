@@ -24,6 +24,10 @@ per task: transcript, plan, evidence, working notes and run records.
 - **Remembers.** Per-task working notes, durable cross-run memory and a reusable skills library.
 - **Tells you when it is done.** Desktop and Telegram notifications with a short model-written
   summary of every completed run.
+- **Runs on a schedule.** Scheduled jobs fire a self-contained prompt on a cron schedule (or
+  once), unattended in the `job` exec mode. The agent can create them with the `schedule_job`
+  tool; each run yields its result plus an execution report and log on the Jobs page, never in
+  the chat.
 
 ## Quick start
 
@@ -92,7 +96,9 @@ actually touch:
 | `MODEL_NAME` | `gpt-4` | litellm model id; add a provider prefix if litellm cannot map the name |
 | `API_BASE` | falls back to `LLM_HOST` | OpenAI-compatible base URL; local servers usually need `/v1` |
 | `API_KEY` | `none` | provider key; local servers ignore it |
-| `LLM_AGENT_EXEC_MODE` | `review` | `disabled`, `manual`, `review`, `permissive`, `dangerous` |
+| `LLM_AGENT_EXEC_MODE` | `review` | `disabled`, `manual`, `review`, `job`, `permissive`, `dangerous` |
+| `LLM_AGENT_SCHEDULE_ENABLED` | `true` | offer the agent the `schedule_job` tool (see [docs/tools.md](docs/tools.md)) |
+| `WEB_JOBS_ENABLED` | `true` | run the scheduled-jobs tick loop in the web server |
 | `LLM_AGENT_ACCESS_MODE` | `full` | `full` reaches the whole filesystem; `limited` sandboxes file tools |
 | `LLM_AGENT_PLAN_MODE` | `off` | `off`, `only`, `auto` (+ `existing` via env/CLI) |
 

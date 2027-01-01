@@ -10,7 +10,8 @@ export type Route =
   | { name: "new" }
   | { name: "settings"; field: string }
   | { name: "health" }
-  | { name: "dependencies" };
+  | { name: "dependencies" }
+  | { name: "jobs" };
 
 export function parseHash(hash: string): Route {
   const clean = hash.replace(/^#\/?/, "");
@@ -23,6 +24,7 @@ export function parseHash(hash: string): Route {
   }
   if (head === "health") return { name: "health" };
   if (head === "dependencies") return { name: "dependencies" };
+  if (head === "jobs") return { name: "jobs" };
   if (head === "tasks" && rest.length > 0 && rest[0]) {
     return { name: "task", taskId: decodeURIComponent(rest[0]) };
   }
@@ -39,6 +41,8 @@ export function routeToHash(route: Route): string {
       return "#/health";
     case "dependencies":
       return "#/dependencies";
+    case "jobs":
+      return "#/jobs";
     case "new":
       return "#/";
   }

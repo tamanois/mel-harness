@@ -10,8 +10,9 @@ from client.images import DEFAULT_USER_AGENT
 PlanMode = Literal["off", "only", "auto", "existing"]
 
 # Command-execution authorization modes accepted by ``llm_agent_exec_mode``,
-# ordered by increasing autonomy.
-ExecMode = Literal["disabled", "manual", "review", "permissive", "dangerous"]
+# ordered by increasing autonomy. ``job`` is the unattended policy (SAFE/MEDIUM
+# auto-approved, RISKY rejected, never asks).
+ExecMode = Literal["disabled", "manual", "review", "job", "permissive", "dangerous"]
 
 # Filesystem access modes accepted by ``llm_agent_access_mode``.
 AccessMode = Literal["limited", "full"]
@@ -258,6 +259,25 @@ class Settings(BaseSettings):
         description="Per-run cap on send_file_to_user calls; beyond it the tool refuses further sends.",
     )
 
+    # --- Scheduled jobs (agents/jobs.py, tools/schedule.py) ---------------
+    llm_agent_schedule_enabled: bool = Field(
+        default=True,
+        description="Give the executor the schedule_job tool so it can create, edit and "
+        "cancel scheduled jobs (which run unattended in 'job' exec mode by default).",
+    )
+    llm_agent_schedule_min_interval_minutes: int = Field(
+        default=15,
+        ge=1,
+        description="Shortest allowed gap between two fires of a scheduled job; "
+        "faster cron schedules are rejected when the agent creates or edits a job.",
+    )
+    llm_agent_schedule_max_jobs: int = Field(
+        default=50,
+        ge=1,
+        description="Most agent-created scheduled jobs that may exist at once; a new "
+        "create is refused beyond this cap.",
+    )
+
     # --- Web interface (web/) ---------------------------------------------
     web_host: str = Field(
         default="0.0.0.0",
@@ -285,6 +305,32 @@ class Settings(BaseSettings):
         default=10,
         ge=1,
         description="Most attachments one conversation message may carry; extra ids are refused.",
+    )
+    web_jobs_enabled: bool = Field(
+        default=True,
+        description="Run the scheduled-jobs tick loop inside the web server so due jobs "
+        "fire automatically while it is up.",
+    )
+    web_jobs_tick_seconds: float = Field(
+        default=15.0,
+        ge=1.0,
+        description="Seconds between scheduler ticks that check for due jobs.",
+    )
+    web_jobs_max_concurrent: int = Field(
+        default=2,
+        ge=1,
+        description="Most scheduled job runs allowed to execute at the same time.",
+    )
+    web_jobs_default_retention_runs: int = Field(
+        default=20,
+        ge=1,
+        description="Default number of recent runs a job keeps (per-job override available).",
+    )
+    web_jobs_default_retention_days: int = Field(
+        default=30,
+        ge=0,
+        description="Default maximum age in days of a job run before it is pruned; "
+        "0 disables the age rule (the newest run is always kept).",
     )
 
     # --- Demo (main.py) ----------------------------------------------------
@@ -576,10 +622,11 @@ class Settings(BaseSettings):
         description="Authorization policy for exec_command, by increasing autonomy: "
         "'disabled' hides the tool; 'manual' asks the user for every command; 'review' "
         "lets a command reviewer auto-approve SAFE commands, asks for MEDIUM ones and "
-        "rejects RISKY ones; 'permissive' auto-approves SAFE and MEDIUM, asks for RISKY "
-        "and runs it when the answer times out or no TTY is available; 'dangerous' runs "
-        "everything. Empty selects the mode default: 'review', in both limited and full "
-        "mode.",
+        "rejects RISKY ones; 'job' auto-approves SAFE and MEDIUM commands and rejects "
+        "RISKY ones without ever asking; 'permissive' auto-approves SAFE and MEDIUM, asks "
+        "for RISKY and runs it when the answer times out or no TTY is available; "
+        "'dangerous' runs everything. Empty selects the mode default: 'review', in both "
+        "limited and full mode.",
     )
     llm_agent_exec_timeout: int = Field(
         default=60,
@@ -939,7 +986,8 @@ def resolve_exec_mode(settings: Settings) -> str:
     An explicit ``llm_agent_exec_mode`` always wins. When it is unset every access mode
     uses ``review``: the command reviewer classifies each command, auto-approves SAFE,
     asks for MEDIUM and rejects RISKY, so no command runs unexamined and nothing runs
-    without a decision. ``permissive`` and ``dangerous`` stay opt-in.
+    without a decision. ``job`` (unattended safe/medium, no prompt), ``permissive`` and
+    ``dangerous`` stay opt-in.
     """
     if settings.llm_agent_exec_mode is not None:
         return settings.llm_agent_exec_mode
