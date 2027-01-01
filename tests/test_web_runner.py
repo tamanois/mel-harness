@@ -634,6 +634,7 @@ class AttachmentTests(unittest.TestCase):
         user_turns = [str(m.get("content") or "") for m in seen[0] if m.get("role") == "user"]
         turn = next(content for content in user_turns if content.startswith("read the notes"))
         self.assertIn(".task/uploads/notes.md", turn)
+        self.assertIn("$LLM_AGENT_TASK_STORAGE/uploads/notes.md", turn)
         self.assertIn("read it as needed", turn)
         transcript = [
             payload
@@ -647,7 +648,7 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(meta["attachments"][0]["size"], 5)
         # The bubble shows what the person typed; the model still reads the note.
         self.assertEqual(meta["user_text"], "read the notes")
-        self.assertIn("Attached files (saved inside the workspace):", transcript[0]["content"])
+        self.assertIn("Attached files (saved in this task's storage):", transcript[0]["content"])
 
     def test_an_attachment_only_goal_becomes_the_first_turn(self):
         upload_id = self._stage("plot.png", b"\x89PNG")
@@ -663,8 +664,11 @@ class AttachmentTests(unittest.TestCase):
             status = runner.run("", attachments=[upload_id])
         self.assertEqual(status, "completed")
         user_turns = [str(m.get("content") or "") for m in seen[0] if m.get("role") == "user"]
-        self.assertTrue(user_turns[0].startswith("Attached files (saved inside the workspace):"))
+        self.assertTrue(
+            user_turns[0].startswith("Attached files (saved in this task's storage):")
+        )
         self.assertIn(".task/uploads/plot.png", user_turns[0])
+        self.assertIn("$LLM_AGENT_TASK_STORAGE/uploads/plot.png", user_turns[0])
         self.assertIn("inspect with describe_image", user_turns[0])
         transcript = [
             payload

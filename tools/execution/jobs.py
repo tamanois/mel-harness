@@ -14,7 +14,7 @@ import secrets
 import signal
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ from tools.execution.authorization import CommandReviewer, Prompter, authorize
 from tools.execution.executor import SHELL
 from tools.execution.tool import rejected, validate_request
 from tools.files.paths import PathSandbox
+from tools.files.router import RoutedSandbox
 
 #: One tool, one action enum: the model picks start/read/stop instead of choosing
 #: among three similarly named tools. The description carries the whole rule so a
@@ -60,7 +61,8 @@ JOB_TOOL: dict[str, Any] = {
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Working directory relative to the shared workspace root (start only).",
+                    "description": "Working directory relative to the shared workspace root, "
+                    "or `.task/...` for this task's storage (start only).",
                     "default": ".",
                 },
                 "job_id": {
@@ -143,17 +145,27 @@ class JobRegistry:
 
     # --- start ---------------------------------------------------------
 
-    def start(self, command: str, purpose: str, cwd: str, cwd_path: Path) -> dict[str, Any]:
+    def start(
+        self,
+        command: str,
+        purpose: str,
+        cwd: str,
+        cwd_path: Path,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Launch ``command`` in its own session and return its job id."""
         job_id = self._new_id()
         directory = self._root / job_id
         directory.mkdir(parents=True, exist_ok=True)
         log_path = directory / "stdout.log"
+        popen_env = {**os.environ, **env} if env else None
         try:
             with open(log_path, "wb") as output:
                 process = subprocess.Popen(
                     [SHELL, "-c", command],
                     cwd=str(cwd_path),
+                    env=popen_env,
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
@@ -345,13 +357,14 @@ def job_tool(
     *,
     _registry: JobRegistry,
     _mode: str,
-    _sandbox: PathSandbox,
+    _sandbox: PathSandbox | RoutedSandbox,
     _default_timeout: int,
     _approval_timeout: int,
     _max_output_chars: int,
     _command_reviewer: CommandReviewer | None = None,
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
+    _env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch one ``job`` action: start, read or stop.
 
@@ -374,7 +387,11 @@ def job_tool(
         if not decision.approved:
             return rejected(request, decision)
         return _registry.start(
-            request["command"], request["purpose"], request["cwd"], request["cwd_path"]
+            request["command"],
+            request["purpose"],
+            request["cwd"],
+            request["cwd_path"],
+            env=_env,
         )
     if action == "read":
         return _registry.read(

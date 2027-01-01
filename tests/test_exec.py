@@ -21,9 +21,18 @@ from client.llm_client import LLMClient
 from core import prompt as prompt_io
 from core.cancel import CancelScope
 from tests import support
-from tools.execution import EXEC_TOOL, JOB_TOOL, JobRegistry, exec_command, exec_tools
+from tools.execution import (
+    EXEC_TOOL,
+    JOB_TOOL,
+    TASK_STORAGE_ENV,
+    WORKSPACE_ENV,
+    JobRegistry,
+    exec_command,
+    exec_tools,
+)
 from tools.execution import authorization, executor
 from tools.files.paths import FullSandbox, PathSandbox
+from tools.files.router import RoutedSandbox
 
 
 def _popen(stdout: bytes = b"", stderr: bytes = b"", code: int = 0) -> mock.Mock:
@@ -886,7 +895,7 @@ class RunCommandCancelTests(unittest.TestCase):
 
 
 class ExecSchemaTests(unittest.TestCase):
-    def _cwd_description(self, sandbox: PathSandbox) -> str:
+    def _cwd_description(self, sandbox: PathSandbox | RoutedSandbox) -> str:
         tools = exec_tools(
             "review",
             sandbox=sandbox,
@@ -904,12 +913,121 @@ class ExecSchemaTests(unittest.TestCase):
             description = self._cwd_description(PathSandbox(tmp))
 
         self.assertNotIn("absolute", description)
+        self.assertIn(".task", description)
 
     def test_full_mode_advertises_an_absolute_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             description = self._cwd_description(FullSandbox(tmp))
 
         self.assertIn("absolute", description)
+        self.assertIn(".task", description)
+
+    def test_routed_full_mode_still_advertises_an_absolute_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sandbox = RoutedSandbox(root / "workspace", root / "task", access_mode="full")
+            description = self._cwd_description(sandbox)
+
+        self.assertIn("absolute", description)
+        self.assertIn(".task", description)
+
+
+class TaskStorageExecTests(unittest.TestCase):
+    """Task storage is reachable from commands in both access modes."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.workspace = self.root / "workspace"
+        self.task = self.root / "task"
+        (self.task / "evidence").mkdir(parents=True)
+        self.limited = RoutedSandbox(self.workspace, self.task)
+        self.full = RoutedSandbox(self.workspace, self.task, access_mode="full")
+
+    def _toolset(
+        self,
+        sandbox: RoutedSandbox,
+        *,
+        env: dict[str, str] | None = None,
+        jobs: JobRegistry | None = None,
+    ) -> Any:
+        return exec_tools(
+            "dangerous",
+            sandbox=sandbox,
+            default_timeout=10,
+            approval_timeout=10,
+            max_output_chars=1000,
+            env=env,
+            jobs=jobs,
+        )
+
+    def test_cwd_accepts_task_prefix_and_absolute_storage_in_both_modes(self) -> None:
+        expected = str((self.task / "evidence").resolve())
+        for name, sandbox in (("limited", self.limited), ("full", self.full)):
+            for cwd in (".task/evidence", str((self.task / "evidence").resolve())):
+                with self.subTest(mode=name, cwd=cwd):
+                    toolset = self._toolset(sandbox)
+                    with mock.patch.object(
+                        executor.subprocess, "Popen", return_value=_popen(b"ok")
+                    ) as popen:
+                        result = toolset.handlers["exec_command"](
+                            command="echo hi", purpose="test", cwd=cwd
+                        )
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(popen.call_args.kwargs["cwd"], expected)
+
+    def test_absolute_cwd_outside_the_roots_is_still_rejected_in_limited_mode(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        toolset = self._toolset(self.limited)
+
+        with self.assertRaises(ValueError):
+            toolset.handlers["exec_command"](
+                command="echo hi", purpose="test", cwd=str(outside.resolve())
+            )
+
+    def test_command_env_reaches_bash(self) -> None:
+        env = {
+            TASK_STORAGE_ENV: str(self.task.resolve()),
+            WORKSPACE_ENV: str(self.workspace.resolve()),
+        }
+        toolset = self._toolset(self.limited, env=env)
+
+        result = toolset.handlers["exec_command"](
+            command='printf "%s|%s" "$LLM_AGENT_WORKSPACE" "$LLM_AGENT_TASK_STORAGE"',
+            purpose="print the path variables",
+        )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(
+            result["stdout"], f"{self.workspace.resolve()}|{self.task.resolve()}"
+        )
+
+    def test_job_start_gets_cwd_and_env(self) -> None:
+        registry = JobRegistry(self.root / "runtime")
+        toolset = self._toolset(
+            self.limited,
+            env={TASK_STORAGE_ENV: str(self.task.resolve())},
+            jobs=registry,
+        )
+        with mock.patch.object(
+            executor.subprocess, "Popen", return_value=_popen(b"")
+        ) as popen:
+            result = toolset.handlers["job"](
+                action="start",
+                command="echo hi",
+                purpose="test job",
+                cwd=".task/evidence",
+            )
+
+        self.assertEqual(result["action"], "start")
+        self.assertEqual(
+            popen.call_args.kwargs["cwd"], str((self.task / "evidence").resolve())
+        )
+        self.assertEqual(
+            popen.call_args.kwargs["env"][TASK_STORAGE_ENV], str(self.task.resolve())
+        )
 
 
 if __name__ == "__main__":

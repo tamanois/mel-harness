@@ -58,6 +58,18 @@ drop runs older than `retention_days` (default `WEB_JOBS_DEFAULT_RETENTION_DAYS=
 age); the newest run and any running run are always kept. A one-shot job completes after firing
 and stays on the page; editing its `run_at` to the future re-arms it.
 
+## Shell commands and task storage
+
+`exec_command` and `job` start in the shared workspace with two environment variables:
+`LLM_AGENT_WORKSPACE` (workspace root) and `LLM_AGENT_TASK_STORAGE` (this task's real `.task/`
+storage root; a job uses its own storage directory). `.task/...` paths are the file-tool alias:
+file tools, `describe_image` and `send_file_to_user` accept them, and the exec `cwd` accepts
+`.task/...` plus absolute paths inside the task storage root in both access modes (full mode also
+accepts any existing absolute `cwd`). Inside the command itself use `$LLM_AGENT_TASK_STORAGE/...` —
+a `.task/...` token is not a shell directory. Evidence results, browser/computer captures and
+attachment notes name both forms, and limited-mode file tools also accept absolute paths inside
+the task storage root.
+
 ## Global memory
 
 The executor keeps a durable, cross-run memory in a local ChromaDB collection

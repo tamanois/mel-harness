@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ def run_command(
     max_output_chars: int,
     *,
     cancel: CancelScope | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute ``command`` in ``cwd`` and return a structured result.
 
@@ -43,15 +45,19 @@ def run_command(
     kill is returned, so the model can diagnose a half-finished run. When ``cancel``
     is given the command's process group is registered with it, so a run stop kills
     the command while it is still blocked here; the result then reports
-    ``cancelled``. The result always has a ``status`` of ``completed``, ``timeout``,
-    ``cancelled`` or ``error``; only programming errors (for example a missing shell
-    binary) are reported as ``error``. The handler turns the dict into the tool
-    message, so this function never raises for an expected subprocess failure.
+    ``cancelled``. ``env`` overlays variables on the inherited environment (the
+    task-storage and workspace root paths). The result always has a ``status`` of
+    ``completed``, ``timeout``, ``cancelled`` or ``error``; only programming errors
+    (for example a missing shell binary) are reported as ``error``. The handler turns
+    the dict into the tool message, so this function never raises for an expected
+    subprocess failure.
     """
+    popen_env = {**os.environ, **env} if env else None
     try:
         process = subprocess.Popen(
             [SHELL, "-c", command],
             cwd=str(cwd),
+            env=popen_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

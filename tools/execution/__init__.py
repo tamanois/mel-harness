@@ -9,7 +9,7 @@ the authorization policy; the command reviewer is an Agent and lives in
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -18,12 +18,20 @@ from tools.execution.executor import run_command
 from tools.execution.jobs import JOB_TOOL, JobRegistry, job_tool
 from tools.execution.tool import EXEC_TOOL, exec_command, rejected, validate_request
 from tools.files.paths import FullSandbox, PathSandbox
+from tools.files.router import RoutedSandbox
 from tools.spec import ToolSet, ToolSpec
 from core.cancel import CancelScope
+
+#: Environment variable naming the task's ``.task/`` storage root in commands.
+TASK_STORAGE_ENV = "LLM_AGENT_TASK_STORAGE"
+#: Environment variable naming the shared workspace root in commands.
+WORKSPACE_ENV = "LLM_AGENT_WORKSPACE"
 
 __all__ = [
     "EXEC_TOOL",
     "JOB_TOOL",
+    "TASK_STORAGE_ENV",
+    "WORKSPACE_ENV",
     "JobRegistry",
     "Decision",
     "exec_command",
@@ -44,16 +52,26 @@ def _mode_schema(schema: dict[str, Any], full: bool) -> dict[str, Any]:
     properties = patched.get("function", {}).get("parameters", {}).get("properties", {})
     cwd = properties.get("cwd")
     if isinstance(cwd, dict):
-        cwd["description"] = (
-            "Working directory: relative to the workspace root, or an absolute path."
+        description = (
+            "Working directory: relative to the workspace root, .task/... for this task's "
+            "storage, or an absolute path"
         )
+        if "(start only)" in str(cwd.get("description") or ""):
+            description += " (start only)"
+        cwd["description"] = description + "."
     return patched
+
+
+def _is_full(sandbox: PathSandbox | RoutedSandbox) -> bool:
+    """Whether the workspace side of a (possibly routed) sandbox accepts any absolute path."""
+    workspace = getattr(sandbox, "workspace", sandbox)
+    return isinstance(workspace, FullSandbox)
 
 
 def exec_tools(
     mode: str,
     *,
-    sandbox: PathSandbox,
+    sandbox: PathSandbox | RoutedSandbox,
     default_timeout: int,
     approval_timeout: int,
     max_output_chars: int,
@@ -62,6 +80,7 @@ def exec_tools(
     narration: Callable[[], str] | None = None,
     jobs: JobRegistry | None = None,
     cancel: CancelScope | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> ToolSet:
     """The exec tools for this policy: ``exec_command`` plus optional ``job``.
 
@@ -72,12 +91,15 @@ def exec_tools(
     ``jobs`` is the run's background-job registry; when it is absent (no task
     runtime) the ``job`` tool is not offered, leaving a plain foreground exec.
     ``cancel`` is the run's cancel scope, bound into the handlers so a stop kills
-    a running command and every background job.
+    a running command and every background job. ``env`` is overlaid on the
+    inherited process environment for every command and background job (the
+    task-storage and workspace root variables).
     """
     if mode == "disabled":
         return ToolSet()
 
-    full = isinstance(sandbox, FullSandbox)
+    full = _is_full(sandbox)
+    command_env = dict(env or {})
     handler = partial(
         exec_command,
         _mode=mode,
@@ -89,6 +111,7 @@ def exec_tools(
         _prompt=prompt,
         _narration=narration,
         _cancel=cancel,
+        _env=command_env,
     )
     specs = [ToolSpec.from_schema(_mode_schema(EXEC_TOOL, full), handler)]
     if jobs is not None:
@@ -103,6 +126,7 @@ def exec_tools(
             _command_reviewer=command_reviewer,
             _prompt=prompt,
             _narration=narration,
+            _env=command_env,
         )
         specs.append(ToolSpec.from_schema(_mode_schema(JOB_TOOL, full), job_handler))
     return ToolSet.of(*specs)

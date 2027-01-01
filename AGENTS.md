@@ -190,8 +190,9 @@ workspace (`LLM_AGENT_WORKSPACE`, default `.agent-dir/shared-workspace`, relativ
 for ordinary paths, and `LLM_AGENT_DIR/tasks/<id>/storage` for the reserved `.task/` prefix.
 `RoutedSandbox` (`router.py`) implements the same API as `PathSandbox` and dispatches per path;
 `.task/runtime`, journal and checkpoints are unreachable because they live in a sibling directory.
-Absolute paths and `..` are rejected; symlinks are allowed only when they resolve inside the selected
-root. Neither root can be deleted or moved, recursive directory deletion is explicit, reads are
+Ordinary absolute paths and `..` are rejected in limited mode, but an absolute path that resolves
+inside this task's storage root is accepted in both modes (so a command can use the real path from
+`LLM_AGENT_TASK_STORAGE`); symlinks are allowed only when they resolve inside the selected root. Neither root can be deleted or moved, recursive directory deletion is explicit, reads are
 capped at 512 KiB, writes at 1 MiB, and listings at 500 entries. `read_file` opens any file type:
 text is decoded as UTF-8, and invalid bytes or NUL content are returned with replacement characters
 together with `binary=true`. `write_file` never replaces an existing file unless `overwrite=true`
@@ -245,8 +246,14 @@ a startup warning.
 Privilege escalation (`sudo`/`doas`/`pkexec`/`su`)
 is refused by `authorize()` in every mode; an unset `llm_agent_exec_mode` means `review` in limited
 and full mode. The handler validates
-`command`/`purpose` and confines `cwd` to the shared workspace with a `PathSandbox`; the process
-still keeps host permissions, so this is authorization, not isolation. The command reviewer judges the
+`command`/`purpose` and resolves `cwd` through the routed sandbox: workspace-relative paths,
+`.task/...` and absolute paths inside this task's storage root work in both modes (any existing
+absolute path in full mode); the process still keeps host permissions, so this is authorization,
+not isolation. `build_toolset` overlays `LLM_AGENT_TASK_STORAGE` (the real storage root, when task
+storage exists) and `LLM_AGENT_WORKSPACE` on the inherited command environment for `exec_command`
+and `job`; `.task/...` is a file-tool/cwd alias, not a shell directory, so command text uses
+`$LLM_AGENT_TASK_STORAGE/...`. The command reviewer keeps its workspace-only read tools and is
+told the variable names this task's `.task/` storage (it cannot read it). The command reviewer judges the
 command from the required per-call `purpose` and, when enabled, the files it runs; the TTY approval
 box also carries the assistant's message for that turn (`narration`), so the user sees the model's
 own words next to the command. Approval is synchronous on

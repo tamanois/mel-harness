@@ -110,16 +110,29 @@ class AttachmentNoteTests(unittest.TestCase):
             ]
         )
         lines = note.splitlines()
-        self.assertEqual(lines[0], "Attached files (saved inside the workspace):")
+        self.assertEqual(lines[0], "Attached files (saved in this task's storage):")
         self.assertEqual(
             lines[1],
-            "- `.task/uploads/plot.png` (2.0 KB, image) — inspect with describe_image.",
+            "- `.task/uploads/plot.png` (2.0 KB, image) — inspect with describe_image. "
+            "Shell: `$LLM_AGENT_TASK_STORAGE/uploads/plot.png`.",
         )
-        self.assertEqual(lines[2], "- `.task/uploads/notes.md` (12 B, text) — read it as needed.")
+        self.assertEqual(
+            lines[2],
+            "- `.task/uploads/notes.md` (12 B, text) — read it as needed. "
+            "Shell: `$LLM_AGENT_TASK_STORAGE/uploads/notes.md`.",
+        )
         self.assertEqual(
             lines[3],
-            "- `.task/uploads/data.zip` (5.0 MB, binary) — inspect it as needed.",
+            "- `.task/uploads/data.zip` (5.0 MB, binary) — inspect it as needed. "
+            "Shell: `$LLM_AGENT_TASK_STORAGE/uploads/data.zip`.",
         )
+
+    def test_non_task_paths_get_no_shell_suffix(self):
+        note = uploads.attachment_note(
+            [{"path": "report.md", "size": 3, "kind": "text"}]
+        )
+
+        self.assertNotIn("Shell:", note)
 
     def test_empty_attachments_produce_no_note(self):
         self.assertEqual(uploads.attachment_note([]), "")

@@ -28,6 +28,11 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Task-storage paths in shell commands** — `exec_command` and `job` now receive
+  `LLM_AGENT_TASK_STORAGE` (the real `.task/` storage root) and `LLM_AGENT_WORKSPACE` in their
+  command environment, and their `cwd` accepts `.task/...` and absolute task-storage paths in
+  both limited and full mode; limited-mode file tools also accept absolute paths inside the task
+  storage root. Attachment notes and `web_fetch` evidence hints now name the shell path.
 - **Job run stores** — a scheduled job run builds global memory and the skills library from its
   unbound settings (`LLM_AGENT_DIR`), not from the workspace binding, so job runs share the same
   stores as interactive runs instead of creating private copies inside the shared workspace.

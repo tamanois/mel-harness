@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from core.cancel import CancelScope
 from tools.execution.authorization import CommandReviewer, Decision, Prompter, authorize
 from tools.execution.executor import run_command
 from tools.files.paths import PathSandbox
+from tools.files.router import RoutedSandbox
 
 EXEC_TOOL: dict[str, Any] = {
     "type": "function",
@@ -35,7 +36,8 @@ EXEC_TOOL: dict[str, Any] = {
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Working directory relative to the shared workspace root.",
+                    "description": "Working directory relative to the shared workspace root, "
+                    "or `.task/...` for this task's storage.",
                     "default": ".",
                 },
                 "timeout": {
@@ -57,7 +59,7 @@ def exec_command(
     timeout: int | None = None,
     *,
     _mode: str,
-    _sandbox: PathSandbox,
+    _sandbox: PathSandbox | RoutedSandbox,
     _default_timeout: int,
     _approval_timeout: int,
     _max_output_chars: int,
@@ -65,6 +67,7 @@ def exec_command(
     _prompt: Prompter | None = None,
     _narration: Callable[[], str] | None = None,
     _cancel: CancelScope | None = None,
+    _env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Authorize and (when allowed) execute one command.
 
@@ -73,7 +76,8 @@ def exec_command(
     ``_narration`` is the assistant's message for this turn: it is attached to the
     request so the approval prompt shows the model's own words next to the command.
     ``_cancel`` is the run's cancel scope: a stop kills the running command group
-    while it is blocked and reports ``cancelled``.
+    while it is blocked and reports ``cancelled``. ``_env`` is overlaid on the
+    command's inherited environment (task storage and workspace roots).
     """
     request = validate_request(command, purpose, cwd, timeout, _sandbox, _default_timeout)
     narration = (_narration() if _narration is not None else "").strip()
@@ -95,6 +99,7 @@ def exec_command(
         request["timeout"],
         _max_output_chars,
         cancel=_cancel,
+        env=_env,
     )
     return {
         **result,
@@ -109,7 +114,7 @@ def validate_request(
     purpose: str,
     cwd: str,
     timeout: int | None,
-    sandbox: PathSandbox,
+    sandbox: PathSandbox | RoutedSandbox,
     default_timeout: int,
 ) -> dict[str, Any]:
     if not isinstance(command, str) or not command.strip():
@@ -123,7 +128,9 @@ def validate_request(
 
     _, resolved = sandbox.resolve(cwd)
     if not resolved.is_dir():
-        raise ValueError(f"cwd {cwd!r} is not a directory inside the shared workspace")
+        raise ValueError(
+            f"cwd {cwd!r} is not a directory in the shared workspace or .task/ storage"
+        )
 
     if timeout is None:
         effective_timeout = default_timeout

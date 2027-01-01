@@ -96,6 +96,8 @@ class CommandReviewerAgentTests(unittest.TestCase):
         self.assertFalse(agent.tools)
         self.assertIsNone(agent.handlers)
         self.assertIn("command reviewer", agent.instructions)
+        self.assertIn("LLM_AGENT_TASK_STORAGE", agent.instructions)
+        self.assertIn("cannot read it", agent.instructions)
         self.assertEqual(
             agent.model_kwargs,
             {

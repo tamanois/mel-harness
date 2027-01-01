@@ -122,6 +122,22 @@ class WebFetchTests(unittest.TestCase):
         self.assertIn("https://example.com/page", calls[0][1])
         self.assertIn("x" * 100, calls[0][1])
 
+    def test_task_storage_evidence_hint_names_the_shell_path(self) -> None:
+        response = _Response({"content": "short"})
+
+        with mock.patch.object(web_tools.requests, "get", return_value=response):
+            result = web_tools.web_fetch(
+                "https://example.com",
+                _url=_FETCH_URL,
+                _sink=lambda kind, text: ".task/evidence/fetch-abc.md",
+                _preview_chars=100,
+            )
+
+        self.assertIn(
+            "$LLM_AGENT_TASK_STORAGE/evidence/fetch-abc.md", result["hint"]
+        )
+        self.assertIn("read_file", result["hint"])
+
     def test_preview_is_not_truncated_for_small_payloads(self) -> None:
         response = _Response({"content": "short"})
 

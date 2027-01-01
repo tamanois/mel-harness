@@ -53,6 +53,39 @@ class RoutedSandboxTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.sandbox.resolve(bad)
 
+    def test_absolute_path_inside_task_storage_resolves_there(self) -> None:
+        target = (self.task / "evidence" / "fetch-a.md").resolve()
+
+        lexical, resolved = self.sandbox.resolve(str(target))
+
+        self.assertEqual(lexical, target)
+        self.assertEqual(resolved, target)
+        self.assertEqual(self.sandbox.relative(lexical), ".task/evidence/fetch-a.md")
+
+    def test_absolute_task_path_symlink_escape_is_rejected(self) -> None:
+        outside = Path(self._tmp.name) / "outside.md"
+        outside.write_text("x", encoding="utf-8")
+        (self.task / "evidence").mkdir(parents=True)
+        link = self.task / "evidence" / "link.md"
+        link.symlink_to(outside)
+
+        with self.assertRaises(ValueError):
+            self.sandbox.resolve(str(link))
+        with self.assertRaises(ValueError):
+            self.sandbox.resolve(".task/evidence/link.md")
+
+    def test_limited_file_tools_accept_absolute_task_storage_paths(self) -> None:
+        (self.task / "evidence").mkdir(parents=True)
+        target = self.task / "evidence" / "a.md"
+        target.write_text("hello", encoding="utf-8")
+        files = FileTools(self.workspace, task_root=self.task)
+
+        listing = files.list_files(str((self.task / "evidence").resolve()))
+        read = files.read_file(str(target.resolve()))
+
+        self.assertEqual(listing["entries"][0]["path"], ".task/evidence/a.md")
+        self.assertEqual(read["path"], ".task/evidence/a.md")
+        self.assertEqual(read["content"], "hello")
     def test_both_roots_are_protected_from_deletion(self) -> None:
         with self.assertRaises(ValueError):
             self.sandbox.require_not_root(self.workspace.resolve(), "delete")

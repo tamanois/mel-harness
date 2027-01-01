@@ -92,7 +92,12 @@ from tools.computer import (  # noqa: E402
     computer_use_tool,
     computer_tools,
 )
-from tools.execution import JobRegistry, exec_tools  # noqa: E402
+from tools.execution import (  # noqa: E402
+    TASK_STORAGE_ENV,
+    WORKSPACE_ENV,
+    JobRegistry,
+    exec_tools,
+)
 from tools.execution.authorization import prompt_approval  # noqa: E402
 from tools.files import FileTools  # noqa: E402
 from tools.files.checklist import checklist_status, checklist_tool  # noqa: E402
@@ -130,7 +135,7 @@ DEFAULT_INSTRUCTIONS = (
     "You are an autonomous agent. Use the available tools to accomplish the task, "
     "adapt when a tool fails, and stop only when the task is done. "
     "File tools operate only on paths relative to the agent workspace; never attempt absolute paths or paths outside it. "
-    "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans and evidence (.task/plans/, .task/evidence/). Keep user deliverables in the shared workspace, never in .task/. "
+    "Ordinary paths are the shared workspace holding the user's files; the reserved .task/ prefix reaches this task's plans, evidence and uploads (.task/plans/, .task/evidence/, .task/uploads/) through the file tools. Keep user deliverables in the shared workspace, never in .task/. "
     "Organize your work: create a dedicated folder for this task and keep its files there, unless the workspace already has a folder or files clearly for this task — reuse them; a resumed task continues in the folder the earlier run used. "
     "Finish with a concise report of the result."
 )
@@ -178,11 +183,20 @@ EXECUTOR_TOOL_INSTRUCTIONS: dict[str, str] = {
     ),
     "exec_command": (
         "Use exec_command for quick shell commands and job for long-running or server-like "
-        "ones; always state a short purpose."
+        "ones; always state a short purpose. The shell starts in the shared workspace "
+        f"(${WORKSPACE_ENV}). A .task/... path is a file-tool alias and is not a shell "
+        f"directory: use ${TASK_STORAGE_ENV}/... in the command (e.g. "
+        f"\"${TASK_STORAGE_ENV}/evidence/report.md\"); cwd may be \".task/...\" or "
+        f"${TASK_STORAGE_ENV}/... to run inside that storage. In script files pass the "
+        "expanded path as an argument or read the environment variable instead of hard-coding "
+        ".task/... ."
     ),
     "job": (
         "Use the job tool for long or server-like commands; stop any job you started before "
-        "your final answer."
+        "your final answer. Shell paths work as in exec_command: the shell starts in the "
+        f"shared workspace (${WORKSPACE_ENV}), and this task's .task/ storage is "
+        f"${TASK_STORAGE_ENV}/ inside commands (or a cwd of \".task/...\" or "
+        f"${TASK_STORAGE_ENV}/...)."
     ),
     "task_working_notes": (
         "Record findings, decisions and open questions with task_working_notes as you learn "
@@ -203,9 +217,9 @@ EXECUTOR_POLICY = ToolPolicy()
 #: Replaces the limited-mode path sentence in :data:`DEFAULT_INSTRUCTIONS` when the run
 #: is in full-access mode, where file tools reach the whole system.
 FULL_MODE_PATHS = (
-    "File tools accept both workspace-relative and absolute paths anywhere on the system; "
-    "use an absolute path only when the task needs that specific location, and be careful "
-    "with destructive operations outside the workspace. "
+    "File tools and shell commands accept both workspace-relative and absolute paths anywhere "
+    "on the system; use an absolute path only when the task needs that specific location, and "
+    "be careful with destructive operations outside the workspace. "
 )
 
 #: First user turn when a resume continues a plan without a new goal. The plan addendum
@@ -435,9 +449,14 @@ def build_toolset(
     if gate.may_build("describe_image"):
         parts.append(_vision_toolset(settings, file_tools.sandbox))
     exec_mode = resolve_exec_mode(settings)
-    # Commands run at the shared workspace root; cwd is confined to it, but the
+    # Commands start in the shared workspace, but this task's `.task/` storage is
+    # exposed to them as an environment variable and accepted by cwd (relative
+    # `.task/...` or the absolute storage path, in limited and full mode). The
     # subprocess still keeps the host user's filesystem permissions.
     if with_exec and exec_mode != "disabled" and gate.may_build("exec_command", "job"):
+        command_env = {WORKSPACE_ENV: str(file_tools.workspace_sandbox.root)}
+        if file_tools.task_sandbox is not None:
+            command_env[TASK_STORAGE_ENV] = str(file_tools.task_sandbox.root)
         registry = (
             JobRegistry(
                 runtime_root,
@@ -454,7 +473,7 @@ def build_toolset(
         parts.append(
             exec_tools(
                 exec_mode,
-                sandbox=file_tools.workspace_sandbox,
+                sandbox=file_tools.sandbox,
                 default_timeout=settings.llm_agent_exec_timeout,
                 approval_timeout=settings.llm_agent_exec_approval_timeout,
                 max_output_chars=settings.llm_agent_exec_max_output_chars,
@@ -466,6 +485,7 @@ def build_toolset(
                 narration=narration,
                 jobs=registry,
                 cancel=cancel,
+                env=command_env,
                 prompt=(
                     prompt
                     if prompt is not None

@@ -61,6 +61,9 @@ autonomous:
 
 `review` is the default in both access modes. `job`, `permissive` and `dangerous` warn at
 startup. The subprocess keeps your permissions either way — this is authorization, not isolation.
+Commands start in the shared workspace with `LLM_AGENT_WORKSPACE` and `LLM_AGENT_TASK_STORAGE`
+set; the latter is the real `.task/` storage root, because `.task/...` is only a file-tool alias
+(the exec `cwd` accepts `.task/...` and the absolute storage path in both modes).
 
 ## Scheduled jobs
 

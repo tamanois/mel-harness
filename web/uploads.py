@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tools.execution import TASK_STORAGE_ENV
+
 LOGGER = logging.getLogger("web.uploads")
 
 #: Staging directory under ``llm_agent_dir``: one sub-directory per upload id.
@@ -278,7 +280,7 @@ def attachment_note(attachments: Iterable[Mapping[str, Any] | Attachment]) -> st
     items = list(attachments)
     if not items:
         return ""
-    lines = ["Attached files (saved inside the workspace):"]
+    lines = ["Attached files (saved in this task's storage):"]
     for item in items:
         data = item.to_dict() if isinstance(item, Attachment) else dict(item)
         path = str(data.get("path") or "")
@@ -287,7 +289,11 @@ def attachment_note(attachments: Iterable[Mapping[str, Any] | Attachment]) -> st
         size = int(data.get("size") or 0)
         kind = str(data.get("kind") or "binary")
         hint = _KIND_HINTS.get(kind, _KIND_HINTS["binary"])
-        lines.append(f"- `{path}` ({_human_size(size)}, {kind}) — {hint}")
+        line = f"- `{path}` ({_human_size(size)}, {kind}) — {hint}"
+        if path == TASK_PREFIX or path.startswith(TASK_PREFIX + "/"):
+            shell_path = f"${TASK_STORAGE_ENV}{path[len(TASK_PREFIX):]}"
+            line += f" Shell: `{shell_path}`."
+        lines.append(line)
     return "\n".join(lines) if len(lines) > 1 else ""
 
 

@@ -11,6 +11,7 @@ from typing import Any
 import requests
 
 from core.text import stringify
+from tools.execution import TASK_STORAGE_ENV
 from tools.spec import ToolSet, ToolSpec
 
 GET_TIME_TOOL: dict[str, Any] = {
@@ -172,6 +173,10 @@ def web_fetch(
     body = _payload_text(payload)
     evidence_id = _sink("fetch", f"# {url}\n\n{body}")
     preview = body[:_preview_chars]
+    shell_hint = ""
+    if evidence_id == ".task" or evidence_id.startswith(".task/"):
+        shell_path = f"${TASK_STORAGE_ENV}{evidence_id[len('.task'):]}"
+        shell_hint = f' Shell commands use "{shell_path}".'
     return {
         "url": url,
         "evidence_id": evidence_id,
@@ -181,7 +186,7 @@ def web_fetch(
         "hint": (
             f"Full payload saved as {evidence_id}; re-read it with "
             f"read_file(path=\"{evidence_id}\"). If unsure of the name, call "
-            "list_files('.task/evidence') first and copy it exactly."
+            f"list_files('.task/evidence') first and copy it exactly.{shell_hint}"
         ),
     }
 

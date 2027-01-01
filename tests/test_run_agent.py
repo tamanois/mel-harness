@@ -29,7 +29,7 @@ from core.cancel import CancelScope
 from core.config import Settings
 from tests import support
 from tools import web as web_tools
-from tools.execution import EXEC_TOOL, JOB_TOOL
+from tools.execution import EXEC_TOOL, JOB_TOOL, TASK_STORAGE_ENV, WORKSPACE_ENV
 from tools.files import FileTools, TOOL_SCHEMAS
 from tools.files.checklist import CHECKLIST_TOOL
 from tools.files.paths import PathSandbox
@@ -498,6 +498,76 @@ class BuildAgentTests(unittest.TestCase):
             build_agent(_settings(llm_agent_dir=self.agent_dir), narration=read)
 
         self.assertIs(exec_tools.call_args.kwargs["narration"], read)
+
+    def test_exec_tools_receive_task_storage_env_and_routed_sandbox(self) -> None:
+        task_root = Path(self._tmp.name) / "task-storage"
+        file_tools = FileTools(
+            self.agent_dir, task_root=task_root, access_mode="limited"
+        )
+        evidence = EvidenceSink(
+            file_tools.task_sandbox or file_tools.sandbox,
+            "evidence",
+            logical_prefix=".task/",
+        )
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_access_mode="limited",
+            llm_agent_exec_mode="dangerous",
+        )
+        with mock.patch.object(run_agent, "exec_tools", return_value=ToolSet()) as exec_tools:
+            run_agent.build_toolset(settings, file_tools, evidence)
+
+        kwargs = exec_tools.call_args.kwargs
+        self.assertIs(kwargs["sandbox"], file_tools.sandbox)
+        self.assertEqual(
+            kwargs["env"],
+            {
+                WORKSPACE_ENV: str(self.agent_dir.resolve()),
+                TASK_STORAGE_ENV: str(task_root.resolve()),
+            },
+        )
+
+    def test_exec_env_omits_task_storage_without_a_task_root(self) -> None:
+        file_tools = FileTools(self.agent_dir, access_mode="limited")
+        evidence = EvidenceSink(file_tools.sandbox, "evidence")
+        settings = _settings(
+            llm_agent_dir=self.agent_dir,
+            llm_agent_access_mode="limited",
+            llm_agent_exec_mode="dangerous",
+        )
+        with mock.patch.object(run_agent, "exec_tools", return_value=ToolSet()) as exec_tools:
+            run_agent.build_toolset(settings, file_tools, evidence)
+
+        env = exec_tools.call_args.kwargs["env"]
+        self.assertEqual(env, {WORKSPACE_ENV: str(self.agent_dir.resolve())})
+        self.assertNotIn(TASK_STORAGE_ENV, env)
+
+    def test_exec_prompt_names_the_task_storage_env_var(self) -> None:
+        agent = build_agent(
+            _settings(
+                llm_agent_dir=self.agent_dir,
+                llm_agent_access_mode="limited",
+                llm_agent_exec_mode="dangerous",
+            ),
+            task_root=Path(self._tmp.name) / "task-storage",
+            runtime_root=Path(self._tmp.name) / "runtime",
+        )
+
+        self.assertIn(
+            run_agent.EXECUTOR_TOOL_INSTRUCTIONS["exec_command"], agent.instructions
+        )
+        self.assertIn(TASK_STORAGE_ENV, agent.instructions)
+        self.assertIn(WORKSPACE_ENV, agent.instructions)
+
+    def test_exec_prompt_is_absent_when_exec_is_disabled(self) -> None:
+        agent = build_agent(
+            _settings(llm_agent_dir=self.agent_dir, llm_agent_exec_mode="disabled"),
+            runtime_root=Path(self._tmp.name),
+        )
+        names = [tool["function"]["name"] for tool in agent.tools or []]
+
+        self.assertNotIn("exec_command", names)
+        self.assertNotIn(TASK_STORAGE_ENV, agent.instructions)
 
     def test_checklist_tool_is_only_offered_when_a_plan_is_present(self) -> None:
         plain = build_agent(_settings(llm_agent_dir=self.agent_dir))

@@ -1,10 +1,13 @@
 """Route file-tool paths between the shared workspace and the active task storage.
 
 Ordinary paths resolve inside the shared workspace; the reserved ``.task/``
-prefix resolves inside the active task's storage (its ``plans`` and ``evidence``
-directories). Both sides keep their own :class:`PathSandbox`, so confinement
-checks -- no absolute paths, no ``..``, no symlink escape -- apply exactly as
-before, and the model only ever sees logical paths.
+prefix resolves inside the active task's storage (its ``plans``, ``evidence``
+and ``uploads`` directories). An absolute path that resolves inside that task
+storage root is accepted too (in limited mode as well), because shell commands
+are given the real storage path through ``LLM_AGENT_TASK_STORAGE``. Both sides
+keep their own :class:`PathSandbox`, so confinement checks -- no ordinary
+absolute paths, no ``..``, no symlink escape -- apply as before, and listings
+render task paths back with the logical ``.task/`` prefix.
 """
 
 from __future__ import annotations
@@ -53,6 +56,14 @@ class RoutedSandbox:
         if raw_path == TASK_PREFIX or raw_path.startswith(TASK_PREFIX + "/"):
             sub = raw_path[len(TASK_PREFIX):].lstrip("/")
             return self.task, (sub or ".")
+        supplied = Path(raw_path).expanduser()
+        if supplied.is_absolute():
+            try:
+                relative = supplied.resolve(strict=False).relative_to(self.task.root)
+            except (OSError, RuntimeError, ValueError):
+                pass
+            else:
+                return self.task, ("." if not relative.parts else relative.as_posix())
         return self.workspace, raw_path
 
     def resolve(self, raw_path: str) -> tuple[Path, Path]:
