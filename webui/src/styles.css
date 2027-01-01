@@ -1049,6 +1049,9 @@ textarea {
 
 .composer textarea {
   flex: 1;
+  /* A flex item's automatic minimum size is the textarea's intrinsic cols
+     width, which pushes the buttons out of the row on narrow screens. */
+  min-width: 0;
   background: var(--surface);
   border: 1px solid var(--hairline);
   border-radius: var(--radius);
@@ -2622,6 +2625,23 @@ textarea {
   }
   .bubble {
     max-width: 94%;
+  }
+}
+
+/* Phone widths: give the composer row the room the three 44px buttons need
+   without shrinking the touch targets themselves. */
+@media (max-width: 600px) {
+  .composer-dock {
+    padding: 10px 12px 14px;
+  }
+  .composer-row {
+    gap: 8px;
+  }
+  .composer textarea {
+    padding: 9px 12px;
+    /* 16px keeps iOS Safari from zooming the page (and pushing the row's
+       buttons out of the visible area) when the field takes focus. */
+    font-size: 1rem;
   }
 }
 

@@ -446,7 +446,7 @@ final report and plan progress; capped at `OUTCOME_SUMMARY_MAX_WORDS` = 300 word
 `_clean_summary`), requested only when `Notifier.enabled_for(EVENT_COMPLETION)` is true and falling
 back to the final report on failure — never an extra executor turn, so the conversation is untouched;
 the same summary is requested on every notifying CLI path (including plan-`only` and review-only).
-`NOTIFY_MIN_SECONDS` gates completions only (failures always notify), dedupe is by
+`NOTIFY_MIN_SECONDS` (default 300) gates completions only (failures always notify), dedupe is by
 `(event, title, message)` and delivery past an approval cap of 5 suppresses further approvals.
 `build_notifier(settings, *, desktop=True)` reads `llm_agent_notify_enabled/events/min_seconds`;
 `auto` skips a headless desktop or `CI`, and `desktop=False` (the web runner) builds Telegram only —

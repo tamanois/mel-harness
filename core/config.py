@@ -234,10 +234,11 @@ class Settings(BaseSettings):
         "Empty means every event; unknown names are ignored.",
     )
     notify_min_seconds: int = Field(
-        default=60,
+        default=300,
         ge=0,
         description="Skip the run-completion notification when the whole run finished in under this "
-        "many seconds (failures always notify); 0 notifies every completion.",
+        "many seconds (failures always notify; default 300 = 5 minutes); 0 notifies every "
+        "completion.",
     )
 
     # --- Telegram ----------------------------------------------------------

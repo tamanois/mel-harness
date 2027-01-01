@@ -144,7 +144,7 @@ NOTIFY_ENABLED=on   .venv/bin/python cli/run_agent.py --goal "<goal>"  # force t
 NOTIFY_ENABLED=off  .venv/bin/python cli/run_agent.py --goal "<goal>"  # all notifications off
 
 NOTIFY_EVENTS=approval,approval_silent,failure,completion  # subset to deliver
-NOTIFY_MIN_SECONDS=0                                       # notify every completion (default 60)
+NOTIFY_MIN_SECONDS=0                                       # notify every completion (default 300 = 5 min)
 ```
 
 ## Narrow the toolset

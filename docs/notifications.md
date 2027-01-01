@@ -18,7 +18,7 @@ Settings:
 ```dotenv
 NOTIFY_ENABLED=auto        # auto | on | off (auto skips headless/CI)
 NOTIFY_EVENTS=approval,approval_silent,failure,completion   # subset to deliver
-NOTIFY_MIN_SECONDS=60      # skip completion notices for shorter runs; failures always notify
+NOTIFY_MIN_SECONDS=300     # skip completion notices for shorter runs (default 5 min); failures always notify
 ```
 
 `auto` is the default: it notifies only when a desktop environment is detected (not under `CI`,

@@ -41,7 +41,10 @@ UI pieces:
   the input and appears as an optimistic bubble immediately, with the working dots following
   before any API response; the composer stays ready so another message can be queued while the
   first is being sent. An independent icon-only Stop button is shown only while the agent works
-  (Enter on an empty box no longer stops the run). Send and Stop use inline SVG icons.
+  (Enter on an empty box no longer stops the run). Send and Stop use inline SVG icons. The input
+  grows to fit its placeholder or a wrapped draft — including when the Stop button narrows the row
+  — and on phone widths it shrinks, keeps a 16px font (no iOS zoom on focus) and tightens the row
+  spacing so paperclip, Stop and Send all stay on screen at a 44px touch size.
 
 - **Plan mode & cards** — the mode chip offers `off | only | auto` (`only`/`auto` revise an existing
   plan); interactive planning adds a clarifying-questions card with a live countdown (`10 min`

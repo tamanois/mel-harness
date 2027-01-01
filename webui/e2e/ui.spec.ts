@@ -29,6 +29,71 @@ async function startRun(page: import("@playwright/test").Page, goal: string) {
   return response.request().postDataJSON() as Record<string, unknown>;
 }
 
+type ComposerBox = { left: number; right: number; width: number };
+
+interface ComposerMetrics {
+  viewport: number;
+  attach: ComposerBox | null;
+  input: ComposerBox | null;
+  stop: ComposerBox | null;
+  submit: ComposerBox | null;
+  inputClientHeight: number;
+  inputScrollHeight: number;
+  rowScrollWidth: number;
+  rowClientWidth: number;
+  documentScrollWidth: number;
+}
+
+/** One layout read of the composer row — fast enough to run several times
+ *  inside a live run's ~3.4 s scripted window. */
+async function composerMetrics(page: import("@playwright/test").Page): Promise<ComposerMetrics> {
+  return page.evaluate(() => {
+    const boxOf = (selector: string) => {
+      const node = document.querySelector<HTMLElement>(selector);
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return { left: rect.left, right: rect.right, width: rect.width };
+    };
+    const row = document.querySelector<HTMLElement>(".composer-row");
+    const area = document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]');
+    if (!row || !area) throw new Error("composer row not found");
+    return {
+      viewport: window.innerWidth,
+      attach: boxOf('[data-testid="composer-attach"]'),
+      input: boxOf('[data-testid="composer-input"]'),
+      stop: boxOf('[data-testid="composer-stop"]'),
+      submit: boxOf('[data-testid="composer-submit"]'),
+      inputClientHeight: area.clientHeight,
+      inputScrollHeight: area.scrollHeight,
+      rowScrollWidth: row.scrollWidth,
+      rowClientWidth: row.clientWidth,
+      documentScrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+}
+
+/** Every control fits the viewport, left-to-right without overlap, the textarea
+ *  has usable width, and its placeholder/draft is not clipped. */
+function expectComposerFits(metrics: ComposerMetrics, width: number, running: boolean) {
+  expect(metrics.viewport).toBe(width);
+  const { attach, input, submit } = metrics;
+  const stop = running ? metrics.stop : null;
+  const controls = running && stop ? [attach, input, stop, submit] : [attach, input, submit];
+  for (const control of controls) {
+    expect(control).not.toBeNull();
+    expect(control!.left).toBeGreaterThanOrEqual(-0.5);
+    expect(control!.right).toBeLessThanOrEqual(width + 0.5);
+  }
+  expect(attach!.right).toBeLessThanOrEqual(input!.left + 0.5);
+  expect(input!.right).toBeLessThanOrEqual((stop ?? submit)!.left + 0.5);
+  if (stop) expect(stop.right).toBeLessThanOrEqual(submit!.left + 0.5);
+  expect(input!.width).toBeGreaterThanOrEqual(120);
+  expect(metrics.rowScrollWidth).toBeLessThanOrEqual(metrics.rowClientWidth + 1);
+  expect(metrics.documentScrollWidth).toBeLessThanOrEqual(width + 1);
+  // The field auto-grows to its text, so nothing is clipped inside it.
+  expect(metrics.inputScrollHeight).toBeLessThanOrEqual(metrics.inputClientHeight + 1);
+}
+
 test("the sidebar pages tasks with See more", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("task-sidebar")).toBeVisible();
@@ -456,4 +521,75 @@ test("shows an attached turn as the typed text plus chips, never the pointer not
   await expect(userBubble).not.toContainText("Attached files (saved inside the workspace)");
   // Let the run reach its terminal state so the next test finds the task idle.
   await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
+});
+
+test("keeps the desktop composer row at its current spacing", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("composer-submit")).toBeVisible();
+  const desktop = await page.evaluate(() => {
+    const computed = (selector: string) => getComputedStyle(document.querySelector(selector)!);
+    const rect = (selector: string) => {
+      const box = document.querySelector(selector)!.getBoundingClientRect();
+      return { left: box.left, right: box.right, width: box.width, height: box.height };
+    };
+    return {
+      gap: computed(".composer-row").columnGap,
+      paddingLeft: computed(".composer-dock").paddingLeft,
+      paddingRight: computed(".composer-dock").paddingRight,
+      inputFontSize: computed('[data-testid="composer-input"]').fontSize,
+      dock: rect(".composer-dock"),
+      attach: rect('[data-testid="composer-attach"]'),
+      submit: rect('[data-testid="composer-submit"]'),
+    };
+  });
+  // The phone breakpoint must not leak into the desktop layout.
+  expect(desktop.gap).toBe("10px");
+  expect(desktop.paddingLeft).toBe("20px");
+  expect(desktop.paddingRight).toBe("20px");
+  expect(desktop.inputFontSize).toBe("15.2px");
+  expect(desktop.attach.width).toBeCloseTo(44, 1);
+  expect(desktop.attach.height).toBeCloseTo(44, 1);
+  expect(desktop.submit.width).toBeCloseTo(44, 1);
+  expect(desktop.submit.height).toBeCloseTo(44, 1);
+  expect(desktop.attach.left).toBeGreaterThanOrEqual(desktop.dock.left);
+  expect(desktop.submit.right).toBeLessThanOrEqual(desktop.dock.right);
+});
+
+test.describe("mobile composer", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test("keeps attach, stop and send on screen and the text unclipped", async ({ page }) => {
+    // The sidebar is off-canvas at phone widths, so open the task by URL.
+    await page.goto(`/#/tasks/${OLD}`);
+    await expect(page.getByTestId("composer-input")).toBeVisible();
+    // Idle: paperclip + send, with the idle placeholder fully readable.
+    for (const width of [390, 360, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.waitForTimeout(50);
+      expectComposerFits(await composerMetrics(page), width, false);
+    }
+    // Running: the Stop button joins the row and the placeholder changes.
+    await startRun(page, "continue please");
+    await expect(page.getByTestId("composer-stop")).toBeVisible();
+    for (const width of [390, 360, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.waitForTimeout(50);
+      expectComposerFits(await composerMetrics(page), width, true);
+    }
+    // A typed draft re-wraps as the field narrows, and must stay unclipped too.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("composer-input").fill(
+      "a longer follow-up draft that wraps over several lines on a phone",
+    );
+    await page.waitForTimeout(50);
+    expectComposerFits(await composerMetrics(page), 390, true);
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.waitForTimeout(50);
+    expectComposerFits(await composerMetrics(page), 320, true);
+    await page.getByTestId("composer-input").fill("");
+    await expect(page.getByTestId("composer-stop")).toBeVisible();
+    await expect(page.getByTestId("composer-submit")).toBeVisible();
+    // Let the run reach its terminal state so the next test finds the task idle.
+    await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
+  });
 });

@@ -10,6 +10,7 @@
  *  staged id rides the send. */
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -108,15 +109,45 @@ export function Composer({
   const fileRef = useRef<HTMLInputElement>(null);
   const nextKey = useRef(1);
 
-  // Auto-grow: fit content up to the CSS max-height.
-  useEffect(() => {
+  const injecting = mode === "inject" || mode === "inject-resume";
+  const placeholder =
+    mode === "inject-resume"
+      ? "Message the paused agent…"
+      : running
+        ? "Message the running agent…"
+        : mode === "create"
+          ? "Describe the task…"
+          : "Continue the conversation…";
+
+  // Auto-grow: fit content up to the CSS max-height. Every composer state has
+  // its own placeholder, and the Stop button that joins the row while a run is
+  // live narrows the field, so a fit is also due when either changes — without
+  // it the re-wrapped text is clipped inside the box.
+  const fitHeight = useCallback(() => {
     const node = areaRef.current;
     if (!node) return;
     node.style.height = "auto";
-    node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
-  }, [text]);
+    // scrollHeight is the padding box; the inline height is border-box.
+    const borders = node.offsetHeight - node.clientHeight;
+    node.style.height = `${Math.min(node.scrollHeight + borders, 200)}px`;
+  }, []);
 
-  const injecting = mode === "inject" || mode === "inject-resume";
+  useEffect(() => {
+    fitHeight();
+  }, [fitHeight, text, placeholder]);
+
+  useEffect(() => {
+    const node = areaRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    let width = node.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (node.clientWidth === width) return;
+      width = node.clientWidth;
+      fitHeight();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [fitHeight]);
   const uploading = attachments.some((item) => !item.info && !item.error);
   const ready = attachments
     .filter((item): item is PendingAttachment & { info: AttachmentInfo } => Boolean(item.info))
@@ -281,15 +312,7 @@ export function Composer({
           ref={areaRef}
           aria-label="Message"
           data-testid="composer-input"
-          placeholder={
-            mode === "inject-resume"
-              ? "Message the paused agent…"
-              : running
-                ? "Message the running agent…"
-                : mode === "create"
-                  ? "Describe the task…"
-                  : "Continue the conversation…"
-          }
+          placeholder={placeholder}
           value={text}
           disabled={disabled}
           onChange={(event) => setText(event.target.value)}

@@ -26,8 +26,20 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `WEB_JOBS_TICK_SECONDS`, `WEB_JOBS_MAX_CONCURRENT`, `WEB_JOBS_DEFAULT_RETENTION_RUNS`,
   `WEB_JOBS_DEFAULT_RETENTION_DAYS`.
 
+### Changed
+
+- **Default completion-notification threshold is now 5 minutes** — `NOTIFY_MIN_SECONDS` defaults
+  to `300` instead of `60`, so short runs no longer notify; still configurable via the env var or
+  Settings → Integrations (failures always notify, `0` notifies every completion).
+
 ### Fixed
 
+- **Mobile composer overflow** — the message box now refits its height when the placeholder
+  changes or the row narrows (the Stop button joins it while a run is live), so the placeholder and
+  a wrapped draft are no longer clipped; on phone widths the textarea can shrink below its
+  intrinsic width, the dock padding and row gap tighten and the text is 16px so iOS Safari does not
+  zoom the page on focus and push the buttons off screen. 44px touch targets kept; desktop and
+  tablet layout unchanged.
 - **Task-storage paths in shell commands** — `exec_command` and `job` now receive
   `LLM_AGENT_TASK_STORAGE` (the real `.task/` storage root) and `LLM_AGENT_WORKSPACE` in their
   command environment, and their `cwd` accepts `.task/...` and absolute task-storage paths in

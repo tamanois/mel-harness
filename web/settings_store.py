@@ -704,7 +704,8 @@ EDITABLE_FIELDS: tuple[FieldSpec, ...] = (
     ),
     FieldSpec(
         "notify_min_seconds", "Notify min seconds", "int", "Integrations", min=0,
-        help="Skip notifications for runs shorter than this (avoids noise on quick runs).",
+        help="Skip run-completion notices for runs shorter than this many seconds "
+        "(default 300 = 5 minutes); failures always notify.",
     ),
     FieldSpec(
         "telegram_bot_token", "Telegram bot token", "secret", "Integrations",

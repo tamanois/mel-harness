@@ -1061,7 +1061,7 @@ class NotifySettingsTests(unittest.TestCase):
         settings = self._settings()
 
         self.assertEqual(settings.notify_enabled, "auto")
-        self.assertEqual(settings.notify_min_seconds, 60)
+        self.assertEqual(settings.notify_min_seconds, 300)
 
     def test_notify_settings_parse_from_the_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1069,7 +1069,7 @@ class NotifySettingsTests(unittest.TestCase):
             env_file.write_text(
                 "NOTIFY_ENABLED=on\n"
                 "NOTIFY_EVENTS=approval,failure\n"
-                "NOTIFY_MIN_SECONDS=300\n",
+                "NOTIFY_MIN_SECONDS=900\n",
                 encoding="utf-8",
             )
             with mock.patch.dict(os.environ, {}, clear=True):
@@ -1077,7 +1077,7 @@ class NotifySettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.notify_enabled, "on")
         self.assertEqual(settings.notify_events, "approval,failure")
-        self.assertEqual(settings.notify_min_seconds, 300)
+        self.assertEqual(settings.notify_min_seconds, 900)
 
     def test_unknown_notify_mode_is_rejected(self) -> None:
         with self.assertRaises(ValidationError):
