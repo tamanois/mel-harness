@@ -5,8 +5,9 @@
  *  - paused run: send injects and auto-resumes;
  *  The message clears and the bubble appears immediately; a separate Stop
  *  button exists only while the agent is working. Enter sends, Shift+Enter
- *  makes a newline; the textarea auto-grows. Files attach through the
- *  paperclip, drag-and-drop or paste; each one uploads immediately and its
+ *  makes a newline; on a touch keyboard (phone/tablet) Enter makes a newline
+ *  instead and only Send submits; the textarea auto-grows. Files attach through
+ *  the paperclip, drag-and-drop or paste; each one uploads immediately and its
  *  staged id rides the send. */
 
 import {
@@ -66,6 +67,17 @@ function SendIcon() {
     >
       <path d="M12 19V5M6 11l6-6 6 6" />
     </svg>
+  );
+}
+
+/** Whether the primary input is touch (phone/tablet). A virtual keyboard has no
+ *  Shift+Enter, so Enter inserts a newline there and only the Send button
+ *  submits; a touchscreen laptop with a trackpad still has a fine pointer and
+ *  keeps Enter-to-send. */
+function touchKeyboard(): boolean {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
   );
 }
 
@@ -245,10 +257,12 @@ export function Composer({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      submit();
-    }
+    if (event.key !== "Enter" || event.shiftKey) return;
+    // Enter stays a newline on a touch keyboard and while an IME is composing
+    // (there Enter confirms the candidate); only a hardware keyboard sends.
+    if (touchKeyboard() || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    submit();
   }
 
   return (

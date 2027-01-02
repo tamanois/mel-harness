@@ -39,6 +39,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Touch keyboards keep Enter as a newline** — in the web chat composer a phone/tablet keyboard
+  (`pointer: coarse`) no longer submits on Enter (it has no Shift+Enter): Return inserts a newline
+  and only the Send button sends. Hardware keyboards keep Enter-to-send, and an IME composition
+  never submits.
 - **Mobile composer overflow** — the message box now refits its height when the placeholder
   changes or the row narrows (the Stop button joins it while a run is live), so the placeholder and
   a wrapped draft are no longer clipped; on phone widths the textarea can shrink below its

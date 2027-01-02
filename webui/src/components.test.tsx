@@ -139,6 +139,25 @@ afterEach(() => {
   cleanup();
 });
 
+/** Make ``matchMedia`` report a coarse (touch) primary pointer; returns a restore. */
+function stubTouchKeyboard(): () => void {
+  const original = window.matchMedia;
+  window.matchMedia = ((query: string) =>
+    ({
+      matches: query === "(pointer: coarse)",
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }) as unknown as MediaQueryList) as typeof window.matchMedia;
+  return () => {
+    window.matchMedia = original;
+  };
+}
+
 describe("Composer", () => {
   it("creates a task from a fresh draft", async () => {
     const onSubmit = vi.fn();
@@ -203,6 +222,31 @@ describe("Composer", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     await userEvent.type(box, "{Enter}");
     expect(onSubmit).toHaveBeenCalledWith("line one\ntwo", {}, []);
+  });
+
+  it("touch keyboards get a newline from Enter and send through the button", async () => {
+    const restore = stubTouchKeyboard();
+    try {
+      const onSubmit = vi.fn();
+      render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+      const box = screen.getByLabelText("Message");
+      await userEvent.type(box, "line one{Enter}two");
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(box).toHaveValue("line one\ntwo");
+      await userEvent.click(screen.getByTestId("composer-submit"));
+      expect(onSubmit).toHaveBeenCalledWith("line one\ntwo", {}, []);
+    } finally {
+      restore();
+    }
+  });
+
+  it("does not send while an IME is composing", () => {
+    const onSubmit = vi.fn();
+    render(<Composer mode="create" onSubmit={onSubmit} onInject={vi.fn()} onStop={vi.fn()} />);
+    const box = screen.getByLabelText("Message");
+    fireEvent.change(box, { target: { value: "にほん" } });
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it("disables the send button without text when not running", () => {

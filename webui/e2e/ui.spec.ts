@@ -593,3 +593,32 @@ test.describe("mobile composer", () => {
     await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
   });
 });
+
+test.describe("touch keyboard composer", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("Enter inserts a newline and only Send submits", async ({ page }) => {
+    await page.goto(`/#/tasks/${OLD}`);
+    const box = page.getByTestId("composer-input");
+    await expect(box).toBeVisible();
+    let runPosts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/api/runs")) runPosts += 1;
+    });
+    await box.click();
+    await page.keyboard.type("line one");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("two");
+    await expect(box).toHaveValue("line one\ntwo");
+    expect(runPosts).toBe(0);
+    const started = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/runs") && response.request().method() === "POST",
+    );
+    await page.getByTestId("composer-submit").click();
+    expect((await started).status()).toBe(201);
+    expect(runPosts).toBe(1);
+    // Let the run reach its terminal state so the next test finds the task idle.
+    await expect(page.getByTestId("status-chip")).toHaveText("completed", { timeout: 10_000 });
+  });
+});
