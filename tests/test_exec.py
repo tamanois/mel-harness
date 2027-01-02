@@ -746,8 +746,64 @@ class ToolsetTests(unittest.TestCase):
                 "offset",
                 "wait_seconds",
                 "force",
+                "persist",
             },
         )
+
+    def test_job_start_passes_persist_and_list_reports_it(self) -> None:
+        registry = JobRegistry(Path(self._tmp.name) / "runtime")
+        self.addCleanup(registry.stop_all)
+        toolset = exec_tools(
+            "dangerous",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            jobs=registry,
+        )
+
+        started = toolset.handlers["job"](
+            action="start", command="sleep 30", purpose="test", persist=True
+        )
+        job_id = str(started["job_id"])
+        self.addCleanup(registry.stop, job_id)
+
+        self.assertTrue(started["persist"])
+        listed = toolset.handlers["job"](action="list")
+        rows = {row["job_id"]: row for row in listed["jobs"]}
+        self.assertTrue(rows[job_id]["persist"])
+        self.assertTrue(rows[job_id]["running"])
+        stopped = toolset.handlers["job"](action="stop", job_id=job_id)
+        self.assertTrue(stopped["stopped"])
+
+    def test_job_stop_reaches_a_job_an_earlier_run_recorded(self) -> None:
+        registry = JobRegistry(Path(self._tmp.name) / "runtime")
+        self.addCleanup(registry.stop_all)
+        toolset = exec_tools(
+            "dangerous",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            jobs=registry,
+        )
+
+        started = toolset.handlers["job"](
+            action="start", command="sleep 30", purpose="test", persist=True
+        )
+        later = exec_tools(
+            "dangerous",
+            sandbox=self.sandbox,
+            default_timeout=10,
+            approval_timeout=300,
+            max_output_chars=1000,
+            jobs=JobRegistry(Path(self._tmp.name) / "runtime"),
+        )
+
+        stopped = later.handlers["job"](action="stop", job_id=started["job_id"])
+
+        self.assertTrue(stopped["stopped"])
+        self.assertFalse(stopped["running"])
 
 
 class _Function:

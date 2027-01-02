@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from tools.execution.jobs import JobRegistry, _pid_matches
+from tools.execution.jobs import KEEP_MARKER, JobRegistry, _pid_matches
 from tools.files.paths import PathSandbox
 from core.cancel import CancelScope
 
@@ -23,10 +23,15 @@ class JobRegistryTests(unittest.TestCase):
         self.registry = JobRegistry(self.root)
         self.addCleanup(self.registry.stop_all)
 
-    def _start(self, command: str) -> str:
+    def _start(self, command: str, *, persist: bool = False) -> str:
         _, cwd = self.sandbox.resolve(".")
-        result = self.registry.start(command, "test", ".", cwd)
+        result = self.registry.start(command, "test", ".", cwd, persist=persist)
         return str(result["job_id"])
+
+    def _wait_dead(self, process: subprocess.Popen[bytes], *, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
 
     def _read_until_done(self, job_id: str, *, timeout: float = 10.0) -> str:
         chunks: list[str] = []
@@ -177,6 +182,113 @@ class JobRegistryTests(unittest.TestCase):
         registry.read(job_id, 0, 0, default_timeout=5, max_output_chars=100)
 
         self.assertIsNone(registry._jobs[job_id].unregister)  # noqa: SLF001
+
+    def test_stop_all_leaves_a_persisted_job_running(self) -> None:
+        persisted = self._start("sleep 30", persist=True)
+        plain = self._start("sleep 30")
+        persisted_process = self.registry._jobs[persisted].process  # noqa: SLF001
+        plain_process = self.registry._jobs[plain].process  # noqa: SLF001
+        self.addCleanup(self.registry.stop, persisted)
+
+        self.registry.stop_all()
+
+        self._wait_dead(plain_process)
+        self.assertIsNotNone(plain_process.poll(), "stop_all did not kill a run-scoped job")
+        time.sleep(0.1)
+        self.assertIsNone(persisted_process.poll(), "stop_all killed a persisted job")
+        self.assertTrue((self.root / "jobs" / persisted / KEEP_MARKER).exists())
+
+    def test_a_run_stop_leaves_a_persisted_job_but_explicit_stop_kills_it(self) -> None:
+        scope = CancelScope()
+        registry = JobRegistry(self.root, cancel=scope)
+        self.addCleanup(registry.stop_all)
+        _, cwd = self.sandbox.resolve(".")
+        started = registry.start("sleep 30", "test", ".", cwd, persist=True)
+        job_id = str(started["job_id"])
+        self.assertTrue(started["persist"])
+        process = registry._jobs[job_id].process  # noqa: SLF001
+
+        scope.cancel()
+        time.sleep(0.1)
+        self.assertIsNone(process.poll(), "a run stop killed a persisted job")
+
+        registry.stop(job_id)
+        self._wait_dead(process)
+        self.assertIsNotNone(process.poll(), "an explicit stop did not kill a persisted job")
+
+    def test_cleanup_stale_skips_a_live_persisted_job(self) -> None:
+        job_id = self._start("sleep 30", persist=True)
+        process = self.registry._jobs[job_id].process  # noqa: SLF001
+        self.addCleanup(self.registry.stop, job_id)
+
+        JobRegistry(self.root).cleanup_stale()
+
+        time.sleep(0.1)
+        self.assertIsNone(process.poll(), "the stale sweep killed a persisted job")
+        self.assertTrue((self.root / "jobs" / job_id / KEEP_MARKER).exists())
+
+    def test_cleanup_stale_kills_a_persisted_job_when_asked(self) -> None:
+        job_id = self._start("sleep 30", persist=True)
+        process = self.registry._jobs[job_id].process  # noqa: SLF001
+
+        JobRegistry(self.root).cleanup_stale(include_persisted=True)
+
+        self._wait_dead(process)
+        self.assertIsNotNone(process.poll(), "task deletion did not kill a persisted job")
+        self.assertFalse((self.root / "jobs" / job_id).exists())
+
+    def test_cleanup_stale_removes_a_persisted_record_whose_process_is_gone(self) -> None:
+        done = subprocess.Popen(["/bin/bash", "-c", "sleep 30"], start_new_session=True)
+        done.kill()
+        done.wait()
+        directory = self.root / "jobs" / "deadbeef"
+        directory.mkdir(parents=True)
+        (directory / "pid").write_text(str(done.pid), encoding="utf-8")
+        (directory / "command").write_text("sleep 30", encoding="utf-8")
+        (directory / KEEP_MARKER).touch()
+
+        JobRegistry(self.root).cleanup_stale()
+
+        self.assertFalse(directory.exists())
+
+    def test_stop_reaches_a_job_recorded_by_an_earlier_run(self) -> None:
+        job_id = self._start("sleep 30", persist=True)
+        process = self.registry._jobs[job_id].process  # noqa: SLF001
+
+        result = JobRegistry(self.root).stop(job_id)
+
+        self.assertTrue(result["stopped"])
+        self._wait_dead(process)
+        self.assertIsNotNone(process.poll(), "a later run could not stop the job")
+
+    def test_stop_refuses_an_id_outside_the_job_root(self) -> None:
+        with self.assertRaises(ValueError):
+            self.registry.stop("../escape")
+
+    def test_stop_refuses_a_recorded_pid_that_is_not_the_job(self) -> None:
+        directory = self.root / "jobs" / "abcdef12"
+        directory.mkdir(parents=True)
+        (directory / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        (directory / "command").write_text("sleep 30", encoding="utf-8")
+        (directory / KEEP_MARKER).touch()
+
+        result = JobRegistry(self.root).stop("abcdef12")
+
+        self.assertFalse(result["running"])
+
+    def test_list_reports_this_runs_jobs_and_earlier_records(self) -> None:
+        job_id = self._start("sleep 30", persist=True)
+        self.addCleanup(self.registry.stop, job_id)
+
+        rows = {row["job_id"]: row for row in self.registry.list_jobs()["jobs"]}
+
+        self.assertTrue(rows[job_id]["running"])
+        self.assertTrue(rows[job_id]["persist"])
+        self.assertEqual(rows[job_id]["command"], "sleep 30")
+
+        later = {row["job_id"]: row for row in JobRegistry(self.root).list_jobs()["jobs"]}
+        self.assertTrue(later[job_id]["running"])
+        self.assertTrue(later[job_id]["persist"])
 
     def test_pid_matches_survives_bash_exec_ing_the_command(self) -> None:
         process = subprocess.Popen(["/bin/bash", "-c", "sleep 30"])

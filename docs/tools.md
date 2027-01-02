@@ -58,6 +58,17 @@ drop runs older than `retention_days` (default `WEB_JOBS_DEFAULT_RETENTION_DAYS=
 age); the newest run and any running run are always kept. A one-shot job completes after firing
 and stays on the page; editing its `run_at` to the future re-arms it.
 
+## Background jobs
+
+`job` runs a long-running or server-like command in the background: `start` launches it (returns a
+`job_id`), `read` waits for output, `stop` kills it and `list` reports the jobs this task knows
+about. A job is run-scoped by default — the run end, a stale sweep and a run stop kill it. Start a
+server the user must reach with `persist=true`: it carries a `keep` marker in
+`runtime/jobs/<job_id>/`, is skipped by the run-end kill-all, the stale sweep and a run stop, and
+keeps running until an explicit `stop` (which always kills, also from a later run, after verifying
+the recorded pid against the recorded command) or deletion of the task (which kills every job it
+recorded).
+
 ## Shell commands and task storage
 
 `exec_command` and `job` start in the shared workspace with two environment variables:

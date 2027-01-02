@@ -8,7 +8,8 @@ tasks, and read a task's merged conversation across runs in Markdown with collap
 Stop cancels everything the task has in flight for every live run of that task: foreground
 commands, background jobs and MCP browser processes are killed, and background jobs an earlier run
 left behind are swept too, so the run ends as stopped within seconds instead of waiting for a slow
-command's timeout.
+command's timeout. A job started with `persist=true` (a server the user connects to) survives the
+stop: it stays until an explicit `job stop` or the task is deleted.
 The UI also provides light/dark themes, a task sidebar, a run-log modal with a run picker, a
 full-page Settings editor (`.web-settings.json` overlay), a Jobs page for scheduled jobs, a
 Dependencies page (offline probe plus whitelisted installs) and a health page.

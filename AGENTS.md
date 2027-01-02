@@ -110,7 +110,7 @@ run/resume/review commands lives in `commands.md`.
 | `tools/telegram.py` | `send_file_to_user` delivery tool (`telegram_send_tool(send_fn, resolver=…, max_sends=…)`): sandbox-resolved file upload to the configured Telegram chat with a caption; per-run send cap; offered to the executor only when exec tools are on and Telegram is configured |
 | `tools/demo_weather.py` | Offline `get_weather` used by the demos |
 | `tools/files/` | Sandboxed file tools: `schemas.py`, `paths.py` (`PathSandbox`, `FullSandbox`), `router.py` (`RoutedSandbox`), `search.py`, `operations.py`, `checklist.py` (`checklist_tool`: tick + status, both bound to the run's state file), `plan.py` (`plan_tool`), `service.py` (`FileTools`, `toolset()`) |
-| `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt) |
+| `tools/execution/` | Authorized shell execution: `tool.py` (`exec_command` schema + handler), `executor.py` (subprocess, timeout, bounded output), `authorization.py` (mode dispatch + timed approval prompt), `jobs.py` (`job` tool: background `start`/`read`/`stop`/`list` over a `JobRegistry`; a job started with `persist=True` carries a `keep` marker and outlives the run until an explicit `stop` or task deletion) |
 | `cli/demo.py` | Demo dispatch selected by `LLM_DEMO_*` settings |
 | `cli/console.py` | Shared console rendering: `print_compaction_event` (start/finish lines) used by the CLI entry points and the demo runners |
 | `cli/run_agent.py` | Agent entry point: one goal or an interactive session, plan-mode dispatch, run banners, end-of-run report |
@@ -266,8 +266,9 @@ with `stdin=DEVNULL`, `llm_agent_exec_timeout` and output capped at `llm_agent_e
 A rejection or timeout is returned as a normal tool result (never raised), so the loop continues.
 The run's `CancelScope` reaches the handlers through `exec_tools(..., cancel=…)`: a stop SIGKILLs
 the command's process group while it is blocked in `communicate` and returns `status="cancelled"`;
-the same scope is passed to `JobRegistry(runtime, cancel=…)` (each background job registers a kill)
-and to `McpClient(cancel=…)` (a stop kills the server group without waiting).
+the same scope is passed to `JobRegistry(runtime, cancel=…)` (each run-scoped background job
+registers a kill; a `persist=True` job skips it and outlives the run until an explicit `job stop`
+or task deletion) and to `McpClient(cancel=…)` (a stop kills the server group without waiting).
 The command reviewer logs `command review request` / `command review verdict` at INFO, and its own
 `LLMClient` request/response lines under the `agent.command_reviewer` logger. A review has exactly two
 outcomes: an assistant turn that parses as a verdict (checked after every turn, so a verdict stops
@@ -761,7 +762,9 @@ each tool call in a turn** (skipped calls get a `cancelled` tool result so the t
 valid for a resume); sub-agent sessions (`investigate`, `browser_explore`, `computer_use`,
 `save_skill`, the command reviewer) get `stop_control(scope)` and end at their next boundary;
 `run_command` registers its process group (a stop kills it and reports `status="cancelled"`),
-`JobRegistry` registers each background job, and `McpClient` registers the server it spawned
+`JobRegistry` registers each run-scoped background job (a `persist=True` job skips the kill and the
+`stop_all`/`cleanup_stale` sweeps, which skip only a `keep`-marked directory whose process is still
+alive; an explicit `job stop` always kills), and `McpClient` registers the server it spawned
 (`browser_explore`/`computer_use` pass the scope through), so a stop kills work that is blocked
 rather than polling. `_stop_only` is the scope's side-effect-free control for the planner and task
 reviewer, and `_interactive_refine` re-checks the scope after generating questions and after `ask`
@@ -771,7 +774,8 @@ exits (a worker killed outright emits no `run_finished`, and the SPA settles on 
 re-reading `/api/tasks/{id}/status` instead of staying in "Stopping…"). A stop is task-scoped:
 `POST /api/runs/{id}/stop` also sends `stop` to sibling live workers of the same task and runs
 `JobRegistry.cleanup_stale()` over the task runtime, which kills background jobs an earlier run
-left behind (the recorded command must still match `/proc/<pid>/cmdline`, with NULs read as
+left behind except a live `keep`-marked one (task deletion passes `include_persisted=True` and
+kills those too) (the recorded command must still match `/proc/<pid>/cmdline`, with NULs read as
 spaces because `bash -c` may exec the last simple command in place). The CLI shares the model:
 `_run_goal`/`_review_only` own a `CancelScope`, wire it through `build_session`/`build_toolset`
 (`cancel=…`) and `stop_control(...)`, and `_interrupt_as_stop` routes the first Ctrl+C to

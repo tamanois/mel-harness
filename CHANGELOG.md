@@ -7,6 +7,11 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Persisted background jobs** — `job start` accepts `persist=true`: the job writes a `keep`
+  marker and outlives the run (run end, stale sweep and a run stop skip it) until an explicit
+  `job stop` or task deletion kills it; `job stop` also reaches a job an earlier run started (pid
+  verified against the recorded command) and `job list` reports the jobs a task still knows
+  about.
 - **Scheduled jobs** — first-class jobs (`LLM_AGENT_DIR/jobs/<id>/`) fired by a web-server
   scheduler tick loop: a self-contained `goal` on a 5-field cron schedule or once at a timestamp,
   each run isolated from tasks and the chat with its expected result, an execution report

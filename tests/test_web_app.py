@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from agents import checkpoint
 from core.config import Settings
 from tests import support
+from tools.execution.jobs import KEEP_MARKER
 from web import app as web_app
 from web import events, settings_store
 
@@ -781,6 +782,35 @@ class StopTaskScopeTests(_AppTestCase):
         while time.monotonic() < deadline and process.poll() is None:
             time.sleep(0.02)
         self.assertIsNotNone(process.poll(), "the stale background job was not killed")
+
+    def test_stop_leaves_a_persisted_job_but_task_deletion_kills_it(self) -> None:
+        task_id = "2026-01-01-000000-keep-me"
+        worker = _LiveWorker()
+        client = self._client_with_workers(_settings(self.agent_dir), [worker])
+        created = client.post("/api/runs", json={"goal": "g", "task_id": task_id})
+        self.assertEqual(created.status_code, 201)
+        for record in client.app.state.workers.values():
+            record.task_id = task_id
+
+        job_dir = self.agent_dir / "tasks" / task_id / "runtime" / "jobs" / "kept-job"
+        job_dir.mkdir(parents=True)
+        process = subprocess.Popen(["/bin/bash", "-c", "sleep 30"], start_new_session=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        (job_dir / "pid").write_text(str(process.pid), encoding="utf-8")
+        (job_dir / "command").write_text("sleep 30", encoding="utf-8")
+        (job_dir / KEEP_MARKER).touch()
+
+        stop = client.post(f"/api/runs/{created.json()['worker_id']}/stop")
+        self.assertEqual(stop.status_code, 200)
+        time.sleep(0.1)
+        self.assertIsNone(process.poll(), "a run stop killed a persisted job")
+
+        deleted = client.delete(f"/api/tasks/{task_id}")
+        self.assertEqual(deleted.status_code, 200)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.02)
+        self.assertIsNotNone(process.poll(), "task deletion did not kill the persisted job")
 
 
 class TaskArtifactTests(_AppTestCase):

@@ -1,10 +1,13 @@
 """Background jobs for long-running or server-like commands.
 
-The model sees one ``job`` tool with three actions: ``start`` launches a command
-detached from the tool turn, ``read`` waits for new output at a byte offset, and
-``stop`` kills the job's process group. Output is written to a file rather than a
-pipe, so the child never blocks when the parent stops reading. Jobs live under the
-task runtime directory, outside the file tools' reach.
+The model sees one ``job`` tool with four actions: ``start`` launches a command
+detached from the tool turn, ``read`` waits for new output at a byte offset,
+``stop`` kills the job's process group and ``list`` reports the jobs this task
+still knows about. A job started with ``persist=True`` carries a ``keep`` marker in
+its folder, so the implicit cleanups (run end, stale sweep, a run stop) leave it
+running until an explicit ``stop`` or task deletion kills it. Output is written to
+a file rather than a pipe, so the child never blocks when the parent stops reading.
+Jobs live under the task runtime directory, outside the file tools' reach.
 """
 
 from __future__ import annotations
@@ -37,18 +40,22 @@ JOB_TOOL: dict[str, Any] = {
             "Run and manage a long-running or server-like command in the background. Use for "
             "commands that may take a long time or must keep running (servers, long builds, "
             "solvers, pipelines); use exec_command for quick commands. action=start launches "
-            "and returns a job_id; action=read waits for new output; action=stop kills it. "
-            "Stop jobs you started before your final answer."
+            "and returns a job_id; action=read waits for new output; action=stop kills it; "
+            "action=list shows the jobs this task still knows about. Start a server the user "
+            "must reach with persist=true: it keeps running after this run ends until "
+            "action=stop or the task is deleted. A job started without persist is killed when "
+            "the run ends, so stop those before your final answer."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["start", "read", "stop"],
+                    "enum": ["start", "read", "stop", "list"],
                     "description": (
                         "start: launch a background command. read: wait for new output. "
-                        "stop: kill a running job."
+                        "stop: kill a running job (also one from an earlier run). "
+                        "list: show the jobs known for this task."
                     ),
                 },
                 "command": {
@@ -67,7 +74,7 @@ JOB_TOOL: dict[str, Any] = {
                 },
                 "job_id": {
                     "type": "string",
-                    "description": "The id returned by action=start (read/stop only).",
+                    "description": "The id returned by action=start or action=list (read/stop only).",
                 },
                 "offset": {
                     "type": "integer",
@@ -84,6 +91,15 @@ JOB_TOOL: dict[str, Any] = {
                     "description": "Only for stop: true SIGKILLs immediately instead of a graceful stop.",
                     "default": False,
                 },
+                "persist": {
+                    "type": "boolean",
+                    "description": (
+                        "Only for start: true keeps the job running after this run/session ends, designed for "
+                        "servers the user connects to or service he will use even after the run ends; it stays until action=stop or the task "
+                        "is deleted. Default false: the job dies with the run."
+                    ),
+                    "default": False,
+                },
             },
             "required": ["action"],
         },
@@ -92,10 +108,16 @@ JOB_TOOL: dict[str, Any] = {
 
 #: Directory under the task runtime that holds one folder per job.
 JOBS_DIR = "jobs"
+#: Marker file in a job's folder: the job was started with ``persist=True``, so the
+#: implicit cleanups (run end, stale sweep, a run stop) leave it running.
+KEEP_MARKER = "keep"
 #: How often a ``read`` checks for new bytes or process exit.
 _POLL_SECONDS = 0.1
 #: Grace period between SIGTERM and SIGKILL for a graceful stop.
 _STOP_GRACE_SECONDS = 2.0
+#: Handles of persisted jobs whose run has ended. Holding them keeps ``subprocess``
+#: from warning about (and later trying to reap) a child that is meant to live on.
+_SURVIVORS: list[subprocess.Popen[bytes]] = []
 
 
 @dataclass(slots=True)
@@ -110,6 +132,8 @@ class _Job:
     log_path: Path
     process: subprocess.Popen[bytes]
     started_at: float
+    #: Started with ``persist=True``: the implicit cleanups leave it running.
+    persist: bool = False
     #: Total bytes the child has written, including bytes dropped by the log cap.
     written: int = 0
     #: Logical offset of the first byte still present in ``log_path``.
@@ -127,7 +151,11 @@ class JobRegistry:
     reported in ``read`` results as ``dropped``, while offsets stay logical and
     monotonic so a model holding the previous ``next_offset`` can still continue.
     ``cancel`` is the run's cancel scope: every started job registers a kill with it,
-    so a run stop kills the background work too instead of leaving it running.
+    so a run stop kills the background work too instead of leaving it running. A job
+    started with ``persist=True`` is the exception: it carries the ``keep`` marker in
+    its folder and is skipped by :meth:`stop_all`, :meth:`cleanup_stale` and the
+    cancel scope, so it outlives the run until an explicit :meth:`stop` (which always
+    kills, also a job an earlier run started) or task deletion.
     """
 
     def __init__(
@@ -153,8 +181,14 @@ class JobRegistry:
         cwd_path: Path,
         *,
         env: Mapping[str, str] | None = None,
+        persist: bool = False,
     ) -> dict[str, Any]:
-        """Launch ``command`` in its own session and return its job id."""
+        """Launch ``command`` in its own session and return its job id.
+
+        ``persist`` writes the ``keep`` marker and skips the cancel registration, so
+        the job survives the run end, the stale sweep and a run stop; an explicit
+        :meth:`stop` still kills it.
+        """
         job_id = self._new_id()
         directory = self._root / job_id
         directory.mkdir(parents=True, exist_ok=True)
@@ -177,6 +211,8 @@ class JobRegistry:
 
         (directory / "pid").write_text(str(process.pid), encoding="utf-8")
         (directory / "command").write_text(command, encoding="utf-8")
+        if persist:
+            (directory / KEEP_MARKER).touch()
         job = _Job(
             job_id=job_id,
             command=command,
@@ -186,11 +222,18 @@ class JobRegistry:
             log_path=log_path,
             process=process,
             started_at=time.monotonic(),
+            persist=persist,
         )
-        if self._cancel is not None:
+        if self._cancel is not None and not persist:
             job.unregister = self._cancel.register(lambda process=process: _kill_if_alive(process))
         self._jobs[job_id] = job
-        return {"action": "start", "job_id": job_id, "running": True, "elapsed_s": 0.0}
+        return {
+            "action": "start",
+            "job_id": job_id,
+            "running": True,
+            "persist": persist,
+            "elapsed_s": 0.0,
+        }
 
     # --- read ----------------------------------------------------------
 
@@ -252,8 +295,15 @@ class JobRegistry:
     # --- stop ----------------------------------------------------------
 
     def stop(self, job_id: str, *, force: bool = False) -> dict[str, Any]:
-        """Terminate the job's process group; ``force`` skips the grace period."""
-        job = self._job(job_id)
+        """Terminate the job's process group; ``force`` skips the grace period.
+
+        An explicit stop always kills, persisted or not, and reaches a job an earlier
+        run started: the recorded pid is verified against the recorded command before
+        anything is signalled.
+        """
+        job = self._jobs.get(job_id)
+        if job is None:
+            return self._stop_recorded(job_id, force=force)
         if job.process.poll() is None:
             _terminate(job.process, force=force)
         self._release(job)
@@ -266,21 +316,85 @@ class JobRegistry:
             "elapsed_s": round(time.monotonic() - job.started_at, 1),
         }
 
+    def _stop_recorded(self, job_id: str, *, force: bool) -> dict[str, Any]:
+        """Stop a job an earlier run recorded on disk (no live ``Popen`` here)."""
+        pid, command = self._record(job_id)
+        running = _pid_matches(pid, command)
+        if running:
+            _terminate_pid(pid, force=force)
+            running = _pid_alive(pid)
+        return {
+            "action": "stop",
+            "job_id": job_id,
+            "stopped": True,
+            "running": running,
+            "exit_code": None,
+            "elapsed_s": None,
+        }
+
+    # --- list ----------------------------------------------------------
+
+    def list_jobs(self) -> dict[str, Any]:
+        """Report this run's jobs plus the records earlier runs left on disk."""
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for job in self._jobs.values():
+            seen.add(job.job_id)
+            rows.append(
+                {
+                    "job_id": job.job_id,
+                    "command": job.command,
+                    "running": job.process.poll() is None,
+                    "persist": job.persist,
+                    "elapsed_s": round(time.monotonic() - job.started_at, 1),
+                }
+            )
+        if self._root.is_dir():
+            for directory in sorted(self._root.iterdir(), key=lambda item: item.name):
+                if not directory.is_dir() or directory.name in seen:
+                    continue
+                try:
+                    pid = int((directory / "pid").read_text(encoding="utf-8").strip())
+                    command = (directory / "command").read_text(encoding="utf-8").strip()
+                except (OSError, ValueError):
+                    continue
+                rows.append(
+                    {
+                        "job_id": directory.name,
+                        "command": command,
+                        "running": _pid_matches(pid, command),
+                        "persist": (directory / KEEP_MARKER).exists(),
+                        "elapsed_s": None,
+                    }
+                )
+        return {"action": "list", "jobs": rows}
+
     # --- lifecycle -----------------------------------------------------
 
     def stop_all(self) -> None:
-        """Kill every job this run started; safe to call more than once."""
+        """Kill every run-scoped job this run started; safe to call more than once.
+
+        A job started with ``persist=True`` is deliberately left running: it outlives
+        the run until an explicit :meth:`stop` or task deletion kills it.
+        """
         for job in list(self._jobs.values()):
+            if job.persist:
+                _SURVIVORS.append(job.process)
+                continue
             if job.process.poll() is None:
                 _terminate(job.process, force=True)
             self._release(job)
         self._jobs.clear()
 
-    def cleanup_stale(self) -> None:
+    def cleanup_stale(self, *, include_persisted: bool = False) -> None:
         """Kill jobs left behind by a crashed previous run.
 
         A pid file alone is not enough (pids are reused), so the recorded command
-        must still appear in ``/proc/<pid>/cmdline`` before anything is killed.
+        must still appear in ``/proc/<pid>/cmdline`` before anything is killed. A job
+        marked ``keep`` whose process is still alive is left alone unless
+        ``include_persisted`` is set (task deletion kills everything); a marked record
+        whose process is gone is removed like any other, so the sweep stays the
+        cleaner of dead records.
         """
         if not self._root.is_dir():
             return
@@ -293,7 +407,11 @@ class JobRegistry:
             except (OSError, ValueError):
                 _remove_tree(directory)
                 continue
-            if _pid_matches(pid, command):
+            alive = _pid_matches(pid, command)
+            persisted = (directory / KEEP_MARKER).exists()
+            if alive and persisted and not include_persisted:
+                continue
+            if alive:
                 try:
                     os.killpg(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError, OSError):
@@ -306,14 +424,28 @@ class JobRegistry:
         job = self._jobs.get(job_id)
         if job is None:
             raise ValueError(
-                f"unknown job_id {job_id!r}; use a job_id returned by action=start"
+                f"unknown job_id {job_id!r}; use a job_id returned by action=start or action=list"
             )
         return job
+
+    def _record(self, job_id: str) -> tuple[int, str]:
+        """Read ``(pid, command)`` for a job folder; refuse ids that leave the root."""
+        if not job_id or Path(job_id).name != job_id or job_id in {".", ".."}:
+            raise ValueError(f"invalid job_id {job_id!r}")
+        directory = self._root / job_id
+        try:
+            pid = int((directory / "pid").read_text(encoding="utf-8").strip())
+            command = (directory / "command").read_text(encoding="utf-8").strip()
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"unknown job_id {job_id!r}; use a job_id returned by action=start or action=list"
+            ) from exc
+        return pid, command
 
     def _new_id(self) -> str:
         while True:
             job_id = secrets.token_hex(4)
-            if job_id not in self._jobs:
+            if job_id not in self._jobs and not (self._root / job_id).exists():
                 return job_id
 
     def _release(self, job: _Job) -> None:
@@ -354,6 +486,7 @@ def job_tool(
     offset: int = 0,
     wait_seconds: int = 10,
     force: bool = False,
+    persist: bool = False,
     *,
     _registry: JobRegistry,
     _mode: str,
@@ -366,11 +499,12 @@ def job_tool(
     _narration: Callable[[], str] | None = None,
     _env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Dispatch one ``job`` action: start, read or stop.
+    """Dispatch one ``job`` action: start, read, stop or list.
 
     Only ``start`` is authorized: it launches a process that outlives the turn.
-    ``read`` and ``stop`` operate on a job this run already started, so they never
-    ask the command reviewer or the user again.
+    ``read``, ``stop`` and ``list`` operate on a job this task recorded, so they
+    never ask the command reviewer or the user again. ``persist`` (start only) keeps
+    the job running past the run end until an explicit stop.
     """
     if action == "start":
         request = validate_request(command, purpose, cwd, None, _sandbox, _default_timeout)
@@ -392,6 +526,7 @@ def job_tool(
             request["cwd"],
             request["cwd_path"],
             env=_env,
+            persist=persist,
         )
     if action == "read":
         return _registry.read(
@@ -403,7 +538,9 @@ def job_tool(
         )
     if action == "stop":
         return _registry.stop(job_id, force=force)
-    raise ValueError("action must be one of: start, read, stop")
+    if action == "list":
+        return _registry.list_jobs()
+    raise ValueError("action must be one of: start, read, stop, list")
 
 
 def _kill_if_alive(process: subprocess.Popen[bytes]) -> None:
@@ -443,6 +580,45 @@ def _terminate(process: subprocess.Popen[bytes], *, force: bool) -> None:
         process.wait(timeout=_STOP_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _terminate_pid(pid: int, *, force: bool) -> None:
+    """Signal a job's process group when only its pid is known.
+
+    The job ran with ``start_new_session=True``, so its pid is its group id; the
+    caller has already verified the recorded command by ``_pid_matches``.
+    """
+    try:
+        os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + _STOP_GRACE_SECONDS
+    if not force:
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(_POLL_SECONDS)
+        if not _pid_alive(pid):
+            return
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+    while time.monotonic() < deadline and _pid_alive(pid):
+        time.sleep(_POLL_SECONDS)
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether ``pid`` is running; a zombie counts as dead (it is only un-reaped)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    close = stat.rfind(")")
+    state = stat[close + 2 : close + 3] if close >= 0 else ""
+    return state not in {"Z", "X", ""}
 
 
 def _pid_matches(pid: int, command: str) -> bool:

@@ -21,7 +21,8 @@ fields, so anything you can set in `.env` also works as a flag (`--goal`, `--pla
   mode, hands unfinished work back to the executor.
 - **Stop.** Ctrl+C cancels the run's whole scope: foreground commands, background jobs and MCP
   servers it started are killed and the loop ends at its next assistant-turn boundary; a second
-  Ctrl+C exits immediately.
+  Ctrl+C exits immediately. A job started with `persist=true` is left running on purpose: it
+  outlives the run until `job stop` (also from a later run) or task deletion kills it.
 - **Memory.** `web_fetch` saves payloads as evidence, `task_working_notes` records findings for
   this task, `global_memory_remember` / `global_memory_recall` keep durable cross-run facts, and
   `investigate` delegates a narrow question to a read-only sub-agent.

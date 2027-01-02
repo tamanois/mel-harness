@@ -453,12 +453,16 @@ def _task_runtime(settings: Settings, task_id: str) -> Path:
     return runtime
 
 
-def _sweep_stale_jobs(settings: Settings, task_id: str) -> None:
+def _sweep_stale_jobs(
+    settings: Settings, task_id: str, *, include_persisted: bool = False
+) -> None:
     """Kill background jobs an earlier run of this task left behind.
 
     The run that is stopping kills its own jobs through its cancel scope; this
     sweep reaches jobs from previous runs, whose registry no longer exists. The
     sweep checks ``/proc/<pid>/cmdline`` before killing, so a reused pid is safe.
+    A job started with ``persist=True`` survives the sweep unless
+    ``include_persisted`` is set: a run stop leaves it alone, task deletion does not.
     """
     if not task_id:
         return
@@ -467,7 +471,7 @@ def _sweep_stale_jobs(settings: Settings, task_id: str) -> None:
         jobs_root = runtime / JOBS_DIR
         if not jobs_root.is_dir():
             return
-        JobRegistry(runtime).cleanup_stale()
+        JobRegistry(runtime).cleanup_stale(include_persisted=include_persisted)
     except (HTTPException, OSError, ValueError) as exc:
         LOGGER.warning("stale job sweep failed for task %s: %s", task_id, exc)
 
@@ -768,7 +772,7 @@ def create_app(settings: Settings | None = None, *, start_scheduler: bool = True
         for _, record in doomed:
             record.stop()  # two-tier stop, then the directory goes regardless
             record.worker.terminate()
-        _sweep_stale_jobs(current, task_id)
+        _sweep_stale_jobs(current, task_id, include_persisted=True)
         try:
             shutil.rmtree(task_dir)
         except OSError as exc:
